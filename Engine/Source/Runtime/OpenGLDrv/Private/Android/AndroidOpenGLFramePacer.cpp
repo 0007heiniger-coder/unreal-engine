@@ -117,6 +117,10 @@ namespace AndroidGL
 
 void FAndroidOpenGLFramePacer::InitSwappy()
 {
+	if (FAndroidMisc::IsEmbeddedMode())
+	{
+		return;
+	}
 
 	if (!bSwappyInit)
 	{
@@ -273,7 +277,7 @@ bool FAndroidOpenGLFramePacer::SwapBuffers(FPlatformOpenGLSurfaceContext* Surfac
 
 #if USE_ANDROID_OPENGL_SWAPPY
 	int32 CurrentFramePace = 0;
-	if (FAndroidPlatformRHIFramePacer::CVarUseSwappyForFramePacing.GetValueOnRenderThread() != 0 && (CurrentFramePace = FAndroidPlatformRHIFramePacer::GetFramePace()) != 0 && ensure(bSwappyInit))
+	if (!FAndroidMisc::IsEmbeddedMode() && FAndroidPlatformRHIFramePacer::CVarUseSwappyForFramePacing.GetValueOnRenderThread() != 0 && (CurrentFramePace = FAndroidPlatformRHIFramePacer::GetFramePace()) != 0 && ensure(bSwappyInit))
 	{
 		ANativeWindow* CurrentNativeWindow = SurfaceContext->Window;
 		if (CurrentNativeWindow != CachedNativeWindow)

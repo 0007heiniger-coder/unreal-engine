@@ -1,0 +1,30 @@
+{
+  "expo": {
+    "name": "UnrealEmbed Demo",
+    "slug": "unreal-embed-expo-demo",
+    "version": "1.0.0",
+    "orientation": "default",
+    "userInterfaceStyle": "dark",
+    "android": {
+      "package": "com.unrealembed.expodemo",
+      "adaptiveIcon": {
+        "backgroundColor": "#0B1020"
+      }
+    },
+    "ios": {
+      "bundleIdentifier": "com.unrealembed.expodemo",
+      "supportsTablet": true
+    },
+    "plugins": [
+      [
+        "expo-unreal-embed",
+        {
+          "androidAarPath": "../../LowSpecBench/Saved/LibraryAAR/Android_ASTC/LowSpecBench-Android-Shipping-arm64.aar",
+          "iosXcframeworkPath": "../../LowSpecBench/Saved/LibraryXCFramework/IOS/UnrealEngine.xcframework",
+          "iosPodspecPath": "../../LowSpecBench/Saved/LibraryXCFramework/IOS/UnrealEngine.podspec",
+          "iosFrameworkName": "UnrealEngine"
+        }
+      ]
+    ]
+  }
+}

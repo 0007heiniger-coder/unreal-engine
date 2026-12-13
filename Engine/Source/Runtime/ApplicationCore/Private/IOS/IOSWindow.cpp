@@ -128,7 +128,11 @@ FPlatformRect FIOSWindow::GetScreenRect()
 	FPlatformRect ScreenRect;
 	if (View != nil)
 	{
+#if defined(UE_BUILD_IOS_LIBRARY) && UE_BUILD_IOS_LIBRARY
+		CGRect Frame = [View bounds];
+#else
 		CGRect Frame = [View frame];
+#endif
 		CGFloat Scale = View.contentScaleFactor;
 		
 		ScreenRect.Top = FMath::TruncToInt(Frame.origin.y * Scale);

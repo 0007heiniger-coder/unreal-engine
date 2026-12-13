@@ -193,8 +193,8 @@ void FAppEventManager::Tick()
 
 		if (bCreateWindow)
 		{
-			// wait until activity is in focus.
-			if (bWindowInFocus) 
+			// wait until activity is in focus (in embedded library mode, host SurfaceView drives visibility).
+			if (bWindowInFocus || FAndroidMisc::IsEmbeddedMode()) 
 			{
 				ExecWindowCreated();
 				bCreateWindow = false;

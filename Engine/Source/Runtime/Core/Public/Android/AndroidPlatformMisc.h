@@ -273,6 +273,10 @@ public:
 	// false, standard blocking background behavior will be used...
 	static CORE_API bool UseNewWindowBehavior();
 
+	// Returns true when Unreal Engine was booted inside a host Android app via UnrealEmbedHost (Unreal-as-a-Library).
+	static CORE_API bool IsEmbeddedMode();
+	static CORE_API void SetEmbeddedMode(bool bInEmbedded);
+
 #if STATS || ENABLE_STATNAMEDEVENTS
 	/** Override to add Android features when stats are on, otherwise use version on FGenericPlatformMisc. */
 	static CORE_API void BeginNamedEvent(const struct FColor& Color, const TCHAR* Text);

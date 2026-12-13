@@ -706,11 +706,30 @@ void AndroidEGL::InitRenderSurface(bool bUseSmallSurface, bool bCreateWndSurface
 			Height = ANativeWindow_getHeight(Surface->Window);
 		}
 #else
+		if (FAndroidMisc::IsEmbeddedMode())
+		{
+			// Match UE's scaled viewport dimensions so ANativeWindow_setBuffersGeometry lets
+			// SurfaceFlinger hardware-scale the backbuffer cleanly to fill the host SurfaceView.
+			Width = WindowSize.Right - WindowSize.Left;
+			Height = WindowSize.Bottom - WindowSize.Top;
+			if ((Width <= 8 || Height <= 8) && Surface->Window)
+			{
+				const int32 NativeW = ANativeWindow_getWidth(Surface->Window);
+				const int32 NativeH = ANativeWindow_getHeight(Surface->Window);
+				if (NativeW > 0 && NativeH > 0)
+				{
+					Width = NativeW;
+					Height = NativeH;
+				}
+			}
+		}
+		else
+		{
+			Width = WindowSize.Right;
+			Height = WindowSize.Bottom;
 
-		Width = WindowSize.Right;
-		Height = WindowSize.Bottom;
-		
-		AndroidThunkCpp_SetDesiredViewSize(Width, Height);
+			AndroidThunkCpp_SetDesiredViewSize(Width, Height);
+		}
 #endif
 
 		FPlatformMisc::LowLevelOutputDebugStringf(TEXT("AndroidEGL::InitRenderSurface, Using width: %d, height %d "), Width, Height);
@@ -1140,6 +1159,8 @@ void AndroidEGL::UpdateBuffersTransform()
 bool AndroidEGL::IsOfflineSurfaceRequired()
 {
 	return FAndroidMisc::SupportsBackbufferSampling()
+		// Embedded SurfaceView/TextureView hosts cannot rely on ANativeWindow_setBuffersTransform; always use universal BlitFramebuffer Y-flip.
+		|| FAndroidMisc::IsEmbeddedMode()
 		// force to use BlitFrameBuffer
 		|| CVarAndroidGLESFlipYMethod.GetValueOnAnyThread() == 2
 		// setBuffersTransform doesn't work on android 9 and below devices

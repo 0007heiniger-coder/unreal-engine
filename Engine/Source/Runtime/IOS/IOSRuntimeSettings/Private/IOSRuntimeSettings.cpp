@@ -48,6 +48,9 @@ UIOSRuntimeSettings::UIOSRuntimeSettings(const FObjectInitializer& ObjectInitial
 	bGeneratedSYMFile = false;
 	bGeneratedSYMBundle = false;
 	bGenerateXCArchive = false;
+	bBuildAsLibrary = false;
+	LibraryFrameworkName = TEXT("UnrealEngine");
+	bGenerateXCFramework = true;
 	bUsesNonExemptEncryption = false;
 	ITSEncryptionExportComplianceCode = TEXT("");
 	bSupportSecondaryMac = false;

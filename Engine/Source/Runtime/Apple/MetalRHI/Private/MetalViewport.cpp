@@ -788,6 +788,12 @@ CA::MetalDrawable* FMetalViewport::GetDrawableInternal(EMetalViewportAccessFlag 
 			IOSAppDelegate* AppDelegate = [IOSAppDelegate GetDelegate];
 			do
 			{
+#if defined(UE_BUILD_IOS_LIBRARY) && UE_BUILD_IOS_LIBRARY
+				if (AppDelegate.bIsSuspended || AppDelegate.IOSView == nil || AppDelegate.IOSView.window == nil)
+				{
+					break;
+				}
+#endif
 				Drawable = (__bridge CA::MetalDrawable*)[AppDelegate.IOSView MakeDrawable];
 				if (Drawable != nullptr)
 				{
@@ -1163,9 +1169,12 @@ void FMetalViewport::Present(FMetalCommandBuffer* CommandBuffer, bool bLockToVsy
 			UIInterfaceOrientationMask ViewportOrientationMask = OrientationMask;
 
 			// the view controller lifts its picture of the previous frame once a present at the size the view has now reaches it
-			dispatch_sync(dispatch_get_main_queue(), ^{
-				[AppDelegate.IOSController notifyPresentAfterRotateOrientationMask:ViewportOrientationMask withSizeX:ViewportSizeX withSizeY:ViewportSizeY];
-			});
+			if (AppDelegate.IOSController != nil)
+			{
+				dispatch_sync(dispatch_get_main_queue(), ^{
+					[AppDelegate.IOSController notifyPresentAfterRotateOrientationMask:ViewportOrientationMask withSizeX:ViewportSizeX withSizeY:ViewportSizeY];
+				});
+			}
 		}
 	}
 #endif

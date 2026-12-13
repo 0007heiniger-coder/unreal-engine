@@ -89,8 +89,8 @@ class FIOSCommandLineHelper
 			// initialize the commandline
 			FCommandLine::Set(TEXT(""));
 
-			// command line text file included in the bundle
-			FString BundleCommandLineFilePath = FString([[NSBundle mainBundle] bundlePath]) + TEXT("/uecommandline.txt");
+			// command line text file included in the Unreal framework or main bundle
+			FString BundleCommandLineFilePath = FIOSPlatformMisc::GetUnrealBundlePath() + TEXT("/uecommandline.txt");
 
 			// command line text file pushed to the documents folder
 			FString DocumentsCommandLineFilePath = FString([NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES) objectAtIndex:0]) + TEXT("/uecommandline.txt");

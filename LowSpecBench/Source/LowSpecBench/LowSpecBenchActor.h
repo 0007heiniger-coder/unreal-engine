@@ -24,9 +24,13 @@ class ALowSpecBenchActor : public AActor
 public:
 	ALowSpecBenchActor();
 	virtual void BeginPlay() override;
+	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 	virtual void Tick(float DeltaTime) override;
 
 private:
+	UFUNCTION()
+	void HandleEmbedHostMessage(const FString& Target, const FString& Method, const FString& Payload);
+
 	UPROPERTY()
 	TObjectPtr<USceneComponent> RootScene;
 
@@ -70,7 +74,14 @@ private:
 	TObjectPtr<UAnimSequence> IdleAnim;
 
 	UPROPERTY()
+	TObjectPtr<USkeletalMeshComponent> HeroCharacter;
+
+	UPROPERTY()
 	TArray<TObjectPtr<USkeletalMeshComponent>> OrbitingCharacters;
 
 	float ElapsedTime = 0.0f;
+	float OrbitSpeedMultiplier = 1.0f;
+	float CameraRadius = 640.0f;
+	float CameraHeight = 250.0f;
+	FString CurrentHeroAnim = TEXT("attack");
 };

@@ -160,6 +160,8 @@ public class Launch : ModuleRules
 
 		if (Target.bCompileAgainstEngine)
 		{
+			PrivateDependencyModuleNames.Add("UnrealEmbed");
+
 			PrivateIncludePathModuleNames.AddRange(new string[] {
 					"MessagingCommon",
 			});

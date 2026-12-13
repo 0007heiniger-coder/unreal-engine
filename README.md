@@ -29,6 +29,19 @@ See [docs/LOW_SPEC_ANDROID_BENCHMARKS.md](docs/LOW_SPEC_ANDROID_BENCHMARKS.md) f
 
 ---
 
+## Unreal-as-a-Library (Android `.aar` + iOS `.xcframework` + React Native / Expo)
+
+This fork also includes a **100% generic, opt-in Unreal-as-a-Library (UEAL)** embedding layer (`-BuildAsLibrary` / `bBuildAsLibrary=True`) to embed live 3D Unreal Engine 5.9 scenes natively behind 2D UI in existing Android, iOS, React Native, or Expo apps (replacing Unity-as-a-Library):
+
+- **Generic C++ Runtime Module (`Engine/Source/Runtime/UnrealEmbed/`)**: Thread-safe bidirectional host bridge (`FUnrealEmbedBridge` + Blueprint-callable `UUnrealEmbedSubsystem`) with built-in `ping`, `getMetrics`, `trimMemory`, and `setPause`.
+- **Android Self-Contained `.aar`**: Verified live on **Motorola Moto G71 5G (Android 11, Adreno 619)** inside Expo SDK 52 — **47 MB** `.aar` (**95.4 MiB** full Expo Release APK), **59.4–60.7 FPS** (`16.5 ms`), **346–367 MB RAM**, **15–50 ms** JS↔UE ping RTT, and clean 0%-idle Unmount/Remount with automatic memory trim.
+- **iOS Self-Contained `.xcframework` + `.podspec`**: Verified live on **iPhone 15 (iOS 17, Apple A16 GPU, Metal)** inside Expo SDK 52 — **122 MB** uncompressed `.xcframework` (**62 MB** full Expo Release `.ipa`), **29.9–30.2 FPS** (default iOS 30 fps cap), **176–195 MB RAM**, **1–5 ms** JS↔UE ping RTT, and clean Unmount/Remount with zero `AppDelegate` subclassing.
+- **Drop-In Expo Module & Runnable Demo**: [`Extras/UnrealEmbed/expo-unreal-embed/`](Extras/UnrealEmbed/expo-unreal-embed/) and [`Samples/UnrealEmbedExpo/`](Samples/UnrealEmbedExpo/).
+
+See [docs/UNREAL_AS_A_LIBRARY.md](docs/UNREAL_AS_A_LIBRARY.md) for build commands, API usage, architecture, and real-device screenshots for both Android and iOS.
+
+---
+
 Unreal Engine
 =============
 

@@ -1506,7 +1506,8 @@ public class AndroidPlatform : Platform
 		{
 			string ApkName = GetFinalApkName(Params, SC.StageExecutables[0], true, bMakeSeparateApks ? Architecture : null);
 			string ApkBareName = GetFinalApkName(Params, SC.StageExecutables[0], true, null);
-			bool bHaveAPK = !bEnableBundle;     // do not have a standard APK if bundle enabled
+			bool bBuildAsLibrary = Deploy.GetBuildAsLibrary();
+			bool bHaveAPK = !bEnableBundle && !bBuildAsLibrary;     // do not have a standard APK if bundle or library AAR enabled
 			if (!SC.IsCodeBasedProject)
 			{
 				string UnrealSOName = GetFinalApkName(Params, SC.StageExecutables[0], false, bMakeSeparateApks ? Architecture : null);
@@ -1546,6 +1547,13 @@ public class AndroidPlatform : Platform
 					Deploy.SavePackageInfo(Params.ShortProjectName, SC.ProjectRoot.FullName, Type, true);
 				}
 				Deploy.PrepForUATPackageOrDeploy(Params.RawProjectPath, Params.ShortProjectName, SC.ProjectRoot, SOName, SC.LocalRoot + "/Engine", Params.Distribution, CookFlavor, SC.StageTargets[0].Receipt.Configuration, false, false, bShouldCompileAsDll, SC.Archive);
+			}
+
+			if (bBuildAsLibrary)
+			{
+				string AarName = Path.ChangeExtension(ApkName, ".aar");
+				Logger.LogInformation("Packaged Unreal Android Library AAR: {AarName}", AarName);
+				continue;
 			}
 
 			// Create APK specific OBB in case we have a detached OBB.
@@ -2157,7 +2165,8 @@ public class AndroidPlatform : Platform
 		bool bMakeSeparateApks = UnrealBuildTool.AndroidExports.ShouldMakeSeparateApks();
 		IAndroidDeploy Deploy = UnrealBuildTool.AndroidExports.CreateDeploymentHandler(Params.RawProjectPath, Params.ForcePackageData);
 		bool bPackageDataInsideApk = Deploy.GetPackageDataInsideApk();
-		bool bBundleEnabled = GetEnableBundle(SC);
+		bool bBuildAsLibrary = Deploy.GetBuildAsLibrary();
+		bool bBundleEnabled = !bBuildAsLibrary && GetEnableBundle(SC);
 
 		bool bAFSEnablePlugin;
 		string AFSToken;
@@ -2173,6 +2182,36 @@ public class AndroidPlatform : Platform
 		{
 			string ApkBareName = GetFinalApkName(Params, SC.StageExecutables[0], true, null);
 			string ApkName = GetFinalApkName(Params, SC.StageExecutables[0], true, bMakeSeparateApks ? Architecture : null);
+
+			if (bBuildAsLibrary)
+			{
+				string AarName = Path.ChangeExtension(ApkName, ".aar");
+				if (!FileExists(AarName))
+				{
+					throw new AutomationException(ExitCode.Error_AppNotFound, "ARCHIVE FAILED - {0} was not found", AarName);
+				}
+				SC.ArchiveFiles(Path.GetDirectoryName(AarName), Path.GetFileName(AarName));
+
+				string DepsGradleName = Path.ChangeExtension(AarName, ".dependencies.gradle");
+				if (FileExists(DepsGradleName))
+				{
+					SC.ArchiveFiles(Path.GetDirectoryName(DepsGradleName), Path.GetFileName(DepsGradleName));
+				}
+
+				bool bLibHiddenSymbols = BuildWithHiddenSymbolVisibility(SC);
+				bool bLibSaveSymbols = GetSaveSymbols(SC);
+				if (bLibHiddenSymbols || bLibSaveSymbols)
+				{
+					string LibSymDir = GetFinalSymbolizedSODirectory(ApkName, SC, Architecture);
+					string LibSymSO = Path.Combine(Path.Combine(Path.GetDirectoryName(ApkName), LibSymDir), "libUnreal.so");
+					if (FileExists(LibSymSO))
+					{
+						SC.ArchiveFiles(Path.GetDirectoryName(LibSymSO), Path.GetFileName(LibSymSO), true, null, LibSymDir);
+					}
+				}
+				continue;
+			}
+
 			bool bHaveAPK = FileExists(ApkName);
 			string ObbName = GetFinalObbName(ApkName, SC);
 			string PatchName = GetFinalPatchName(ApkName, SC);
@@ -3975,36 +4014,40 @@ public class AndroidPlatform : Platform
 		string AaptPath = GetAaptPath();
 
 		PackageInfoMutex.WaitOne();
-
-		if (File.Exists(ApkName))
+		try
 		{
-			var ExeInfo = new ProcessStartInfo(AaptPath, "dump --include-meta-data badging \"" + ApkName + "\"");
-			ExeInfo.UseShellExecute = false;
-			ExeInfo.RedirectStandardOutput = true;
-			using (var GameProcess = Process.Start(ExeInfo))
+			if (File.Exists(ApkName))
 			{
-				PackageLine = null;
-				LaunchableActivityLine = null;
-				MetaAppTypeLine = null;
-				MetaDataMap = null;
-				GameProcess.BeginOutputReadLine();
-				GameProcess.OutputDataReceived += ParsePackageName;
-				GameProcess.WaitForExit();
-			}
-
-			PackageInfoMutex.ReleaseMutex();
-			
-			if (PackageLine != null)
-			{
-				// the line should look like: package: name='com.epicgames.qagame' versionCode='1' versionName='1.0'
-				string[] Tokens = PackageLine.Split("'".ToCharArray());
-				int TokenIndex = bRetrieveVersionCode ? 3 : 1;
-				if (Tokens.Length >= TokenIndex + 1)
+				var ExeInfo = new ProcessStartInfo(AaptPath, "dump --include-meta-data badging \"" + ApkName + "\"");
+				ExeInfo.UseShellExecute = false;
+				ExeInfo.RedirectStandardOutput = true;
+				using (var GameProcess = Process.Start(ExeInfo))
 				{
-					ReturnValue = Tokens[TokenIndex];
+					PackageLine = null;
+					LaunchableActivityLine = null;
+					MetaAppTypeLine = null;
+					MetaDataMap = null;
+					GameProcess.BeginOutputReadLine();
+					GameProcess.OutputDataReceived += ParsePackageName;
+					GameProcess.WaitForExit();
 				}
+
+				if (PackageLine != null)
+				{
+					// the line should look like: package: name='com.epicgames.qagame' versionCode='1' versionName='1.0'
+					string[] Tokens = PackageLine.Split("'".ToCharArray());
+					int TokenIndex = bRetrieveVersionCode ? 3 : 1;
+					if (Tokens.Length >= TokenIndex + 1)
+					{
+						ReturnValue = Tokens[TokenIndex];
+					}
+				}
+				Logger.LogInformation("GetPackageInfo ReturnValue: {ReturnValue}", ReturnValue);
 			}
-			Logger.LogInformation("GetPackageInfo ReturnValue: {ReturnValue}", ReturnValue);
+		}
+		finally
+		{
+			PackageInfoMutex.ReleaseMutex();
 		}
 
 		return ReturnValue;

@@ -1,0 +1,233 @@
+def isLibraryBuild = project.hasProperty('BUILD_AS_LIBRARY') && BUILD_AS_LIBRARY.toBoolean()
+apply plugin: isLibraryBuild ? 'com.android.library' : 'com.android.application'
+
+android {
+	namespace PACKAGE_NAME
+	ndkVersion NDK_VERSION
+	ndkPath NDK_PATH
+	compileSdk COMPILE_SDK_VERSION.toInteger()
+	buildToolsVersion BUILD_TOOLS_VERSION
+	defaultConfig {
+		if (!isLibraryBuild) {
+			applicationId PACKAGE_NAME
+			targetSdkVersion TARGET_SDK_VERSION.toInteger()
+			versionCode STORE_VERSION.toInteger()
+			versionName VERSION_DISPLAY_NAME
+		} else {
+			consumerProguardFiles 'proguard-rules.pro'
+		}
+		minSdkVersion MIN_SDK_VERSION.toInteger()
+	}
+	buildFeatures {
+		aidl true
+		buildConfig true
+	}
+}
+
+apply from: 'buildAdditions.gradle'
+
+android {
+
+	// work in progress
+	//externalNativeBuild {
+	//	cmake {
+	//		path 'CMakeLists.txt'
+	//	}
+	//}
+	
+	compileOptions {
+		sourceCompatibility JavaVersion.VERSION_17
+		targetCompatibility JavaVersion.VERSION_17
+		coreLibraryDesugaringEnabled true
+	}
+
+	sourceSets.main {
+		// disable generation of Android.mk
+		jni.srcDirs = []
+		
+		jniLibs.srcDirs = ['src/main/jniLibs', 'src/main/libs']
+		
+		// aidl in java directories
+		aidl.srcDirs = java.srcDirs
+	}
+
+	lintOptions {
+		// uncomment to get a report
+		//htmlOutput file("lint-report.html")
+
+		// turn this back on if you want to check
+		checkReleaseBuilds false
+		
+		// this will prevent it from stopping if above is true and an issue is found
+		abortOnError false
+	}
+}
+
+tasks.whenTaskAdded { task ->
+	if (task.name == 'stripDebugDebugSymbols') {
+		tasks.create(name:'ueCleanDebugAPK') {
+			onlyIf { task.didWork }
+			doLast { delete('build/outputs/apk/debug/app-debug.apk') }
+		}
+		task.finalizedBy('ueCleanDebugAPK')
+	}
+	if (task.name == 'stripReleaseDebugSymbols') {
+		tasks.create(name:'ueCleanReleaseAPK') {
+			onlyIf { task.didWork }
+			doLast { delete('build/outputs/apk/release/app-release.apk') }
+		}
+		task.finalizedBy('ueCleanReleaseAPK')
+	}
+	if (task.name == 'assembleRelease') {
+		if (project.hasProperty('OUTPUT_FILENAME')) {
+			tasks.create(name:'ueCompleteRelease', type: Copy) {
+				description isLibraryBuild ? "Copy final release AAR" : "Copy final release APK"
+				from isLibraryBuild ? 'build/outputs/aar/app-release.aar' : 'build/outputs/apk/release/app-release.apk'
+				into OUTPUT_PATH
+				rename (isLibraryBuild ? "app-release.aar" : "app-release.apk", OUTPUT_FILENAME)
+			}
+
+			task.finalizedBy 'ueCompleteRelease'
+		}
+	}
+	if (task.name == 'assembleDebug') {
+		if (project.hasProperty('OUTPUT_FILENAME')) {
+			tasks.create(name:'ueCompleteDebug', type: Copy) {
+				description isLibraryBuild ? "Copy final debug AAR" : "Copy final debug APK"
+				from isLibraryBuild ? 'build/outputs/aar/app-debug.aar' : 'build/outputs/apk/debug/app-debug.apk'
+				into OUTPUT_PATH
+				rename (isLibraryBuild ? "app-debug.aar" : "app-debug.apk", OUTPUT_FILENAME)
+			}
+
+			task.finalizedBy 'ueCompleteDebug'
+		}
+	}
+	if (task.name == 'bundleRelease') {
+		if (project.hasProperty('OUTPUT_BUNDLEFILENAME')) {
+			task.finalizedBy 'ueCompleteBundleRelease'
+
+			tasks.create(name:'ueCompleteBundleRelease', type: Copy) {
+				description "Copy final release AAB"
+				from 'build/outputs/bundle/release/app-release.aab'
+				into OUTPUT_PATH
+				rename ("app-release.aab", OUTPUT_BUNDLEFILENAME)
+			}
+
+			if (project.hasProperty('OUTPUT_UNIVERSALFILENAME')) {
+				tasks.create(name:'ueExtractUniversalAPKRelease', type: JavaExec) {
+					description "Extracts universal APK from APKS"
+					mainClass = "-jar"
+					args = [
+						"${GENUNIVERSALAPK_JAR}",
+						"build/outputs/bundle/release/universal.apks",
+						"${OUTPUT_PATH}/${OUTPUT_UNIVERSALFILENAME}"
+					]
+				}
+
+				tasks.create(name:'ueBuildUniversalAPKSRelease', type: JavaExec) {
+					finalizedBy 'ueExtractUniversalAPKRelease'
+					description "Builds universal APKS with bundletool"
+					mainClass = "-jar"
+					args = [
+						"${BUNDLETOOL_JAR}",
+						"build-apks",
+						"--bundle=build/outputs/bundle/release/app-release.aab",
+						"--mode=universal",
+						"--overwrite",
+						"--output=build/outputs/bundle/release/universal.apks",
+						"--ks=" + "${STORE_FILE}",
+						"--ks-key-alias=" + "${KEY_ALIAS}",
+						"--ks-pass=pass:" + "${STORE_PASSWORD}",
+						"--key-pass=pass:" + "${KEY_PASSWORD}"
+					]
+				}
+
+				task.finalizedBy 'ueBuildUniversalAPKSRelease'
+			}
+		}
+	}
+	if (task.name == 'bundleDebug') {
+		if (project.hasProperty('OUTPUT_BUNDLEFILENAME')) {
+			task.finalizedBy 'ueCompleteBundleDebug'
+
+			tasks.create(name:'ueCompleteBundleDebug', type: Copy) {
+				description "Copy final debug AAB"
+				from 'build/outputs/bundle/debug/app-debug.aab'
+				into OUTPUT_PATH
+				rename ("app-debug.aab", OUTPUT_BUNDLEFILENAME)
+			}
+
+			if (project.hasProperty('OUTPUT_UNIVERSALFILENAME')) {
+				tasks.create(name:'ueExtractUniversalAPKDebug', type: JavaExec) {
+					description "Extracts universal APK from APKS"
+					mainClass = "-jar"
+					args = [
+						"${GENUNIVERSALAPK_JAR}",
+						"build/outputs/bundle/debug/universal.apks",
+						"${OUTPUT_PATH}/${OUTPUT_UNIVERSALFILENAME}"
+					]
+				}
+
+				if (project.hasProperty('DEBUG_STORE_FILE')) {
+					tasks.create(name:'ueBuildUniversalAPKSDebug', type: JavaExec) {
+						finalizedBy 'ueExtractUniversalAPKDebug'
+						description "Builds universal APKS with bundletool"
+						mainClass = "-jar"
+						args = [
+							"${BUNDLETOOL_JAR}",
+							"build-apks",
+							"--bundle=build/outputs/bundle/debug/app-debug.aab",
+							"--mode=universal",
+							"--overwrite",
+							"--output=build/outputs/bundle/debug/universal.apks",
+							"--ks=" + "${DEBUG_STORE_FILE}",
+							"--ks-key-alias=" + "${DEBUG_KEY_ALIAS}",
+							"--ks-pass=pass:" + "${DEBUG_STORE_PASSWORD}",
+							"--key-pass=pass:" + "${DEBUG_KEY_PASSWORD}"
+						]
+					}
+				}
+				else
+				{
+					tasks.create(name:'ueBuildUniversalAPKSDebug', type: JavaExec) {
+						finalizedBy 'ueExtractUniversalAPKDebug'
+						description "Builds universal APKS with bundletool"
+						mainClass = "-jar"
+						args = [
+							"${BUNDLETOOL_JAR}",
+							"build-apks",
+							"--bundle=build/outputs/bundle/debug/app-debug.aab",
+							"--mode=universal",
+							"--overwrite",
+							"--output=build/outputs/bundle/debug/universal.apks"
+						]
+					}
+				}
+				task.finalizedBy 'ueBuildUniversalAPKSDebug'
+			}
+		}
+	}
+}
+
+
+dependencies {
+	implementation fileTree(dir: 'libs', include: ['*.jar'])
+	implementation fileTree(dir: 'src/main/libs', include: ['*.jar'])
+
+	// backward support for older Android versions
+	coreLibraryDesugaring "com.android.tools:desugar_jdk_libs:2.1.5"
+
+	// note Gradle will use newest version if multiple specified
+	implementation('androidx.appcompat:appcompat:1.2.0')
+	implementation 'androidx.lifecycle:lifecycle-extensions:2.2.0'
+	annotationProcessor 'androidx.lifecycle:lifecycle-compiler:2.6.1'
+
+	implementation 'androidx.webkit:webkit:1.14.0'
+
+	// resolve https://youtrack.jetbrains.com/issue/KT-55297/kotlin-stdlib-should-declare-constraints-on-kotlin-stdlib-jdk8-and-kotlin-stdlib-jdk7
+	// constraint kotlin stdlib to >=1.8.0
+	constraints {
+		implementation("org.jetbrains.kotlin:kotlin-stdlib-jdk7:[1.8.0,)")
+		implementation("org.jetbrains.kotlin:kotlin-stdlib-jdk8:[1.8.0,)")
+	}
+}

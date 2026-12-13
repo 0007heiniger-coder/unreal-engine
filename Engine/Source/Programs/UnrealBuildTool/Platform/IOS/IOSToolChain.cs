@@ -299,7 +299,10 @@ namespace UnrealBuildTool
 				Arguments.Add("-Wl,-exported_symbol,__ZdaPvRKSt9nothrow_t");
 			}
 
-			Arguments.Add("-Wl-no_pie");
+			if (!LinkEnvironment.bIsBuildingDLL)
+			{
+				Arguments.Add("-Wl-no_pie");
+			}
 			Arguments.Add("-stdlib=libc++");
 			Arguments.Add("-ObjC");
 			// Arguments.Add("-v");
@@ -377,8 +380,16 @@ namespace UnrealBuildTool
 				// @todo roll this put into GetLinkArguments_Global
 				LinkArguments.Add("-dynamiclib -Xlinker -export_dynamic -Xlinker -no_deduplicate");
 
-				string InstallName = LinkEnvironment.InstallName ?? $"@executable_path/Frameworks/{LinkEnvironment.OutputFilePath.MakeRelativeTo(LinkEnvironment.OutputFilePath.Directory.ParentDirectory!)}";
+				bool bIsLibraryMode = Target != null && Target.IOSPlatform.bBuildAsLibrary;
+				string DefaultInstallPrefix = bIsLibraryMode ? "@rpath" : "@executable_path/Frameworks";
+				string InstallName = LinkEnvironment.InstallName ?? $"{DefaultInstallPrefix}/{LinkEnvironment.OutputFilePath.MakeRelativeTo(LinkEnvironment.OutputFilePath.Directory.ParentDirectory!)}";
 				LinkArguments.Add($"-Xlinker -install_name -Xlinker {InstallName}");
+
+				if (bIsLibraryMode)
+				{
+					LinkArguments.Add("-Xlinker -compatibility_version -Xlinker 1");
+					LinkArguments.Add("-Xlinker -current_version -Xlinker 1");
+				}
 
 				LinkArguments.Add("-Xlinker -rpath -Xlinker @executable_path/Frameworks");
 				LinkArguments.Add("-Xlinker -rpath -Xlinker @loader_path/Frameworks");

@@ -215,6 +215,14 @@ public class PSOProgramServiceAccessor
 		_PSOProgramServiceAccessor = this;
 	}
 
+	public void Init(Context InContext)
+	{
+		mActivity = (InContext instanceof GameActivity) ? (GameActivity)InContext : null;
+		mContext = InContext.getApplicationContext();
+		ClearServiceLogDirs();
+		_PSOProgramServiceAccessor = this;
+	}
+
 	// deletes a directory and its content. 
 	// Note: Doesn't delete subdirs.
 	private static void DeleteDir(String DirToRemove)
@@ -244,7 +252,7 @@ public class PSOProgramServiceAccessor
 	}
 	private void ClearServiceLogDirs()
 	{
-		String OGLLogDir = mActivity.getFilesDir()+PSOProgramService.LogDir;
+		String OGLLogDir = mContext.getFilesDir()+PSOProgramService.LogDir;
 		DeleteDir(OGLLogDir);
 	}
 
@@ -381,7 +389,7 @@ public class PSOProgramServiceAccessor
 
 	public String GetRetainedProgramInitDataPath()
 	{
-		return mActivity.getFilesDir() + RetainedProgramInitDataHistoryPath;
+		return mContext.getFilesDir() + RetainedProgramInitDataHistoryPath;
 	}
 	
 	public static void AndroidThunkJava_SetProgramInitDataRetainLimit(int InRetainedProgramInitDataHistoryLimit)
@@ -1126,7 +1134,7 @@ public class PSOProgramServiceAccessor
 		// Opens the log file(s) for the service, scans each entry and prints any new entries.  
 		synchronized void ReadBackServiceLog()
 		{
-			String OGLLogDirPath = mActivity.getFilesDir()+PSOProgramService.LogDir;
+			String OGLLogDirPath = mContext.getFilesDir()+PSOProgramService.LogDir;
 			File OGLLogDir = new File(OGLLogDirPath);
 			File[] LogFiles = OGLLogDir.listFiles();
 			if( LogFiles == null)

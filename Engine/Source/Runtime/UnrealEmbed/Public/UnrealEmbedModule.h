@@ -1,0 +1,97 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#pragma once
+
+#include "CoreMinimal.h"
+#include "Modules/ModuleInterface.h"
+#include "Modules/ModuleManager.h"
+
+class UUnrealEmbedSubsystem;
+
+DECLARE_MULTICAST_DELEGATE_ThreeParams(
+	FOnUnrealEmbedNativeMessage,
+	const FString& /*Target*/,
+	const FString& /*Method*/,
+	const FString& /*Payload*/);
+
+/**
+ * Runtime module providing generic, opt-in host-app embedding primitives
+ * (bidirectional Host <-> Unreal JSON messaging, pause/resume, and memory trimming)
+ * for Unreal-as-a-Library builds on Android, iOS, and desktop hosts.
+ */
+class IUnrealEmbedModule : public IModuleInterface
+{
+public:
+	static inline IUnrealEmbedModule& Get()
+	{
+		return FModuleManager::LoadModuleChecked<IUnrealEmbedModule>("UnrealEmbed");
+	}
+
+	static inline bool IsAvailable()
+	{
+		return FModuleManager::Get().IsModuleLoaded("UnrealEmbed");
+	}
+};
+
+/**
+ * Thread-safe C++ bridge between native platform embedding hosts (Android JNI / iOS ObjC++)
+ * and the Unreal Game Thread / UUnrealEmbedSubsystem.
+ */
+class UNREALEMBED_API FUnrealEmbedBridge
+{
+public:
+	/** Set by platform startup code (e.g. Android UnrealEmbedHost / iOS UnrealEmbedHost) before Engine Init. */
+	static void SetEmbeddedMode(bool bInEmbedded);
+
+	/** Returns true when Unreal was launched as an embedded library inside a host application. */
+	static bool IsEmbeddedMode();
+
+	/** Register the platform callback used to deliver messages from Unreal to the native host. */
+	static void RegisterHostMessageSender(TFunction<void(const FString&, const FString&, const FString&)> InSender);
+
+	/** Register the platform callback notified once the engine and GameInstance are ready. */
+	static void RegisterHostReadyCallback(TFunction<void()> InCallback);
+
+	/** Register an optional platform callback to pause/resume platform render pacing and audio. */
+	static void RegisterPlatformPauseHandler(TFunction<void(bool)> InHandler);
+
+	/** Send a message from Unreal to the native host (safe to call from any thread). */
+	static void SendMessageToHost(const FString& Target, const FString& Method, const FString& Payload);
+
+	/**
+	 * Enqueue a message from the native host into Unreal (safe to call from any thread).
+	 * Built-in "__embed" system messages ("ping", "getMetrics", "trimMemory", "setPause")
+	 * are handled automatically; all other messages are dispatched on the Game Thread to
+	 * FOnUnrealEmbedNativeMessage and every active UUnrealEmbedSubsystem.
+	 */
+	static void DispatchHostMessage(const FString& Target, const FString& Method, const FString& Payload);
+
+	/** Notify the native host that Unreal is initialized and ready for bidirectional messaging. */
+	static void NotifyHostReady();
+
+	/** Pause or resume embedded rendering/ticking (safe to call from any thread). */
+	static void SetRenderingPaused(bool bInPaused);
+
+	/** Returns true when embedded rendering is currently paused by the host. */
+	static bool IsRenderingPaused();
+
+	/**
+	 * Trim engine memory (GC, texture/pool trim, malloc trim) when the host unmounts or
+	 * backgrounds the embedded 3D view. Safe to call from any thread.
+	 */
+	static void TrimMemoryForBackground();
+
+	/** Returns a JSON object string with live FPS, frame time, physical memory, and RHI metadata. */
+	static FString GetRuntimeMetricsJson();
+
+	/** Native C++ delegate broadcast on the Game Thread for every host message. */
+	static FOnUnrealEmbedNativeMessage& OnHostMessage();
+
+	/** Replay any host messages received before a listener bound to OnHostMessage. */
+	static void FlushPendingHostMessages();
+
+	/** Internal registration helpers called by UUnrealEmbedSubsystem. */
+	static void RegisterSubsystem(UUnrealEmbedSubsystem* Subsystem);
+	static void UnregisterSubsystem(UUnrealEmbedSubsystem* Subsystem);
+};

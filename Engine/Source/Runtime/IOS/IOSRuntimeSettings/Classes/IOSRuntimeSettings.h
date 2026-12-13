@@ -266,6 +266,18 @@ public:
 	UPROPERTY(GlobalConfig, EditAnywhere, Category = Build, meta = (DisplayName = "Generate xcode archive package"))
 	bool bGenerateXCArchive;
 
+	// Package the iOS target as an embeddable dynamic framework (.framework / .xcframework + CocoaPod .podspec) instead of a standalone .app/.ipa
+	UPROPERTY(GlobalConfig, EditAnywhere, Category = Build, meta = (DisplayName = "Build as Embeddable Library (.xcframework)"))
+	bool bBuildAsLibrary;
+
+	// Optional custom framework name when bBuildAsLibrary is true (defaults to "UnrealEngine")
+	UPROPERTY(GlobalConfig, EditAnywhere, Category = Build, meta = (EditCondition = "bBuildAsLibrary", DisplayName = "Library Framework Name"))
+	FString LibraryFrameworkName;
+
+	// Generate an .xcframework and CocoaPod .podspec during UAT Package when bBuildAsLibrary is true
+	UPROPERTY(GlobalConfig, EditAnywhere, Category = Build, meta = (EditCondition = "bBuildAsLibrary", DisplayName = "Generate XCFramework and Podspec"))
+	bool bGenerateXCFramework;
+
 	// Does the app require use of NON-standard encryption
 	UPROPERTY(GlobalConfig, EditAnywhere, Category = Build, meta = (DisplayName = "ITSAppUsesNonExemptEncryption plist value"))
 	bool bUsesNonExemptEncryption;

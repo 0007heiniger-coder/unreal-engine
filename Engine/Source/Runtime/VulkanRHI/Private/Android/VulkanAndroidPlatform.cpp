@@ -657,9 +657,7 @@ extern bool IsInAndroidEventThread();
 
 namespace AndroidVulkan
 {
-#if USE_ANDROID_STANDALONE
 	static std::atomic<bool> bWaitingForWindowCreated{false};
-#endif
 
 	static void OnLostWindow(TOptional<FAndroidWindow::FNativeAccessor> WindowContainer)
 	{
@@ -720,9 +718,10 @@ namespace AndroidVulkan
 
 		UE_LOGF(LogVulkanRHI, Log, "OnFoundWindow:");
 
-#if USE_ANDROID_STANDALONE
-		bWaitingForWindowCreated.store(true);
-#endif
+		if (FAndroidMisc::IsEmbeddedMode() || USE_ANDROID_STANDALONE)
+		{
+			bWaitingForWindowCreated.store(true);
+		}
 		FGraphEventRef OnComplete = FGraphEvent::CreateGraphEvent();
 		ENQUEUE_RENDER_COMMAND(OnAndroidFoundWindow)([OnComplete, &WindowContext](FRHICommandListImmediate& RHICmdList) mutable
 			{
@@ -766,12 +765,10 @@ namespace AndroidVulkan
 	}
 }
 
-#if USE_ANDROID_STANDALONE
 bool FVulkanAndroidPlatform::IsWaitingForWindowCreated()
 {
 	return AndroidVulkan::bWaitingForWindowCreated.load();
 }
-#endif
 
 // Old window behavior window recreate function.
 // Moved to platform specific code from VulkanRHI.cpp.
@@ -852,7 +849,6 @@ void FVulkanAndroidPlatform::OverridePlatformHandlers(bool bInit)
 		{
 			UE::FAndroidPlatformDynamicRHI::SetRHIOnReleaseWindowCallback(AndroidVulkan::OnLostWindow);
 			UE::FAndroidPlatformDynamicRHI::SetRHIOnReInitWindowCallback(AndroidVulkan::OnFoundWindow);
-#if USE_ANDROID_STANDALONE
 			UE::FAndroidPlatformDynamicRHI::SetRHIOnWindowCreatedCallback(
 				[]()
 				{
@@ -869,7 +865,6 @@ void FVulkanAndroidPlatform::OverridePlatformHandlers(bool bInit)
 						});
 					});
 				});
-#endif
 		}
 		else
 		{
@@ -1001,7 +996,7 @@ VkResult FVulkanAndroidPlatform::CreateSwapchainKHR(FVulkanPlatformWindowContext
 	if (Result == VK_SUCCESS)
 	{
 #if USE_ANDROID_VULKAN_SWAPPY
-		if (FVulkanAndroidPlatform::bSwappyEnabledAtRHIInit)
+		if (FVulkanAndroidPlatform::bSwappyEnabledAtRHIInit && !FAndroidMisc::IsEmbeddedMode())
 		{
 			JNIEnv* Env = FAndroidApplication::GetJavaEnv();
 			if (ensure(Env))

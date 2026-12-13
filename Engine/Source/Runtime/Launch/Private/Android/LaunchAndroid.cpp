@@ -16,7 +16,11 @@
 #include "Android/AndroidJniNativeCalls.h"
 #include <android/asset_manager.h>
 #include <android/asset_manager_jni.h>
+#include <android/native_window_jni.h>
 #include <android/log.h>
+#include <unistd.h>
+#include <atomic>
+#include "UnrealEmbedModule.h"
 #include <cpu-features.h>
 #include <android_native_app_glue.h>
 #include <cstdio>
@@ -212,6 +216,8 @@ FString GAndroidCommandLine;
 extern void* GAndroidWindowOverride;
 extern int GSurfaceViewWidth;
 extern int GSurfaceViewHeight;
+
+static FString GEmbedCommandLineAppend;
 
 static bool bDidCompleteEngineInit = false;
 
@@ -498,6 +504,13 @@ static void InitCommandLine()
 	FPlatformMisc::LowLevelOutputDebugStringf(TEXT("UE_ANDROID_COMMAND_LINE_APPEND: %s"), TEXT(UE_ANDROID_COMMAND_LINE_APPEND));
 #endif
 
+	if (!GEmbedCommandLineAppend.IsEmpty())
+	{
+		FCommandLine::Append(TEXT(" "));
+		FCommandLine::Append(*GEmbedCommandLineAppend);
+		FPlatformMisc::LowLevelOutputDebugStringf(TEXT("UnrealEmbed commandline append: %s"), *GEmbedCommandLineAppend);
+	}
+
 }
 
 extern void AndroidThunkCpp_DismissSplashScreen();
@@ -583,8 +596,11 @@ int32 AndroidMain(struct android_app* state)
 	// Force the first call to GetJavaEnv() to happen on the game thread, allowing subsequent calls to occur on any thread
 	FAndroidApplication::GetJavaEnv();
 #if !USE_ANDROID_STANDALONE
-	// Set window format to 8888
-	ANativeActivity_setWindowFormat(state->activity, WINDOW_FORMAT_RGBA_8888);
+	// Set window format to 8888 (skip in embedded mode where there is no NativeActivity)
+	if (state && state->activity)
+	{
+		ANativeActivity_setWindowFormat(state->activity, WINDOW_FORMAT_RGBA_8888);
+	}
 #endif
 
 #if !UE_BUILD_SHIPPING && USE_ANDROID_STANDALONE
@@ -727,7 +743,7 @@ int32 AndroidMain(struct android_app* state)
 	}
 
 	// register callback for native window resize
-	if (GAndroidEnableNativeResizeEvent)
+	if (GAndroidEnableNativeResizeEvent && state && state->activity && state->activity->callbacks)
 	{
 		state->activity->callbacks->onNativeWindowResized = OnNativeWindowResized;
 	}
@@ -1538,8 +1554,11 @@ static void ActivateApp_EventThread()
 
 	FPreLoadScreenManager::EnableRendering(true);
 
-	extern void AndroidThunkCpp_ShowHiddenAlertDialog();
-	AndroidThunkCpp_ShowHiddenAlertDialog();	
+	if (!FAndroidMisc::IsEmbeddedMode())
+	{
+		extern void AndroidThunkCpp_ShowHiddenAlertDialog();
+		AndroidThunkCpp_ShowHiddenAlertDialog();
+	}
 }
 
 extern void BlockRendering();
@@ -1551,6 +1570,10 @@ static void OnNewWindow_EventThread(ANativeWindow* NewNativeWindow, ANativeWindo
 	UE_LOGF(LogAndroid, Log, "event thread, new window");
 
 	TOptional<FAndroidWindow::FNativeAccessor> WindowAccessor = FAndroidWindowManager::Get().FindFromANativeWindow(true, true, OldNativeWindow);
+	if (!WindowAccessor.IsSet() && FAndroidMisc::IsEmbeddedMode())
+	{
+		WindowAccessor = FAndroidWindowManager::Get().FindFromANativeWindow(true, false, nullptr);
+	}
 	if (WindowAccessor.IsSet())
 	{
 		// Update the window handle, this will be used by the RHI callback.
@@ -1735,7 +1758,7 @@ static void OnAppCommandCB(struct android_app* app, int32_t cmd)
 		}
 #else
 		STANDALONE_DEBUG_LOGf(LogAndroid, TEXT("Case APP_CMD_INIT_WINDOW"));
-		FAppEventManager::GetInstance()->HandleWindowCreated_EventThread(app->pendingWindow);
+		FAppEventManager::GetInstance()->HandleWindowCreated_EventThread(app->pendingWindow ? app->pendingWindow : app->window);
 		bHasWindow = true;
 #endif
 		UE_LOGF(LogAndroid, Log, "Case APP_CMD_INIT_WINDOW: bHasWindow=%d, bHasFocus=%d, bIsResumed=%d", bHasWindow, bHasFocus, bIsResumed);
@@ -1986,8 +2009,11 @@ static void OnAppCommandCB(struct android_app* app, int32_t cmd)
 		FAppEventManager::GetInstance()->EnqueueAppEvent(APP_EVENT_STATE_ON_DESTROY);
 
 		// Exit here, avoids having to unlock the window and letting the RHI's deal with invalid window.
-		extern void AndroidThunkCpp_ForceQuit();
-		AndroidThunkCpp_ForceQuit();
+		if (!FAndroidMisc::IsEmbeddedMode())
+		{
+			extern void AndroidThunkCpp_ForceQuit();
+			AndroidThunkCpp_ForceQuit();
+		}
 
 		break;
 	}
@@ -2376,6 +2402,413 @@ void JNICALL UE::Jni::Asis::FAsisGameActivity::nativeAppCommand(JNIEnv* jenv, jc
 }
 
 #endif // USE_ANDROID_STANDALONE
+
+// -----------------------------------------------------------------------------
+// Generic Unreal-as-a-Library (UnrealEmbedHost) Android Runtime Bridge
+// -----------------------------------------------------------------------------
+namespace UnrealEmbedAndroid
+{
+	struct FEmbedEventCommand
+	{
+		int32_t Cmd;
+		ANativeWindow* Window;
+		int32_t Width;
+		int32_t Height;
+		FEvent* CompletionEvent;
+	};
+
+	static struct android_app GEmbedAndroidApp = {};
+	static pthread_t GEmbedMainThread = 0;
+	static std::atomic<bool> GEmbedStarted{ false };
+	static std::atomic<bool> GEmbedPipeReady{ false };
+	static jclass GEmbedHostClass = nullptr;
+	static jmethodID GEmbedOnMessageMethod = nullptr;
+	static jmethodID GEmbedOnReadyMethod = nullptr;
+
+	static bool WriteCommandToPipe(const FEmbedEventCommand& Cmd)
+	{
+		if (!GEmbedPipeReady.load(std::memory_order_acquire) || GEmbedAndroidApp.msgwrite <= 0)
+		{
+			return false;
+		}
+		const ssize_t Written = write(GEmbedAndroidApp.msgwrite, &Cmd, sizeof(Cmd));
+		return Written == static_cast<ssize_t>(sizeof(Cmd));
+	}
+
+	static void EmbedProcessCmd(struct android_app* App, struct android_poll_source* Source)
+	{
+		FEmbedEventCommand Msg = {};
+		uint8* Dst = reinterpret_cast<uint8*>(&Msg);
+		size_t Remaining = sizeof(Msg);
+		while (Remaining > 0)
+		{
+			const ssize_t ReadBytes = read(App->msgread, Dst, Remaining);
+			if (ReadBytes <= 0)
+			{
+				return;
+			}
+			Dst += ReadBytes;
+			Remaining -= static_cast<size_t>(ReadBytes);
+		}
+
+		switch (Msg.Cmd)
+		{
+		case APP_CMD_INIT_WINDOW:
+		{
+			if (App->window != nullptr && App->window != Msg.Window)
+			{
+				OnAppCommandCB(App, APP_CMD_TERM_WINDOW);
+				ANativeWindow_release(App->window);
+				App->window = nullptr;
+				App->pendingWindow = nullptr;
+			}
+			App->window = Msg.Window;
+			App->pendingWindow = Msg.Window;
+			if (Msg.Width > 0 && Msg.Height > 0)
+			{
+				GSurfaceViewWidth = Msg.Width;
+				GSurfaceViewHeight = Msg.Height;
+			}
+			if (App->window != nullptr)
+			{
+				OnAppCommandCB(App, APP_CMD_INIT_WINDOW);
+				if (bIsResumed)
+				{
+					bHasFocus = true;
+					OnAppCommandCB(App, APP_CMD_GAINED_FOCUS);
+				}
+			}
+			break;
+		}
+		case APP_CMD_WINDOW_RESIZED:
+		{
+			if (App->window != nullptr)
+			{
+				if (Msg.Width > 0 && Msg.Height > 0)
+				{
+					GSurfaceViewWidth = Msg.Width;
+					GSurfaceViewHeight = Msg.Height;
+				}
+				OnAppCommandCB(App, APP_CMD_WINDOW_RESIZED);
+			}
+			break;
+		}
+		case APP_CMD_TERM_WINDOW:
+		{
+			if (App->window != nullptr)
+			{
+				OnAppCommandCB(App, APP_CMD_TERM_WINDOW);
+				ANativeWindow_release(App->window);
+				App->window = nullptr;
+				App->pendingWindow = nullptr;
+			}
+			break;
+		}
+		case APP_CMD_GAINED_FOCUS:
+			bHasFocus = true;
+			OnAppCommandCB(App, APP_CMD_GAINED_FOCUS);
+			break;
+		case APP_CMD_LOST_FOCUS:
+			bHasFocus = false;
+			OnAppCommandCB(App, APP_CMD_LOST_FOCUS);
+			break;
+		default:
+			OnAppCommandCB(App, Msg.Cmd);
+			break;
+		}
+
+		if (Msg.CompletionEvent != nullptr)
+		{
+			Msg.CompletionEvent->Trigger();
+		}
+	}
+
+	static void SendMessageToJavaHost(const FString& Target, const FString& Method, const FString& Payload)
+	{
+		if (GEmbedHostClass == nullptr || GEmbedOnMessageMethod == nullptr)
+		{
+			return;
+		}
+		JNIEnv* Env = AndroidJavaEnv::GetJavaEnv();
+		if (!Env)
+		{
+			return;
+		}
+		auto JTarget = FJavaHelper::ToJavaString(Env, Target);
+		auto JMethod = FJavaHelper::ToJavaString(Env, Method);
+		auto JPayload = FJavaHelper::ToJavaString(Env, Payload);
+		Env->CallStaticVoidMethod(GEmbedHostClass, GEmbedOnMessageMethod, *JTarget, *JMethod, *JPayload);
+		if (Env->ExceptionCheck())
+		{
+			Env->ExceptionDescribe();
+			Env->ExceptionClear();
+		}
+	}
+
+	static void NotifyJavaHostReady()
+	{
+		if (GEmbedHostClass == nullptr || GEmbedOnReadyMethod == nullptr)
+		{
+			return;
+		}
+		JNIEnv* Env = AndroidJavaEnv::GetJavaEnv();
+		if (!Env)
+		{
+			return;
+		}
+		Env->CallStaticVoidMethod(GEmbedHostClass, GEmbedOnReadyMethod);
+		if (Env->ExceptionCheck())
+		{
+			Env->ExceptionDescribe();
+			Env->ExceptionClear();
+		}
+	}
+
+	static void JNICALL NativeStartEngine(JNIEnv* Env, jclass Clazz, jobject HostActivity, jstring ExtraCommandLine)
+	{
+		if (HostActivity != nullptr)
+		{
+			AndroidJavaEnv::SetHostActivityThis(HostActivity);
+		}
+
+		if (GEmbedStarted.exchange(true, std::memory_order_acq_rel))
+		{
+			return;
+		}
+
+		FAndroidMisc::SetEmbeddedMode(true);
+		FUnrealEmbedBridge::SetEmbeddedMode(true);
+
+		if (ExtraCommandLine != nullptr)
+		{
+			GEmbedCommandLineAppend = FJavaHelper::FStringFromParam(Env, ExtraCommandLine);
+		}
+
+		FUnrealEmbedBridge::RegisterHostMessageSender([](const FString& Target, const FString& Method, const FString& Payload)
+		{
+			SendMessageToJavaHost(Target, Method, Payload);
+		});
+		FUnrealEmbedBridge::RegisterHostReadyCallback([]()
+		{
+			NotifyJavaHostReady();
+		});
+		FUnrealEmbedBridge::RegisterPlatformPauseHandler([](bool bPaused)
+		{
+			FEmbedEventCommand Cmd = { bPaused ? APP_CMD_PAUSE : APP_CMD_RESUME, nullptr, 0, 0, nullptr };
+			WriteCommandToPipe(Cmd);
+		});
+
+		int PipeFds[2] = { -1, -1 };
+		if (pipe(PipeFds) != 0)
+		{
+			__android_log_print(ANDROID_LOG_ERROR, "UE_EMBED", "Failed to create embedded EventWorker pipe");
+			return;
+		}
+
+		FMemory::Memzero(&GEmbedAndroidApp, sizeof(GEmbedAndroidApp));
+		GEmbedAndroidApp.activity = nullptr;
+		GEmbedAndroidApp.msgread = PipeFds[0];
+		GEmbedAndroidApp.msgwrite = PipeFds[1];
+		GEmbedAndroidApp.cmdPollSource.id = LOOPER_ID_MAIN;
+		GEmbedAndroidApp.cmdPollSource.app = &GEmbedAndroidApp;
+		GEmbedAndroidApp.cmdPollSource.process = &EmbedProcessCmd;
+
+		GNativeAndroidApp = &GEmbedAndroidApp;
+		GResumeMainInit = true;
+		GEmbedPipeReady.store(true, std::memory_order_release);
+
+		pthread_attr_t EventAttr;
+		pthread_attr_init(&EventAttr);
+		pthread_attr_setdetachstate(&EventAttr, PTHREAD_CREATE_DETACHED);
+		pthread_create(&G_AndroidEventThread, &EventAttr, AndroidEventThreadWorker, &GEmbedAndroidApp);
+		pthread_attr_destroy(&EventAttr);
+
+		// Wait briefly for EventWorker to initialize EventThreadID and ALooper
+		for (int32 WaitIter = 0; WaitIter < 200 && EventThreadID == 0; ++WaitIter)
+		{
+			FPlatformProcess::Sleep(0.005f);
+		}
+
+		pthread_attr_t MainAttr;
+		pthread_attr_init(&MainAttr);
+		pthread_attr_setdetachstate(&MainAttr, PTHREAD_CREATE_DETACHED);
+		pthread_create(&GEmbedMainThread, &MainAttr, AndroidMain, &GEmbedAndroidApp);
+		pthread_attr_destroy(&MainAttr);
+
+		__android_log_print(ANDROID_LOG_INFO, "UE_EMBED", "UnrealEmbedHost started EventWorker (tid=%u) and AndroidMain", EventThreadID);
+	}
+
+	static void JNICALL NativeUpdateHostActivity(JNIEnv* Env, jclass Clazz, jobject HostActivity)
+	{
+		AndroidJavaEnv::SetHostActivityThis(HostActivity);
+	}
+
+	static void JNICALL NativeOnSurfaceCreated(JNIEnv* Env, jclass Clazz, jobject JavaSurface, jint Width, jint Height)
+	{
+		if (JavaSurface == nullptr)
+		{
+			return;
+		}
+		ANativeWindow* NativeWindow = ANativeWindow_fromSurface(Env, JavaSurface);
+		if (NativeWindow == nullptr)
+		{
+			return;
+		}
+		FEmbedEventCommand Cmd = { APP_CMD_INIT_WINDOW, NativeWindow, Width, Height, nullptr };
+		if (!WriteCommandToPipe(Cmd))
+		{
+			ANativeWindow_release(NativeWindow);
+		}
+	}
+
+	static void JNICALL NativeOnSurfaceChanged(JNIEnv* Env, jclass Clazz, jint Width, jint Height)
+	{
+		FEmbedEventCommand Cmd = { APP_CMD_WINDOW_RESIZED, nullptr, Width, Height, nullptr };
+		WriteCommandToPipe(Cmd);
+	}
+
+	static void JNICALL NativeOnSurfaceDestroyed(JNIEnv* Env, jclass Clazz)
+	{
+		if (!GEmbedPipeReady.load(std::memory_order_acquire))
+		{
+			return;
+		}
+		FEvent* DoneEvent = FPlatformProcess::GetSynchEventFromPool(true);
+		FEmbedEventCommand Cmd = { APP_CMD_TERM_WINDOW, nullptr, 0, 0, DoneEvent };
+		if (WriteCommandToPipe(Cmd))
+		{
+			DoneEvent->Wait(3000);
+		}
+		FPlatformProcess::ReturnSynchEventToPool(DoneEvent);
+	}
+
+	static void JNICALL NativeOnHostLifecycle(JNIEnv* Env, jclass Clazz, jint LifecycleCmd)
+	{
+		int32_t AppCmd = -1;
+		switch (LifecycleCmd)
+		{
+		case 0: AppCmd = APP_CMD_START; break;
+		case 1: AppCmd = APP_CMD_RESUME; break;
+		case 2: AppCmd = APP_CMD_PAUSE; break;
+		case 3: AppCmd = APP_CMD_STOP; break;
+		case 4: AppCmd = APP_CMD_GAINED_FOCUS; break;
+		case 5: AppCmd = APP_CMD_LOST_FOCUS; break;
+		case 6: AppCmd = APP_CMD_LOW_MEMORY; break;
+		default: break;
+		}
+		if (AppCmd >= 0)
+		{
+			FEmbedEventCommand Cmd = { AppCmd, nullptr, 0, 0, nullptr };
+			WriteCommandToPipe(Cmd);
+		}
+	}
+
+	static void JNICALL NativeOnTouchEvent(JNIEnv* Env, jclass Clazz, jint PointerId, jint Action, jfloat X, jfloat Y, jint ViewWidth, jint ViewHeight)
+	{
+		if (ViewWidth <= 0 || ViewHeight <= 0)
+		{
+			return;
+		}
+		TouchType Type = TouchMoved;
+		switch (Action)
+		{
+		case 0: Type = TouchBegan; break;
+		case 1: Type = TouchMoved; break;
+		case 2: Type = TouchEnded; break;
+		case 3: Type = TouchEnded; break;
+		default: return;
+		}
+
+		const FPlatformRect ScreenRect = FAndroidWindow::GetScreenRect(true);
+		const float NormX = FMath::Clamp(X / static_cast<float>(ViewWidth), 0.0f, 1.0f);
+		const float NormY = FMath::Clamp(Y / static_cast<float>(ViewHeight), 0.0f, 1.0f);
+		const float ScaledX = NormX * FMath::Max(1.0f, static_cast<float>(ScreenRect.Right - 1));
+		const float ScaledY = NormY * FMath::Max(1.0f, static_cast<float>(ScreenRect.Bottom - 1));
+
+		TArray<TouchInput> TouchesArray;
+		TouchInput TouchMessage;
+		TouchMessage.DeviceId = 0;
+		TouchMessage.Handle = PointerId;
+		TouchMessage.Type = Type;
+		TouchMessage.Position = FVector2D(ScaledX, ScaledY);
+		TouchMessage.LastPosition = FVector2D(ScaledX, ScaledY);
+		TouchesArray.Add(TouchMessage);
+		FAndroidInputInterface::QueueTouchInput(TouchesArray);
+	}
+
+	static void JNICALL NativeSendMessageToUnreal(JNIEnv* Env, jclass Clazz, jstring Target, jstring Method, jstring Payload)
+	{
+		const FString TargetStr = FJavaHelper::FStringFromParam(Env, Target);
+		const FString MethodStr = FJavaHelper::FStringFromParam(Env, Method);
+		const FString PayloadStr = FJavaHelper::FStringFromParam(Env, Payload);
+		FUnrealEmbedBridge::DispatchHostMessage(TargetStr, MethodStr, PayloadStr);
+	}
+
+	static void JNICALL NativeTrimMemory(JNIEnv* Env, jclass Clazz)
+	{
+		FUnrealEmbedBridge::TrimMemoryForBackground();
+	}
+
+	static void JNICALL NativeSetRenderingPaused(JNIEnv* Env, jclass Clazz, jboolean bPaused)
+	{
+		FUnrealEmbedBridge::SetRenderingPaused(bPaused != JNI_FALSE);
+	}
+}
+
+void RegisterUnrealEmbedHostNatives(JNIEnv* Env)
+{
+	if (!Env)
+	{
+		return;
+	}
+
+	jclass LocalClass = Env->FindClass("com/epicgames/unreal/UnrealEmbedHost");
+	if (LocalClass == nullptr)
+	{
+		Env->ExceptionClear();
+		return;
+	}
+
+	UnrealEmbedAndroid::GEmbedHostClass = static_cast<jclass>(Env->NewGlobalRef(LocalClass));
+	Env->DeleteLocalRef(LocalClass);
+
+	UnrealEmbedAndroid::GEmbedOnMessageMethod = Env->GetStaticMethodID(
+		UnrealEmbedAndroid::GEmbedHostClass,
+		"onUnrealMessage",
+		"(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V");
+	if (Env->ExceptionCheck())
+	{
+		Env->ExceptionClear();
+	}
+
+	UnrealEmbedAndroid::GEmbedOnReadyMethod = Env->GetStaticMethodID(
+		UnrealEmbedAndroid::GEmbedHostClass,
+		"onUnrealReady",
+		"()V");
+	if (Env->ExceptionCheck())
+	{
+		Env->ExceptionClear();
+	}
+
+	static const JNINativeMethod Methods[] = {
+		{ "nativeStartEngine", "(Landroid/app/Activity;Ljava/lang/String;)V", reinterpret_cast<void*>(&UnrealEmbedAndroid::NativeStartEngine) },
+		{ "nativeUpdateHostActivity", "(Landroid/app/Activity;)V", reinterpret_cast<void*>(&UnrealEmbedAndroid::NativeUpdateHostActivity) },
+		{ "nativeOnSurfaceCreated", "(Landroid/view/Surface;II)V", reinterpret_cast<void*>(&UnrealEmbedAndroid::NativeOnSurfaceCreated) },
+		{ "nativeOnSurfaceChanged", "(II)V", reinterpret_cast<void*>(&UnrealEmbedAndroid::NativeOnSurfaceChanged) },
+		{ "nativeOnSurfaceDestroyed", "()V", reinterpret_cast<void*>(&UnrealEmbedAndroid::NativeOnSurfaceDestroyed) },
+		{ "nativeOnHostLifecycle", "(I)V", reinterpret_cast<void*>(&UnrealEmbedAndroid::NativeOnHostLifecycle) },
+		{ "nativeOnTouchEvent", "(IIFFII)V", reinterpret_cast<void*>(&UnrealEmbedAndroid::NativeOnTouchEvent) },
+		{ "nativeSendMessageToUnreal", "(Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V", reinterpret_cast<void*>(&UnrealEmbedAndroid::NativeSendMessageToUnreal) },
+		{ "nativeTrimMemory", "()V", reinterpret_cast<void*>(&UnrealEmbedAndroid::NativeTrimMemory) },
+		{ "nativeSetRenderingPaused", "(Z)V", reinterpret_cast<void*>(&UnrealEmbedAndroid::NativeSetRenderingPaused) },
+	};
+
+	if (Env->RegisterNatives(UnrealEmbedAndroid::GEmbedHostClass, Methods, UE_ARRAY_COUNT(Methods)) < 0)
+	{
+		Env->ExceptionDescribe();
+		Env->ExceptionClear();
+	}
+}
 
 
 //Wraps __cxa_atexit and avoids registering any destructors for static objects to save startup time

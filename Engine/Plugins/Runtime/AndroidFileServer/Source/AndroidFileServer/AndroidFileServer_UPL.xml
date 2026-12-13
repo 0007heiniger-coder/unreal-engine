@@ -3,6 +3,15 @@
 	<init>
 		<log text="AndroidFileServer Plugin Init"/>
 		<setBoolFromProperty result="bEnabled" ini="Engine" section="/Script/AndroidFileServerEditor.AndroidFileServerRuntimeSettings" property="bEnablePlugin" default="true"/>
+		<setBoolFromProperty result="bBuildAsLibraryIni" ini="Engine" section="/Script/AndroidRuntimeSettings.AndroidRuntimeSettings" property="bBuildAsLibrary" default="false"/>
+		<setBoolIsEqual result="bBuildAsLibraryCtx" arg1="$S(bBuildAsLibrary)" arg2="true"/>
+		<setBoolOr result="bBuildAsLibraryEffective" arg1="$B(bBuildAsLibraryIni)" arg2="$B(bBuildAsLibraryCtx)"/>
+		<if condition="bBuildAsLibraryEffective">
+			<true>
+				<log text="Disabling AndroidFileServer because bBuildAsLibrary is enabled"/>
+				<setBool result="bEnabled" value="false"/>
+			</true>
+		</if>
 		<setBoolFromProperty result="bAllowNetworkConnection" ini="Engine" section="/Script/AndroidFileServerEditor.AndroidFileServerRuntimeSettings" property="bAllowNetworkConnection" default="true"/>
 		<setBoolFromProperty result="bIncludeInShipping" ini="Engine" section="/Script/AndroidFileServerEditor.AndroidFileServerRuntimeSettings" property="bIncludeInShipping" default="false"/>
 		<setBoolFromProperty result="bAllowExternalStartInShipping" ini="Engine" section="/Script/AndroidFileServerEditor.AndroidFileServerRuntimeSettings" property="bAllowExternalStartInShipping" default="false"/>

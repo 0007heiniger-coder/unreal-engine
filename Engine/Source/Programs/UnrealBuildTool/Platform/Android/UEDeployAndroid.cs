@@ -119,16 +119,26 @@ namespace UnrealBuildTool
 		public bool bNoObbs = false;
 		bool IAndroidDeploy.bNoObbs => bNoObbs;
 
+		/// <summary>
+		/// Build an embeddable Android Library (.aar) instead of a standalone APK/AAB.
+		/// </summary>
+		[CommandLine("-BuildAsLibrary", Value = "true")]
+		public bool bBuildAsLibraryFlag = false;
+
+		protected bool bBuildAsLibrary = false;
+
 		public UEDeployAndroid(FileReference? InProjectFile, bool InForcePackageData, ILogger InLogger)
 			: base(InLogger)
 		{
 			ProjectFile = InProjectFile;
 
-			// read the ini value and OR with the command line value
-			bool IniValue = ReadPackageDataInsideApkFromIni(null);
-			bPackageDataInsideApk = InForcePackageData || IniValue == true;
-
 			CommandLine.ParseArguments(Environment.GetCommandLineArgs(), this, Logger);
+
+			bBuildAsLibrary = bBuildAsLibraryFlag || ReadBuildAsLibraryFromIni(null);
+
+			// read the ini value and OR with the command line value (library AARs always bundle data inside assets)
+			bool IniValue = ReadPackageDataInsideApkFromIni(null);
+			bPackageDataInsideApk = bBuildAsLibrary || InForcePackageData || IniValue == true;
 		}
 
 		private UnrealPluginLanguage? UPL = null;
@@ -177,6 +187,7 @@ namespace UnrealBuildTool
 			}
 
 			UPL = new UnrealPluginLanguage(ProjectFile, inPluginExtraData, Archs, ManifestXMLNamespaces, UnrealTargetPlatform.Android, Logger);
+			UPL.SetGlobalContextVariable("bBuildAsLibrary", bBuildAsLibrary ? "true" : "false");
 			UPLHashCode = UPL.GetUPLHash();
 			//			APL.SetTrace();
 		}
@@ -315,6 +326,18 @@ namespace UnrealBuildTool
 		public bool GetPackageDataInsideApk()
 		{
 			return bPackageDataInsideApk;
+		}
+
+		public bool GetBuildAsLibrary()
+		{
+			return bBuildAsLibrary;
+		}
+
+		protected bool ReadBuildAsLibraryFromIni(ConfigHierarchy? Ini)
+		{
+			Ini ??= GetConfigCacheIni(ConfigHierarchyType.Engine);
+			Ini.GetBool("/Script/AndroidRuntimeSettings.AndroidRuntimeSettings", "bBuildAsLibrary", out bool bIniBuildAsLibrary);
+			return bIniBuildAsLibrary;
 		}
 
 		/// <summary>
@@ -2333,6 +2356,7 @@ LD_HWASAN=1 exec $cmd";
 			CurrentSettings.AppendLine(String.Format("bForDistribution={0}", bForDistribution));
 			CurrentSettings.AppendLine(String.Format("bMakeSeparateApks={0}", bMakeSeparateApks));
 			CurrentSettings.AppendLine(String.Format("bPackageDataInsideApk={0}", bPackageDataInsideApk));
+			CurrentSettings.AppendLine(String.Format("bBuildAsLibrary={0}", bBuildAsLibrary));
 			CurrentSettings.AppendLine(String.Format("bDisableVerifyOBBOnStartUp={0}", bDisableVerifyOBBOnStartUp));
 			CurrentSettings.AppendLine(String.Format("bUseExternalFilesDir={0}", bUseExternalFilesDir));
 			CurrentSettings.AppendLine(String.Format("UPLHashCode={0}", UPLHashCode));
@@ -2972,6 +2996,7 @@ LD_HWASAN=1 exec $cmd";
 			Ini.GetArray("/Script/AndroidRuntimeSettings.AndroidRuntimeSettings", "ExtraPermissions", out List<string>? ExtraPermissions);
 			bool bPackageForMetaQuest = IsPackagingForMetaQuest(CookFlavor, Ini);
 			Ini.GetBool("OnlineSubsystemGooglePlay.Store", "bSupportsInAppPurchasing", out bool bEnableIAP);
+			Ini.GetBool("/Script/AndroidRuntimeSettings.AndroidRuntimeSettings", "bEnableGooglePlaySupport", out bool bEnableGooglePlaySupport);
 			Ini.GetBool("/Script/AndroidRuntimeSettings.AndroidRuntimeSettings", "bShowLaunchImage", out bool bShowLaunchImage);
 			Ini.GetBool("/Script/AndroidRuntimeSettings.AndroidRuntimeSettings", "bSupportAdMob", out bool bSupportAdMob);
 			Ini.GetBool("/Script/AndroidRuntimeSettings.AndroidRuntimeSettings", "bValidateTextureFormats", out bool bValidateTextureFormats);
@@ -3089,20 +3114,27 @@ LD_HWASAN=1 exec $cmd";
 			Text.AppendLine(XML_HEADER);
 			Text.AppendLine($"<manifest {String.Join(" ", UPL!.GetNamespaces())}");
 
-			if (ExtraManifestNodeTags != null)
+			if (!bBuildAsLibrary)
 			{
-				foreach (string Line in ExtraManifestNodeTags)
+				if (ExtraManifestNodeTags != null)
 				{
-					Text.AppendLine("          " + Line);
+					foreach (string Line in ExtraManifestNodeTags)
+					{
+						Text.AppendLine("          " + Line);
+					}
 				}
+				Text.AppendLine(String.Format("          android:installLocation=\"{0}\"", InstallLocation));
+				Text.AppendLine(String.Format("          android:versionCode=\"{0}\"", StoreVersion));
+				Text.AppendLine(String.Format("          android:versionName=\"{0}\">", VersionDisplayName));
 			}
-			Text.AppendLine(String.Format("          android:installLocation=\"{0}\"", InstallLocation));
-			Text.AppendLine(String.Format("          android:versionCode=\"{0}\"", StoreVersion));
-			Text.AppendLine(String.Format("          android:versionName=\"{0}\">", VersionDisplayName));
+			else
+			{
+				Text.AppendLine(">");
+			}
 
 			Text.AppendLine("");
 
-			if (TargetSDKVersion >= 30)
+			if (!bBuildAsLibrary && TargetSDKVersion >= 30)
 			{
 				Text.AppendLine("\t<queries>");
 				Text.AppendLine("\t\t<intent>");
@@ -3118,152 +3150,160 @@ LD_HWASAN=1 exec $cmd";
 				Text.AppendLine("\t</queries>");
 			}
 
-			Text.AppendLine("\t<!-- Application Definition -->");
-			Text.AppendLine("\t<application android:label=\"@string/app_name\"");
-			Text.AppendLine("\t             android:icon=\"@drawable/icon\"");
-			
-			bool bRequestedLegacyExternalStorage = false;
-			if (ExtraApplicationNodeTags != null)
-			{
-				foreach (string Line in ExtraApplicationNodeTags)
-				{
-					if (Line.Contains("requestLegacyExternalStorage", StringComparison.Ordinal))
-					{
-						bRequestedLegacyExternalStorage = true;
-					}
-					Text.AppendLine("\t             " + Line);
-				}
-			}
-			Text.AppendLine("\t             android:hardwareAccelerated=\"true\"");
-			Text.AppendLine("\t				android:name=\"com.epicgames.unreal.GameApplication\"");
-			if (!bIsForDistribution && SDKLevelInt >= 29 && !bRequestedLegacyExternalStorage)
-			{
-				// work around scoped storage for non-distribution for SDK 29; add to ExtraApplicationNodeTags if you need it for distribution
-				Text.AppendLine("\t				android:requestLegacyExternalStorage=\"true\"");
-			}
-
-			if (TargetSDKVersion >= 36)
-			{
-				// opt out of new back button behavior for now
-				Text.AppendLine("\t             android:enableOnBackInvokedCallback=\"false\"");
-			}
-
-			// Max supported aspect ratio
 			string MaxAspectRatioString = MaxAspectRatioValue.ToString("f", System.Globalization.CultureInfo.InvariantCulture);
-			if (TargetSDKVersion >= 29)
+
+			Text.AppendLine("\t<!-- Application Definition -->");
+			if (bBuildAsLibrary)
 			{
-				if(MinAspectRatioValue > 0.0)
+				Text.AppendLine("\t<application>");
+			}
+			else
+			{
+				Text.AppendLine("\t<application android:label=\"@string/app_name\"");
+				Text.AppendLine("\t             android:icon=\"@drawable/icon\"");
+			
+				bool bRequestedLegacyExternalStorage = false;
+				if (ExtraApplicationNodeTags != null)
 				{
-					string MinAspectRatioString = MinAspectRatioValue.ToString("f", System.Globalization.CultureInfo.InvariantCulture);
-					Text.AppendLine(String.Format("\t\t\tandroid:minAspectRatio=\"{0}\"", MinAspectRatioString));
+					foreach (string Line in ExtraApplicationNodeTags)
+					{
+						if (Line.Contains("requestLegacyExternalStorage", StringComparison.Ordinal))
+						{
+							bRequestedLegacyExternalStorage = true;
+						}
+						Text.AppendLine("\t             " + Line);
+					}
 				}
-				Text.AppendLine(String.Format("\t\t\tandroid:maxAspectRatio=\"{0}\"", MaxAspectRatioString));
-			}
-			Text.AppendLine("\t             android:hasCode=\"true\">");
-			if (TargetSDKVersion >= 36)
-			{
-				// for now allow restricted resizability TODO: remove for 37
-				Text.AppendLine("\t\t<property android:name=\"android.window.PROPERTY_COMPAT_ALLOW_RESTRICTED_RESIZABILITY\" android:value=\"true\"/>");
-			}
-			if (bShowLaunchImage)
-			{
-				// normal application settings
-				Text.AppendLine("\t\t<activity android:name=\"com.epicgames.unreal.SplashActivity\"");
-				Text.AppendLine("\t\t          android:exported=\"true\"");
-				Text.AppendLine("\t\t          android:label=\"@string/app_name\"");
-				Text.AppendLine("\t\t          android:theme=\"@style/UnrealSplashTheme\"");
-				Text.AppendLine("\t\t          android:launchMode=\"singleTask\"");
+				Text.AppendLine("\t             android:hardwareAccelerated=\"true\"");
+				Text.AppendLine("\t				android:name=\"com.epicgames.unreal.GameApplication\"");
+				if (!bIsForDistribution && SDKLevelInt >= 29 && !bRequestedLegacyExternalStorage)
+				{
+					// work around scoped storage for non-distribution for SDK 29; add to ExtraApplicationNodeTags if you need it for distribution
+					Text.AppendLine("\t				android:requestLegacyExternalStorage=\"true\"");
+				}
+
+				if (TargetSDKVersion >= 36)
+				{
+					// opt out of new back button behavior for now
+					Text.AppendLine("\t             android:enableOnBackInvokedCallback=\"false\"");
+				}
+
+				// Max supported aspect ratio
+				if (TargetSDKVersion >= 29)
+				{
+					if(MinAspectRatioValue > 0.0)
+					{
+						string MinAspectRatioString = MinAspectRatioValue.ToString("f", System.Globalization.CultureInfo.InvariantCulture);
+						Text.AppendLine(String.Format("\t\t\tandroid:minAspectRatio=\"{0}\"", MinAspectRatioString));
+					}
+					Text.AppendLine(String.Format("\t\t\tandroid:maxAspectRatio=\"{0}\"", MaxAspectRatioString));
+				}
+				Text.AppendLine("\t             android:hasCode=\"true\">");
+				if (TargetSDKVersion >= 36)
+				{
+					// for now allow restricted resizability TODO: remove for 37
+					Text.AppendLine("\t\t<property android:name=\"android.window.PROPERTY_COMPAT_ALLOW_RESTRICTED_RESIZABILITY\" android:value=\"true\"/>");
+				}
+				if (bShowLaunchImage)
+				{
+					// normal application settings
+					Text.AppendLine("\t\t<activity android:name=\"com.epicgames.unreal.SplashActivity\"");
+					Text.AppendLine("\t\t          android:exported=\"true\"");
+					Text.AppendLine("\t\t          android:label=\"@string/app_name\"");
+					Text.AppendLine("\t\t          android:theme=\"@style/UnrealSplashTheme\"");
+					Text.AppendLine("\t\t          android:launchMode=\"singleTask\"");
+					if (SDKLevelInt >= 24)
+					{
+						Text.AppendLine("\t\t          android:resizeableActivity=\"{0}\"", bAllowResizing ? "true" : "false");
+					}
+					Text.AppendLine(String.Format("\t\t          android:screenOrientation=\"{0}\"", Orientation));
+					Text.AppendLine(String.Format("\t\t          android:debuggable=\"{0}\">", bIsForDistribution ? "false" : "true"));
+					if (!bASISEnabled)
+					{
+						Text.AppendLine("\t\t\t<intent-filter>");
+						Text.AppendLine("\t\t\t\t<action android:name=\"android.intent.action.MAIN\" />");
+						Text.AppendLine(String.Format("\t\t\t\t<category android:name=\"android.intent.category.LAUNCHER\" />"));
+						Text.AppendLine("\t\t\t</intent-filter>");
+					}
+					Text.AppendLine("\t\t</activity>");
+					Text.AppendLine("\t\t<activity android:name=\"com.epicgames.unreal.GameActivity\"");
+					Text.AppendLine("\t\t          android:exported=\"true\"");
+					Text.AppendLine("\t\t          android:label=\"@string/app_name\"");
+					Text.AppendLine("\t\t          android:theme=\"@style/UnrealSplashTheme\"");
+					Text.AppendLine(bAddDensity ? "\t\t          android:configChanges=\"mcc|mnc|uiMode|density|screenSize|smallestScreenSize|screenLayout|orientation|keyboardHidden|keyboard|navigation|touchscreen|locale|fontScale|layoutDirection\""
+												: "\t\t          android:configChanges=\"mcc|mnc|uiMode|screenSize|smallestScreenSize|screenLayout|orientation|keyboardHidden|keyboard|navigation|touchscreen|locale|fontScale|layoutDirection\"");
+				}
+				else
+				{
+					Text.AppendLine("\t\t<activity android:name=\"com.epicgames.unreal.GameActivity\"");
+					Text.AppendLine("\t\t          android:exported=\"true\"");
+					Text.AppendLine("\t\t          android:label=\"@string/app_name\"");
+					Text.AppendLine("\t\t          android:theme=\"@style/UnrealBaseTheme\"");
+					Text.AppendLine(bAddDensity ? "\t\t          android:configChanges=\"mcc|mnc|uiMode|density|screenSize|smallestScreenSize|screenLayout|orientation|keyboardHidden|keyboard|navigation|touchscreen|locale|fontScale|layoutDirection\""
+												: "\t\t          android:configChanges=\"mcc|mnc|uiMode|screenSize|smallestScreenSize|screenLayout|orientation|keyboardHidden|keyboard|navigation|touchscreen|locale|fontScale|layoutDirection\"");
+
+				}
 				if (SDKLevelInt >= 24)
 				{
 					Text.AppendLine("\t\t          android:resizeableActivity=\"{0}\"", bAllowResizing ? "true" : "false");
 				}
+				Text.AppendLine("\t\t          android:launchMode=\"singleTask\"");
 				Text.AppendLine(String.Format("\t\t          android:screenOrientation=\"{0}\"", Orientation));
+				if (ExtraActivityNodeTags != null)
+				{
+					foreach (string Line in ExtraActivityNodeTags)
+					{
+						Text.AppendLine("\t\t          " + Line);
+					}
+				}
 				Text.AppendLine(String.Format("\t\t          android:debuggable=\"{0}\">", bIsForDistribution ? "false" : "true"));
-				if (!bASISEnabled)
+				Text.AppendLine("\t\t\t<meta-data android:name=\"android.app.lib_name\" android:value=\"Unreal\"/>");
+				bool bNeedMainIntent = !bShowLaunchImage && !bASISEnabled;
+				if (bNeedMainIntent || bUsesZenStreaming)
 				{
 					Text.AppendLine("\t\t\t<intent-filter>");
-					Text.AppendLine("\t\t\t\t<action android:name=\"android.intent.action.MAIN\" />");
-					Text.AppendLine(String.Format("\t\t\t\t<category android:name=\"android.intent.category.LAUNCHER\" />"));
+					if (bNeedMainIntent)
+					{
+						Text.AppendLine("\t\t\t\t<action android:name=\"android.intent.action.MAIN\" />");
+						Text.AppendLine(String.Format("\t\t\t\t<category android:name=\"android.intent.category.LAUNCHER\" />"));
+					}
+					if (bUsesZenStreaming)
+					{
+						Text.AppendLine("\t\t\t\t<action android:name=\"com.epicgames.unreal.Zen.StreamingEnabled\" />");
+					}
 					Text.AppendLine("\t\t\t</intent-filter>");
 				}
+				if (!String.IsNullOrEmpty(ExtraActivitySettings))
+				{
+					ExtraActivitySettings = ExtraActivitySettings.Replace("\\n", "\n", StringComparison.Ordinal);
+					foreach (string Line in ExtraActivitySettings.Split("\r\n".ToCharArray()))
+					{
+						Text.AppendLine("\t\t\t" + Line);
+					}
+				}
+				string ActivityAdditionsFile = Path.Combine(GameBuildFilesPath, "ManifestActivityAdditions.txt");
+				if (File.Exists(ActivityAdditionsFile))
+				{
+					foreach (string Line in File.ReadAllLines(ActivityAdditionsFile))
+					{
+						Text.AppendLine("\t\t\t" + Line);
+					}
+				}
 				Text.AppendLine("\t\t</activity>");
-				Text.AppendLine("\t\t<activity android:name=\"com.epicgames.unreal.GameActivity\"");
-				Text.AppendLine("\t\t          android:exported=\"true\"");
-				Text.AppendLine("\t\t          android:label=\"@string/app_name\"");
-				Text.AppendLine("\t\t          android:theme=\"@style/UnrealSplashTheme\"");
-				Text.AppendLine(bAddDensity ? "\t\t          android:configChanges=\"mcc|mnc|uiMode|density|screenSize|smallestScreenSize|screenLayout|orientation|keyboardHidden|keyboard|navigation|touchscreen|locale|fontScale|layoutDirection\""
-											: "\t\t          android:configChanges=\"mcc|mnc|uiMode|screenSize|smallestScreenSize|screenLayout|orientation|keyboardHidden|keyboard|navigation|touchscreen|locale|fontScale|layoutDirection\"");
-			}
-			else
-			{
-				Text.AppendLine("\t\t<activity android:name=\"com.epicgames.unreal.GameActivity\"");
-				Text.AppendLine("\t\t          android:exported=\"true\"");
-				Text.AppendLine("\t\t          android:label=\"@string/app_name\"");
-				Text.AppendLine("\t\t          android:theme=\"@style/UnrealBaseTheme\"");
-				Text.AppendLine(bAddDensity ? "\t\t          android:configChanges=\"mcc|mnc|uiMode|density|screenSize|smallestScreenSize|screenLayout|orientation|keyboardHidden|keyboard|navigation|touchscreen|locale|fontScale|layoutDirection\""
-											: "\t\t          android:configChanges=\"mcc|mnc|uiMode|screenSize|smallestScreenSize|screenLayout|orientation|keyboardHidden|keyboard|navigation|touchscreen|locale|fontScale|layoutDirection\"");
 
-			}
-			if (SDKLevelInt >= 24)
-			{
-				Text.AppendLine("\t\t          android:resizeableActivity=\"{0}\"", bAllowResizing ? "true" : "false");
-			}
-			Text.AppendLine("\t\t          android:launchMode=\"singleTask\"");
-			Text.AppendLine(String.Format("\t\t          android:screenOrientation=\"{0}\"", Orientation));
-			if (ExtraActivityNodeTags != null)
-			{
-				foreach (string Line in ExtraActivityNodeTags)
+				// For OBB download support
+				if (bShowLaunchImage)
 				{
-					Text.AppendLine("\t\t          " + Line);
+					Text.AppendLine("\t\t<activity android:name=\".DownloaderActivity\"");
+					Text.AppendLine(String.Format("\t\t          android:screenOrientation=\"{0}\"", Orientation));
+					Text.AppendLine(bAddDensity ? "\t\t          android:configChanges=\"mcc|mnc|uiMode|density|screenSize|orientation|keyboardHidden|keyboard\""
+												: "\t\t          android:configChanges=\"mcc|mnc|uiMode|screenSize|orientation|keyboardHidden|keyboard\"");
+					Text.AppendLine("\t\t          android:theme=\"@style/UnrealSplashTheme\" />");
 				}
-			}
-			Text.AppendLine(String.Format("\t\t          android:debuggable=\"{0}\">", bIsForDistribution ? "false" : "true"));
-			Text.AppendLine("\t\t\t<meta-data android:name=\"android.app.lib_name\" android:value=\"Unreal\"/>");
-			bool bNeedMainIntent = !bShowLaunchImage && !bASISEnabled;
-			if (bNeedMainIntent || bUsesZenStreaming)
-			{
-				Text.AppendLine("\t\t\t<intent-filter>");
-				if (bNeedMainIntent)
+				else
 				{
-					Text.AppendLine("\t\t\t\t<action android:name=\"android.intent.action.MAIN\" />");
-					Text.AppendLine(String.Format("\t\t\t\t<category android:name=\"android.intent.category.LAUNCHER\" />"));
+					Text.AppendLine("\t\t<activity android:name=\".DownloaderActivity\" />");
 				}
-				if (bUsesZenStreaming)
-				{
-					Text.AppendLine("\t\t\t\t<action android:name=\"com.epicgames.unreal.Zen.StreamingEnabled\" />");
-				}
-				Text.AppendLine("\t\t\t</intent-filter>");
-			}
-			if (!String.IsNullOrEmpty(ExtraActivitySettings))
-			{
-				ExtraActivitySettings = ExtraActivitySettings.Replace("\\n", "\n", StringComparison.Ordinal);
-				foreach (string Line in ExtraActivitySettings.Split("\r\n".ToCharArray()))
-				{
-					Text.AppendLine("\t\t\t" + Line);
-				}
-			}
-			string ActivityAdditionsFile = Path.Combine(GameBuildFilesPath, "ManifestActivityAdditions.txt");
-			if (File.Exists(ActivityAdditionsFile))
-			{
-				foreach (string Line in File.ReadAllLines(ActivityAdditionsFile))
-				{
-					Text.AppendLine("\t\t\t" + Line);
-				}
-			}
-			Text.AppendLine("\t\t</activity>");
-
-			// For OBB download support
-			if (bShowLaunchImage)
-			{
-				Text.AppendLine("\t\t<activity android:name=\".DownloaderActivity\"");
-				Text.AppendLine(String.Format("\t\t          android:screenOrientation=\"{0}\"", Orientation));
-				Text.AppendLine(bAddDensity ? "\t\t          android:configChanges=\"mcc|mnc|uiMode|density|screenSize|orientation|keyboardHidden|keyboard\""
-											: "\t\t          android:configChanges=\"mcc|mnc|uiMode|screenSize|orientation|keyboardHidden|keyboard\"");
-				Text.AppendLine("\t\t          android:theme=\"@style/UnrealSplashTheme\" />");
-			}
-			else
-			{
-				Text.AppendLine("\t\t<activity android:name=\".DownloaderActivity\" />");
 			}
 
 			// Figure out the required startup permissions if targetting devices supporting runtime permissions
@@ -3297,18 +3337,21 @@ LD_HWASAN=1 exec $cmd";
 			Text.AppendLine(String.Format("\t\t<meta-data android:name=\"com.epicgames.unreal.GameActivity.bSupportsVulkan\" android:value=\"{0}\"/>", bSupportsVulkan ? "true" : "false"));
 			Text.AppendLine(String.Format("\t\t<meta-data android:name=\"com.epicgames.unreal.GameActivity.PropagateAlpha\" android:value=\"{0}\"/>", PropagateAlpha));
 			Text.AppendLine(String.Format("\t\t<meta-data android:name=\"com.epicgames.unreal.GameActivity.StartupPermissions\" android:value=\"{0}\"/>", StartupPermissions));
-			if (TargetSDKVersion >= 29)
+			if (!bBuildAsLibrary && TargetSDKVersion >= 29)
 			{
 				Text.AppendLine(String.Format("\t\t<meta-data android:name=\"android.supports_size_changes\" android:value=\"{0}\"/>", bSupportSizeChanges ? "true" : "false"));
 			}
-			Text.AppendLine("\t\t<meta-data android:name=\"com.google.android.gms.games.APP_ID\"");
-			Text.AppendLine("\t\t           android:value=\"@string/app_id\" />");
-			Text.AppendLine("\t\t<meta-data android:name=\"com.google.android.gms.version\"");
-			Text.AppendLine("\t\t           android:value=\"@integer/google_play_services_version\" />");
-			if (bSupportAdMob)
+			if (!bBuildAsLibrary || bEnableGooglePlaySupport)
 			{
-				Text.AppendLine("\t\t<activity android:name=\"com.google.android.gms.ads.AdActivity\"");
-				Text.AppendLine("\t\t          android:configChanges=\"keyboard|keyboardHidden|orientation|screenLayout|uiMode|screenSize|smallestScreenSize\"/>");
+				Text.AppendLine("\t\t<meta-data android:name=\"com.google.android.gms.games.APP_ID\"");
+				Text.AppendLine("\t\t           android:value=\"@string/app_id\" />");
+				Text.AppendLine("\t\t<meta-data android:name=\"com.google.android.gms.version\"");
+				Text.AppendLine("\t\t           android:value=\"@integer/google_play_services_version\" />");
+				if (bSupportAdMob)
+				{
+					Text.AppendLine("\t\t<activity android:name=\"com.google.android.gms.ads.AdActivity\"");
+					Text.AppendLine("\t\t          android:configChanges=\"keyboard|keyboardHidden|orientation|screenLayout|uiMode|screenSize|smallestScreenSize\"/>");
+				}
 			}
 			if (!String.IsNullOrEmpty(ExtraApplicationSettings))
 			{
@@ -3328,31 +3371,34 @@ LD_HWASAN=1 exec $cmd";
 			}
 
 			// Declare the 8 OpenGL program compiling services.
-			Text.AppendLine(@"		<service android:name=""com.epicgames.unreal.psoservices.OGLProgramService"" android:process="":psoprogramservice"" />");
+			Text.AppendLine(@"		<service android:name=""com.epicgames.unreal.psoservices.OGLProgramService"" android:process="":psoprogramservice"" android:exported=""false"" />");
 			// Declare the remaining 7 OpenGL program compiling services. (all derived from OGLProgramService)
 			for (int i = 1; i < 8; i++)
 			{
-				string serviceLine = String.Format("		<service android:name=\"com.epicgames.unreal.psoservices.OGLProgramService{0}\" android:process=\":psoprogramservice{0}\" />", i);
+				string serviceLine = String.Format("		<service android:name=\"com.epicgames.unreal.psoservices.OGLProgramService{0}\" android:process=\":psoprogramservice{0}\" android:exported=\"false\" />", i);
 				Text.AppendLine(serviceLine);
 			}
 
 			// Declare the 8 Vulkan program compiling services.
-			Text.AppendLine(@"		<service android:name=""com.epicgames.unreal.psoservices.VulkanProgramService"" android:process="":psoprogramservice"" />");
+			Text.AppendLine(@"		<service android:name=""com.epicgames.unreal.psoservices.VulkanProgramService"" android:process="":psoprogramservice"" android:exported=""false"" />");
 			// Declare the remaining 7 Vulkan program compiling services. (all derived from VulkanProgramService)
 			for (int i = 1; i < 8; i++)
 			{
-				string serviceLine = String.Format("		<service android:name=\"com.epicgames.unreal.psoservices.VulkanProgramService{0}\" android:process=\":psoprogramservice{0}\" />", i);
+				string serviceLine = String.Format("		<service android:name=\"com.epicgames.unreal.psoservices.VulkanProgramService{0}\" android:process=\":psoprogramservice{0}\" android:exported=\"false\" />", i);
 				Text.AppendLine(serviceLine);
 			}
 
-			// Required for OBB download support
-			Text.AppendLine("\t\t<service android:name=\"OBBDownloaderService\" />");
-			Text.AppendLine("\t\t<receiver android:name=\"AlarmReceiver\" android:exported=\"false\"/>");
+			if (!bBuildAsLibrary)
+			{
+				// Required for OBB download support
+				Text.AppendLine("\t\t<service android:name=\"OBBDownloaderService\" />");
+				Text.AppendLine("\t\t<receiver android:name=\"AlarmReceiver\" android:exported=\"false\"/>");
+			}
 
 			Text.AppendLine("\t\t<receiver android:name=\"com.epicgames.unreal.LocalNotificationReceiver\" android:exported=\"false\"/>");
 			Text.AppendLine("\t\t<receiver android:name=\"com.epicgames.unreal.CellularReceiver\" android:exported=\"false\"/>");
 
-			if (bRestoreNotificationsOnReboot)
+			if (!bBuildAsLibrary && bRestoreNotificationsOnReboot)
 			{
 				Text.AppendLine("\t\t<receiver android:name=\"com.epicgames.unreal.BootCompleteReceiver\" android:exported=\"true\">");
 				Text.AppendLine("\t\t\t<intent-filter>");
@@ -3363,19 +3409,22 @@ LD_HWASAN=1 exec $cmd";
 				Text.AppendLine("\t\t</receiver>");
 			}
 
-			Text.AppendLine("\t\t<receiver android:name=\"com.epicgames.unreal.MulticastBroadcastReceiver\" android:exported=\"true\">");
-			Text.AppendLine("\t\t\t<intent-filter>");
-			Text.AppendLine("\t\t\t\t<action android:name=\"com.android.vending.INSTALL_REFERRER\" />");
-			Text.AppendLine("\t\t\t</intent-filter>");
-			Text.AppendLine("\t\t</receiver>");
-
-			Text.AppendLine(String.Format("\t\t<meta-data android:name=\"android.max_aspect\" android:value=\"{0}\" />", MaxAspectRatioString));
-
-			if (TargetSDKVersion >= 36)
+			if (!bBuildAsLibrary)
 			{
-				// Opt out of Android 16+ restricted resizability so min/maxAspectRatio are honored on large-screen devices.
-				// Note: this is ignored on API 37+
-				Text.AppendLine("\t\t<property android:name=\"android.window.PROPERTY_COMPAT_ALLOW_RESTRICTED_RESIZABILITY\" android:value=\"true\" />");
+				Text.AppendLine("\t\t<receiver android:name=\"com.epicgames.unreal.MulticastBroadcastReceiver\" android:exported=\"true\">");
+				Text.AppendLine("\t\t\t<intent-filter>");
+				Text.AppendLine("\t\t\t\t<action android:name=\"com.android.vending.INSTALL_REFERRER\" />");
+				Text.AppendLine("\t\t\t</intent-filter>");
+				Text.AppendLine("\t\t</receiver>");
+
+				Text.AppendLine(String.Format("\t\t<meta-data android:name=\"android.max_aspect\" android:value=\"{0}\" />", MaxAspectRatioString));
+
+				if (TargetSDKVersion >= 36)
+				{
+					// Opt out of Android 16+ restricted resizability so min/maxAspectRatio are honored on large-screen devices.
+					// Note: this is ignored on API 37+
+					Text.AppendLine("\t\t<property android:name=\"android.window.PROPERTY_COMPAT_ALLOW_RESTRICTED_RESIZABILITY\" android:value=\"true\" />");
+				}
 			}
 
 			Text.AppendLine("\t</application>");
@@ -3410,7 +3459,10 @@ LD_HWASAN=1 exec $cmd";
 				Text.AppendLine("\t<uses-feature android:glEsVersion=\"" + AndroidToolChain.GetGLESVersion(bBuildForES31) + "\" android:required=\"true\" />");
 				Text.AppendLine("\t<uses-permission android:name=\"android.permission.INTERNET\"/>");
 				Text.AppendLine("\t<uses-permission android:name=\"android.permission.ACCESS_NETWORK_STATE\"/>");
-				Text.AppendLine("\t<uses-permission android:name=\"com.android.vending.CHECK_LICENSE\"/>");
+				if (!bBuildAsLibrary)
+				{
+					Text.AppendLine("\t<uses-permission android:name=\"com.android.vending.CHECK_LICENSE\"/>");
+				}
 				Text.AppendLine("\t<uses-permission android:name=\"android.permission.ACCESS_WIFI_STATE\"/>");
 
 				if (bEnableMulticastSupport)
@@ -3471,7 +3523,7 @@ LD_HWASAN=1 exec $cmd";
 					}
 				}
 
-				if (!bSupportingAllTextureFormats)
+				if (!bBuildAsLibrary && !bSupportingAllTextureFormats)
 				{
 					Text.AppendLine("\t<!-- Supported texture compression formats (cooked) -->");
 					if (bETC2Enabled && !bOnlyETC2Enabled)
@@ -4190,6 +4242,7 @@ LD_HWASAN=1 exec $cmd";
 			GradleProperties.AppendLine("android.injected.testOnly=false");
 			GradleProperties.AppendLine("android.useAndroidX=true");
 			GradleProperties.AppendLine("android.enableJetifier=true");
+			GradleProperties.AppendLine(String.Format("BUILD_AS_LIBRARY={0}", bBuildAsLibrary ? "true" : "false"));
 			GradleProperties.AppendLine(String.Format("COMPILE_SDK_VERSION={0}", CompileSDKVersion));
 			GradleProperties.AppendLine(String.Format("BUILD_TOOLS_VERSION={0}", BuildToolsVersion));
 			GradleProperties.AppendLine(String.Format("PACKAGE_NAME={0}", PackageName));
@@ -4266,7 +4319,7 @@ LD_HWASAN=1 exec $cmd";
 			{
 				bExtractNativeLibs = true;
 			}
-			if (bExtractNativeLibs)
+			if (!bBuildAsLibrary && bExtractNativeLibs)
 			{
 				GradleBuildAdditionsContent.AppendLine("\tpackagingOptions {");
 				GradleBuildAdditionsContent.AppendLine("\t\tjniLibs {");
@@ -4275,7 +4328,7 @@ LD_HWASAN=1 exec $cmd";
 				GradleBuildAdditionsContent.AppendLine("\t}");
 			}
 
-			if (!ForceAPKGeneration && bEnableBundle)
+			if (!bBuildAsLibrary && !ForceAPKGeneration && bEnableBundle)
 			{
 				GradleBuildAdditionsContent.AppendLine("\tbundle {");
 				GradleBuildAdditionsContent.AppendLine("\t\tabi { enableSplit = " + (bBundleABISplit ? "true" : "false") + " }");
@@ -4284,134 +4337,159 @@ LD_HWASAN=1 exec $cmd";
 				GradleBuildAdditionsContent.AppendLine("\t}");
 			}
 
-			string DebugKeyAlias, DebugKeyStore, DebugKeyStorePassword, DebugKeyPassword;
-			Ini.GetString("/Script/AndroidRuntimeSettings.AndroidRuntimeSettings", "DebugKeyStore", out DebugKeyStore);
-			Ini.GetString("/Script/AndroidRuntimeSettings.AndroidRuntimeSettings", "DebugKeyAlias", out DebugKeyAlias);
-			Ini.GetString("/Script/AndroidRuntimeSettings.AndroidRuntimeSettings", "DebugKeyStorePassword", out DebugKeyStorePassword);
-			Ini.GetString("/Script/AndroidRuntimeSettings.AndroidRuntimeSettings", "DebugKeyPassword", out DebugKeyPassword);
-
 			bool bHasCustomDebugKeystore = false;
-			if (!String.IsNullOrEmpty(DebugKeyStore) && !String.IsNullOrEmpty(DebugKeyAlias) && !String.IsNullOrEmpty(DebugKeyStorePassword))
+			if (bBuildAsLibrary)
 			{
-				if (String.IsNullOrEmpty(DebugKeyPassword) || DebugKeyPassword == "_sameaskeystore_")
-				{
-					DebugKeyPassword = DebugKeyStorePassword;
-				}
-
-				string DebugKeyStoreFilename = Path.Combine(UnrealBuildPath, DebugKeyStore);
-				if (!File.Exists(DebugKeyStoreFilename))
-				{
-					Logger?.LogWarning("Debug keystore file is missing. Check the DistributionSettings section in the Android tab of Project Settings");
-				}
-				else
-				{
-					bHasCustomDebugKeystore = true;
-
-					GradleProperties.AppendLine(String.Format("DEBUG_STORE_FILE={0}", DebugKeyStoreFilename.Replace("\\", "/", StringComparison.Ordinal)));
-					GradleProperties.AppendLine(String.Format("DEBUG_STORE_PASSWORD={0}", DebugKeyStorePassword));
-					GradleProperties.AppendLine(String.Format("DEBUG_KEY_ALIAS={0}", DebugKeyAlias));
-					GradleProperties.AppendLine(String.Format("DEBUG_KEY_PASSWORD={0}", DebugKeyPassword));
-
-					GradleBuildAdditionsContent.AppendLine("\tsigningConfigs {");
-					GradleBuildAdditionsContent.AppendLine("\t\tdebug {");
-					GradleBuildAdditionsContent.AppendLine(String.Format("\t\t\tstoreFile file('{0}')", DebugKeyStoreFilename.Replace("\\", "/", StringComparison.Ordinal)));
-					GradleBuildAdditionsContent.AppendLine(String.Format("\t\t\tstorePassword '{0}'", DebugKeyStorePassword));
-					GradleBuildAdditionsContent.AppendLine(String.Format("\t\t\tkeyAlias '{0}'", DebugKeyAlias));
-					GradleBuildAdditionsContent.AppendLine(String.Format("\t\t\tkeyPassword '{0}'", DebugKeyPassword));
-					GradleBuildAdditionsContent.AppendLine("\t\t}");
-					GradleBuildAdditionsContent.AppendLine("\t}");
-				}
-			}
-
-			if (bForDistribution)
-			{
-				string KeyAlias, KeyStore, KeyStorePassword, KeyPassword;
-				Ini.GetString("/Script/AndroidRuntimeSettings.AndroidRuntimeSettings", "KeyStore", out KeyStore);
-				Ini.GetString("/Script/AndroidRuntimeSettings.AndroidRuntimeSettings", "KeyAlias", out KeyAlias);
-				Ini.GetString("/Script/AndroidRuntimeSettings.AndroidRuntimeSettings", "KeyStorePassword", out KeyStorePassword);
-				Ini.GetString("/Script/AndroidRuntimeSettings.AndroidRuntimeSettings", "KeyPassword", out KeyPassword);
-
-				if (String.IsNullOrEmpty(KeyStore) || String.IsNullOrEmpty(KeyAlias) || String.IsNullOrEmpty(KeyStorePassword))
-				{
-					throw new BuildException("DistributionSigning settings are not all set. Check the DistributionSettings section in the Android tab of Project Settings");
-				}
-
-				if (String.IsNullOrEmpty(KeyPassword) || KeyPassword == "_sameaskeystore_")
-				{
-					KeyPassword = KeyStorePassword;
-				}
-
-				// Make sure the keystore file exists
-				string KeyStoreFilename = Path.Combine(UnrealBuildPath, KeyStore);
-				if (!File.Exists(KeyStoreFilename))
-				{
-					throw new BuildException("Keystore file is missing. Check the DistributionSettings section in the Android tab of Project Settings");
-				}
-
-				GradleProperties.AppendLine(String.Format("STORE_FILE={0}", KeyStoreFilename.Replace("\\", "/", StringComparison.Ordinal)));
-				GradleProperties.AppendLine(String.Format("STORE_PASSWORD={0}", KeyStorePassword));
-				GradleProperties.AppendLine(String.Format("KEY_ALIAS={0}", KeyAlias));
-				GradleProperties.AppendLine(String.Format("KEY_PASSWORD={0}", KeyPassword));
-
-				GradleBuildAdditionsContent.AppendLine("\tsigningConfigs {");
-				GradleBuildAdditionsContent.AppendLine("\t\trelease {");
-				GradleBuildAdditionsContent.AppendLine(String.Format("\t\t\tstoreFile file('{0}')", KeyStoreFilename.Replace("\\", "/", StringComparison.Ordinal)));
-				GradleBuildAdditionsContent.AppendLine(String.Format("\t\t\tstorePassword '{0}'", KeyStorePassword));
-				GradleBuildAdditionsContent.AppendLine(String.Format("\t\t\tkeyAlias '{0}'", KeyAlias));
-				GradleBuildAdditionsContent.AppendLine(String.Format("\t\t\tkeyPassword '{0}'", KeyPassword));
-				GradleBuildAdditionsContent.AppendLine("\t\t}");
-				GradleBuildAdditionsContent.AppendLine("\t}");
-
-				// Generate the Proguard file contents and write it
-				string ProguardContents = GenerateProguard(NDKArch, UnrealBuildFilesPath, GameBuildFilesPath);
-				string ProguardFilename = Path.Combine(UnrealBuildGradleAppPath, "proguard-rules.pro");
-				SafeDeleteFile(ProguardFilename);
-				File.WriteAllText(ProguardFilename, ProguardContents);
-			}
-			else
-			{
-				// empty just for Gradle not to complain
+				// Library AARs are unsigned and ship consumerProguardFiles to the host app.
 				GradleProperties.AppendLine("STORE_FILE=");
 				GradleProperties.AppendLine("STORE_PASSWORD=");
 				GradleProperties.AppendLine("KEY_ALIAS=");
 				GradleProperties.AppendLine("KEY_PASSWORD=");
 
-				// empty just for Gradle not to complain
-				GradleBuildAdditionsContent.AppendLine("\tsigningConfigs {");
+				string ProguardContents = GenerateProguard(NDKArch, UnrealBuildFilesPath, GameBuildFilesPath);
+				string ProguardFilename = Path.Combine(UnrealBuildGradleAppPath, "proguard-rules.pro");
+				SafeDeleteFile(ProguardFilename);
+				File.WriteAllText(ProguardFilename, ProguardContents);
+
+				GradleBuildAdditionsContent.AppendLine("\tbuildTypes {");
 				GradleBuildAdditionsContent.AppendLine("\t\trelease {");
+				GradleBuildAdditionsContent.AppendLine("\t\t\tminifyEnabled false");
+				GradleBuildAdditionsContent.AppendLine("\t\t}");
+				GradleBuildAdditionsContent.AppendLine("\t\tdebug {");
 				GradleBuildAdditionsContent.AppendLine("\t\t}");
 				GradleBuildAdditionsContent.AppendLine("\t}");
+				GradleBuildAdditionsContent.AppendLine("}");
 			}
+			else
+			{
+				string DebugKeyAlias, DebugKeyStore, DebugKeyStorePassword, DebugKeyPassword;
+				Ini.GetString("/Script/AndroidRuntimeSettings.AndroidRuntimeSettings", "DebugKeyStore", out DebugKeyStore);
+				Ini.GetString("/Script/AndroidRuntimeSettings.AndroidRuntimeSettings", "DebugKeyAlias", out DebugKeyAlias);
+				Ini.GetString("/Script/AndroidRuntimeSettings.AndroidRuntimeSettings", "DebugKeyStorePassword", out DebugKeyStorePassword);
+				Ini.GetString("/Script/AndroidRuntimeSettings.AndroidRuntimeSettings", "DebugKeyPassword", out DebugKeyPassword);
 
-			GradleBuildAdditionsContent.AppendLine("\tbuildTypes {");
-			GradleBuildAdditionsContent.AppendLine("\t\trelease {");
-			GradleBuildAdditionsContent.AppendLine("\t\t\tsigningConfig signingConfigs.release");
-			if (GradlePropertiesUPL.Contains("DISABLE_MINIFY=1", StringComparison.Ordinal))
-			{
-				GradleBuildAdditionsContent.AppendLine("\t\t\tminifyEnabled false");
+				if (!String.IsNullOrEmpty(DebugKeyStore) && !String.IsNullOrEmpty(DebugKeyAlias) && !String.IsNullOrEmpty(DebugKeyStorePassword))
+				{
+					if (String.IsNullOrEmpty(DebugKeyPassword) || DebugKeyPassword == "_sameaskeystore_")
+					{
+						DebugKeyPassword = DebugKeyStorePassword;
+					}
+
+					string DebugKeyStoreFilename = Path.Combine(UnrealBuildPath, DebugKeyStore);
+					if (!File.Exists(DebugKeyStoreFilename))
+					{
+						Logger?.LogWarning("Debug keystore file is missing. Check the DistributionSettings section in the Android tab of Project Settings");
+					}
+					else
+					{
+						bHasCustomDebugKeystore = true;
+
+						GradleProperties.AppendLine(String.Format("DEBUG_STORE_FILE={0}", DebugKeyStoreFilename.Replace("\\", "/", StringComparison.Ordinal)));
+						GradleProperties.AppendLine(String.Format("DEBUG_STORE_PASSWORD={0}", DebugKeyStorePassword));
+						GradleProperties.AppendLine(String.Format("DEBUG_KEY_ALIAS={0}", DebugKeyAlias));
+						GradleProperties.AppendLine(String.Format("DEBUG_KEY_PASSWORD={0}", DebugKeyPassword));
+
+						GradleBuildAdditionsContent.AppendLine("\tsigningConfigs {");
+						GradleBuildAdditionsContent.AppendLine("\t\tdebug {");
+						GradleBuildAdditionsContent.AppendLine(String.Format("\t\t\tstoreFile file('{0}')", DebugKeyStoreFilename.Replace("\\", "/", StringComparison.Ordinal)));
+						GradleBuildAdditionsContent.AppendLine(String.Format("\t\t\tstorePassword '{0}'", DebugKeyStorePassword));
+						GradleBuildAdditionsContent.AppendLine(String.Format("\t\t\tkeyAlias '{0}'", DebugKeyAlias));
+						GradleBuildAdditionsContent.AppendLine(String.Format("\t\t\tkeyPassword '{0}'", DebugKeyPassword));
+						GradleBuildAdditionsContent.AppendLine("\t\t}");
+						GradleBuildAdditionsContent.AppendLine("\t}");
+					}
+				}
+
+				if (bForDistribution)
+				{
+					string KeyAlias, KeyStore, KeyStorePassword, KeyPassword;
+					Ini.GetString("/Script/AndroidRuntimeSettings.AndroidRuntimeSettings", "KeyStore", out KeyStore);
+					Ini.GetString("/Script/AndroidRuntimeSettings.AndroidRuntimeSettings", "KeyAlias", out KeyAlias);
+					Ini.GetString("/Script/AndroidRuntimeSettings.AndroidRuntimeSettings", "KeyStorePassword", out KeyStorePassword);
+					Ini.GetString("/Script/AndroidRuntimeSettings.AndroidRuntimeSettings", "KeyPassword", out KeyPassword);
+
+					if (String.IsNullOrEmpty(KeyStore) || String.IsNullOrEmpty(KeyAlias) || String.IsNullOrEmpty(KeyStorePassword))
+					{
+						throw new BuildException("DistributionSigning settings are not all set. Check the DistributionSettings section in the Android tab of Project Settings");
+					}
+
+					if (String.IsNullOrEmpty(KeyPassword) || KeyPassword == "_sameaskeystore_")
+					{
+						KeyPassword = KeyStorePassword;
+					}
+
+					// Make sure the keystore file exists
+					string KeyStoreFilename = Path.Combine(UnrealBuildPath, KeyStore);
+					if (!File.Exists(KeyStoreFilename))
+					{
+						throw new BuildException("Keystore file is missing. Check the DistributionSettings section in the Android tab of Project Settings");
+					}
+
+					GradleProperties.AppendLine(String.Format("STORE_FILE={0}", KeyStoreFilename.Replace("\\", "/", StringComparison.Ordinal)));
+					GradleProperties.AppendLine(String.Format("STORE_PASSWORD={0}", KeyStorePassword));
+					GradleProperties.AppendLine(String.Format("KEY_ALIAS={0}", KeyAlias));
+					GradleProperties.AppendLine(String.Format("KEY_PASSWORD={0}", KeyPassword));
+
+					GradleBuildAdditionsContent.AppendLine("\tsigningConfigs {");
+					GradleBuildAdditionsContent.AppendLine("\t\trelease {");
+					GradleBuildAdditionsContent.AppendLine(String.Format("\t\t\tstoreFile file('{0}')", KeyStoreFilename.Replace("\\", "/", StringComparison.Ordinal)));
+					GradleBuildAdditionsContent.AppendLine(String.Format("\t\t\tstorePassword '{0}'", KeyStorePassword));
+					GradleBuildAdditionsContent.AppendLine(String.Format("\t\t\tkeyAlias '{0}'", KeyAlias));
+					GradleBuildAdditionsContent.AppendLine(String.Format("\t\t\tkeyPassword '{0}'", KeyPassword));
+					GradleBuildAdditionsContent.AppendLine("\t\t}");
+					GradleBuildAdditionsContent.AppendLine("\t}");
+
+					// Generate the Proguard file contents and write it
+					string ProguardContents = GenerateProguard(NDKArch, UnrealBuildFilesPath, GameBuildFilesPath);
+					string ProguardFilename = Path.Combine(UnrealBuildGradleAppPath, "proguard-rules.pro");
+					SafeDeleteFile(ProguardFilename);
+					File.WriteAllText(ProguardFilename, ProguardContents);
+				}
+				else
+				{
+					// empty just for Gradle not to complain
+					GradleProperties.AppendLine("STORE_FILE=");
+					GradleProperties.AppendLine("STORE_PASSWORD=");
+					GradleProperties.AppendLine("KEY_ALIAS=");
+					GradleProperties.AppendLine("KEY_PASSWORD=");
+
+					// empty just for Gradle not to complain
+					GradleBuildAdditionsContent.AppendLine("\tsigningConfigs {");
+					GradleBuildAdditionsContent.AppendLine("\t\trelease {");
+					GradleBuildAdditionsContent.AppendLine("\t\t}");
+					GradleBuildAdditionsContent.AppendLine("\t}");
+				}
+
+				GradleBuildAdditionsContent.AppendLine("\tbuildTypes {");
+				GradleBuildAdditionsContent.AppendLine("\t\trelease {");
+				GradleBuildAdditionsContent.AppendLine("\t\t\tsigningConfig signingConfigs.release");
+				if (GradlePropertiesUPL.Contains("DISABLE_MINIFY=1", StringComparison.Ordinal))
+				{
+					GradleBuildAdditionsContent.AppendLine("\t\t\tminifyEnabled false");
+				}
+				else
+				{
+					GradleBuildAdditionsContent.AppendLine("\t\t\tminifyEnabled true");
+				}
+				if (GradlePropertiesUPL.Contains("DISABLE_PROGUARD=1", StringComparison.Ordinal))
+				{
+					GradleBuildAdditionsContent.AppendLine("\t\t\tuseProguard false");
+				}
+				else
+				{
+					GradleBuildAdditionsContent.AppendLine("\t\t\tproguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'");
+				}
+				GradleBuildAdditionsContent.AppendLine("\t\t}");
+				GradleBuildAdditionsContent.AppendLine("\t\tdebug {");
+				GradleBuildAdditionsContent.AppendLine("\t\t\tdebuggable true");
+				if (bHasCustomDebugKeystore)
+				{
+					GradleBuildAdditionsContent.AppendLine("\t\t\tsigningConfig signingConfigs.debug");
+				}
+				GradleBuildAdditionsContent.AppendLine("\t\t}");
+				GradleBuildAdditionsContent.AppendLine("\t}");
+				GradleBuildAdditionsContent.AppendLine("}");
 			}
-			else
-			{
-				GradleBuildAdditionsContent.AppendLine("\t\t\tminifyEnabled true");
-			}
-			if (GradlePropertiesUPL.Contains("DISABLE_PROGUARD=1", StringComparison.Ordinal))
-			{
-				GradleBuildAdditionsContent.AppendLine("\t\t\tuseProguard false");
-			}
-			else
-			{
-				GradleBuildAdditionsContent.AppendLine("\t\t\tproguardFiles getDefaultProguardFile('proguard-android.txt'), 'proguard-rules.pro'");
-			}
-			GradleBuildAdditionsContent.AppendLine("\t\t}");
-			GradleBuildAdditionsContent.AppendLine("\t\tdebug {");
-			GradleBuildAdditionsContent.AppendLine("\t\t\tdebuggable true");
-			if (bHasCustomDebugKeystore)
-			{
-				GradleBuildAdditionsContent.AppendLine("\t\t\tsigningConfig signingConfigs.debug");
-			}
-			GradleBuildAdditionsContent.AppendLine("\t\t}");
-			GradleBuildAdditionsContent.AppendLine("\t}");
-			GradleBuildAdditionsContent.AppendLine("}");
 
 			string BuildGradleAdditionsDefault = "";
 			if (bJavaPerfettoMarkers)
@@ -4606,8 +4684,12 @@ dependencies.implementation('androidx.tracing:tracing:1.2.0')
 
 			ConfigHierarchy Ini = GetConfigCacheIni(ConfigHierarchyType.Engine);
 
-			// bundles disabled for launch-on
-			bool bEnableBundle = BundleEnabled() && !bDisallowPackagingDataInApk;
+			// bundles disabled for launch-on and library AAR builds
+			bool bEnableBundle = !bBuildAsLibrary && BundleEnabled() && !bDisallowPackagingDataInApk;
+			if (bBuildAsLibrary)
+			{
+				BypassGradlePackaging = false;
+			}
 
 			bool bIsBuildMachine = Unreal.IsBuildMachine();
 
@@ -4642,9 +4724,9 @@ dependencies.implementation('androidx.tracing:tracing:1.2.0')
 
 			AndroidToolChain.ClangSanitizer Sanitizer = ToolChain.BuildWithSanitizer();
 
-			// see if last time matches the skipGradle setting
+			// see if last time matches the skipGradle / library setting
 			string BuildTypeFilename = Path.Combine(IntermediateAndroidPath, "BuildType.txt");
-			string BuildTypeID = bSkipGradleBuild ? "Embedded" : "Standalone";
+			string BuildTypeID = bSkipGradleBuild ? "Embedded" : (bBuildAsLibrary ? "LibraryAAR" : "Standalone");
 
 			// hwasan on NDK r26b+ requires wrap.sh that needs to be unpacked
 			if (Sanitizer != AndroidToolChain.ClangSanitizer.None && (Sanitizer != AndroidToolChain.ClangSanitizer.HwAddress || AndroidToolChain.HasEmbeddedHWASanSupport()))
@@ -5499,9 +5581,9 @@ popd
 					SourceSOName = AndroidToolChain.InlineArchName(OutputPath, Arch);
 					// if the source binary was UnrealGame, replace it with the new project name, when re-packaging a binary only build
 					string ApkFilename = Path.GetFileNameWithoutExtension(OutputPath).Replace("UnrealGame", ProjectName, StringComparison.Ordinal);
-					DestApkName = Path.Combine(DestApkDirectory, ApkFilename + ".apk");
+					DestApkName = Path.Combine(DestApkDirectory, ApkFilename + (bBuildAsLibrary ? ".aar" : ".apk"));
 
-					// As we are always making separate APKs we need to put the architecture into the name
+					// As we are always making separate APKs/AARs we need to put the architecture into the name
 					DestApkName = AndroidToolChain.InlineArchName(DestApkName, Arch);
 
 					if (!bOnlyGradleGeneration && !File.Exists(SourceSOName))
@@ -5598,6 +5680,32 @@ popd
 
 				CleanCopyDirectory(Path.Combine(UnrealBuildPath, "assets"), Path.Combine(UnrealBuildGradleMainPath, "assets"));
 				CleanCopyDirectory(Path.Combine(UnrealBuildPath, "res"), Path.Combine(UnrealBuildGradleMainPath, "res"));
+				if (bBuildAsLibrary)
+				{
+					// Strip standalone app-only resources (icons / splash / app_name) so they never conflict with host app resources.
+					string GradleResDir = Path.Combine(UnrealBuildGradleMainPath, "res");
+					if (Directory.Exists(GradleResDir))
+					{
+						foreach (string IconFile in Directory.EnumerateFiles(GradleResDir, "icon.png", SearchOption.AllDirectories))
+						{
+							SafeDeleteFile(IconFile);
+						}
+						string StringsXml = Path.Combine(GradleResDir, "values", "strings.xml");
+						if (File.Exists(StringsXml))
+						{
+							try
+							{
+								XDocument StringsDoc = XDocument.Load(StringsXml);
+								StringsDoc.Descendants("string").Where(e => (string?)e.Attribute("name") == "app_name").Remove();
+								StringsDoc.Save(StringsXml);
+							}
+							catch (Exception Ex)
+							{
+								Logger.LogWarning("Could not strip app_name from library strings.xml: {Msg}", Ex.Message);
+							}
+						}
+					}
+				}
 				CleanCopyDirectory(Path.Combine(UnrealBuildPath, "src"), Path.Combine(UnrealBuildGradleMainPath, "java"));
 
 				// do any plugin requested copies
@@ -5684,15 +5792,44 @@ popd
 								}
 							}
 
-							// Use gradle to build the .apk file
+							// Use gradle to build the .apk or .aar file
 							string ShellExecutable = OperatingSystem.IsWindows() ? "cmd.exe" : "/bin/sh";
 							string ShellParametersBegin = OperatingSystem.IsWindows() ? "/c " : "-c '";
 							string ShellParametersEnd = OperatingSystem.IsWindows() ? "" : "'";
-							RunCommandLineProgramWithExceptionAndFiltering(UnrealBuildGradlePath, ShellExecutable, ShellParametersBegin + "\"" + GradleScriptPath + "\" " + GradleOptions + ShellParametersEnd, Logger, "Making .apk with Gradle...");
+							RunCommandLineProgramWithExceptionAndFiltering(UnrealBuildGradlePath, ShellExecutable, ShellParametersBegin + "\"" + GradleScriptPath + "\" " + GradleOptions + ShellParametersEnd, Logger, bBuildAsLibrary ? "Making .aar with Gradle..." : "Making .apk with Gradle...");
 
 							if (!String.IsNullOrEmpty(GradleSecondCallOptions))
 							{
 								RunCommandLineProgramWithExceptionAndFiltering(UnrealBuildGradlePath, ShellExecutable, ShellParametersBegin + "\"" + GradleScriptPath + "\" " + GradleSecondCallOptions + ShellParametersEnd, Logger, "Additional Gradle steps...");
+							}
+
+							if (bBuildAsLibrary && DestApkName != null)
+							{
+								// Emit sidecar .dependencies.gradle listing Maven dependencies for host apps (Android/Expo/RN).
+								string SidecarDepsPath = Path.ChangeExtension(DestApkName, ".dependencies.gradle");
+								StringBuilder SidecarDeps = new StringBuilder();
+								SidecarDeps.AppendLine("// Auto-generated by Unreal Engine (bBuildAsLibrary=true)");
+								SidecarDeps.AppendLine("// Apply this file from your host Android app's build.gradle alongside the .aar.");
+								SidecarDeps.AppendLine("dependencies {");
+								SidecarDeps.AppendLine("\tcoreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.5'");
+								SidecarDeps.AppendLine("\timplementation 'androidx.appcompat:appcompat:1.2.0'");
+								SidecarDeps.AppendLine("\timplementation 'androidx.lifecycle:lifecycle-extensions:2.2.0'");
+								SidecarDeps.AppendLine("\timplementation 'androidx.webkit:webkit:1.14.0'");
+								string AarImportsPath = Path.Combine(UnrealBuildGradleAppPath, "aar-imports.gradle");
+								if (File.Exists(AarImportsPath))
+								{
+									foreach (string DepLine in File.ReadAllLines(AarImportsPath))
+									{
+										string Trimmed = DepLine.Trim();
+										if (Trimmed.StartsWith("implementation ", StringComparison.Ordinal) || Trimmed.StartsWith("implementation(", StringComparison.Ordinal) || Trimmed.StartsWith("api ", StringComparison.Ordinal))
+										{
+											SidecarDeps.AppendLine("\t" + Trimmed);
+										}
+									}
+								}
+								SidecarDeps.AppendLine("}");
+								File.WriteAllText(SidecarDepsPath, SidecarDeps.ToString());
+								Logger.LogInformation("Wrote Unreal library AAR ({AarPath}) and sidecar dependencies ({DepsPath})", DestApkName, SidecarDepsPath);
 							}
 
 							// For build machine run a clean afterward to clean up intermediate files (does not remove final APK)
@@ -6853,8 +6990,38 @@ import java.util.Collection;
 			{
 				string RelativePath = Path.GetFileName(LibDir);
 
+				if (bBuildAsLibrary)
+				{
+					// Flat AARs cannot bundle sibling Gradle project dependencies.
+					// Inline permission_library sources directly into :app/src/main/java, and keep downloader_library as compileOnly
+					// so GameActivity's unused OBB downloader references compile without leaking a sibling project dependency into the AAR.
+					if (RelativePath.Equals("permission_library", StringComparison.OrdinalIgnoreCase))
+					{
+						string AppJavaDest = Path.Combine(UnrealBuildGradlePath, "app", "src", "main", "java");
+						string PermSrc = Path.Combine(LibDir, "src");
+						if (Directory.Exists(PermSrc))
+						{
+							foreach (string SrcFile in Directory.EnumerateFiles(PermSrc, "*", SearchOption.AllDirectories))
+							{
+								string RelFile = Path.GetRelativePath(PermSrc, SrcFile);
+								string DestFile = Path.Combine(AppJavaDest, RelFile);
+								MakeDirectoryIfRequired(DestFile);
+								CopyIfDifferent(SrcFile, DestFile, true, true);
+							}
+						}
+						continue;
+					}
+				}
+
 				SettingsGradleContent.AppendLine(String.Format("include ':{0}'", RelativePath));
-				ProjectDependencyContent.AppendLine(String.Format("\timplementation project(':{0}')", RelativePath));
+				if (bBuildAsLibrary && RelativePath.Equals("downloader_library", StringComparison.OrdinalIgnoreCase))
+				{
+					ProjectDependencyContent.AppendLine(String.Format("\tcompileOnly project(':{0}')", RelativePath));
+				}
+				else
+				{
+					ProjectDependencyContent.AppendLine(String.Format("\timplementation project(':{0}')", RelativePath));
+				}
 
 				string GradleProjectPath = Path.Combine(UnrealBuildGradlePath, RelativePath);
 				string GradleProjectMainPath = Path.Combine(GradleProjectPath, "src", "main");

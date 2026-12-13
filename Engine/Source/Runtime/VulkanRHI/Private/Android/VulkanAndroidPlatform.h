@@ -188,9 +188,7 @@ public:
 	static bool SupportsVolumeTextureRendering() { return false; }
 
 	static void OverridePlatformHandlers(bool bInit);
-#if USE_ANDROID_STANDALONE
 	static bool IsWaitingForWindowCreated();
-#endif
 
 	//#todo-rco: Detect Mali?
 	static bool RequiresPresentLayoutFix() { return true; }

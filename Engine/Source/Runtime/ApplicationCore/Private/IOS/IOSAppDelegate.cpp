@@ -315,7 +315,13 @@ static IOSAppDelegate* CachedDelegate = nil;
 
 + (IOSAppDelegate*)GetDelegate
 {
-#if BUILD_EMBEDDED_APP
+#if defined(UE_BUILD_IOS_LIBRARY) && UE_BUILD_IOS_LIBRARY
+	if (CachedDelegate == nil)
+	{
+		CachedDelegate = [[IOSAppDelegate alloc] init];
+		[CachedDelegate InitializeForLibraryHost];
+	}
+#elif BUILD_EMBEDDED_APP
 	if (CachedDelegate == nil)
 	{
 		UE_LOGF(LogIOS, Fatal, "Currently, a native app embedding Unreal must have the AppDelegate subclass from IOSAppDelegate.");
@@ -340,6 +346,22 @@ static IOSAppDelegate* CachedDelegate = nil;
 #endif
 
 	return CachedDelegate;
+}
+
+- (void)InitializeForLibraryHost
+{
+	if (self.savedOpenUrlParameters == nil)
+	{
+		self.savedOpenUrlParameters = [[NSMutableArray alloc] init];
+	}
+	self.bEngineInit = false;
+	self.bPlatformInit = false;
+	self.bIsSuspended = false;
+	self.bHostAppIsActive = true;
+	OSVersion = [[[UIDevice currentDevice] systemVersion] floatValue];
+	self.ThermalState = [[NSProcessInfo processInfo] thermalState];
+	[[UIDevice currentDevice] setBatteryMonitoringEnabled:YES];
+	self.BatteryLevel = (int)([[UIDevice currentDevice] batteryLevel] * 100.0f);
 }
 
 #if !PLATFORM_VISIONOS
@@ -442,10 +464,17 @@ static IOSAppDelegate* CachedDelegate = nil;
 
     FTaskTagScope Scope(ETaskTag::EGameThread);
 
+#if defined(UE_BUILD_IOS_LIBRARY) && UE_BUILD_IOS_LIBRARY
+	while(self.bIsSuspended || !self.bHostAppIsActive)
+	{
+		usleep(100);
+	}
+#else
 	while(self.bIsSuspended || [UIApplication sharedApplication].applicationState != UIApplicationStateActive)
 	{
 		usleep(100);
 	}
+#endif
 	
 	FAppEntry::Init();
 
@@ -1554,11 +1583,13 @@ static FAutoConsoleVariableRef CVarGEnableThermalsReport(
 
 	// this can be slow (1/3 of a second!), so don't make the game thread stall loading for it
 	// check to see if we are using the network file system, if so, disable the idle timer
+#if !(defined(UE_BUILD_IOS_LIBRARY) && UE_BUILD_IOS_LIBRARY)
 	FString HostIP;
 //	if (FParse::Value(FCommandLine::Get(), TEXT("-FileHostIP="), HostIP))
 	{
 		[UIApplication sharedApplication].idleTimerDisabled = YES;
 	}
+#endif
 }
 
 +(bool)WaitAndRunOnGameThread:(TUniqueFunction<void()>)Function
@@ -1603,8 +1634,8 @@ static FAutoConsoleVariableRef CVarGEnableThermalsReport(
 		return false;
 	}
 
-	UIWindowScene* WindowScene = self.Window.windowScene;
 	FIOSView* View = self.IOSView;
+	UIWindowScene* WindowScene = View.window.windowScene ?: self.Window.windowScene;
 	if (WindowScene == nil || View == nil)
 	{
 		return false;
@@ -1615,6 +1646,10 @@ static FAutoConsoleVariableRef CVarGEnableThermalsReport(
 	// display), so everything is read back from UIKit
 	const UIInterfaceOrientation NewOrientation = [WindowScene interfaceOrientation];
 	const CGSize NewSize = View.bounds.size;
+	if (NewSize.width < 1.0 || NewSize.height < 1.0)
+	{
+		return false;
+	}
 	UIScreen* NewScreen = [IOSAppDelegate GetScreen];
 
 	// The first sync adopts the geometry the view was created with; PlatformInit has already sized the engine to it
@@ -1680,6 +1715,10 @@ static FAutoConsoleVariableRef CVarGEnableThermalsReport(
 
 - (void)RequestAllowedInterfaceOrientationIfNeeded
 {
+#if defined(UE_BUILD_IOS_LIBRARY) && UE_BUILD_IOS_LIBRARY
+	// Never force orientation geometry changes on a host embedding application's UIWindowScene.
+	return;
+#endif
 	// A resizable scene can be put in an orientation outside the allowed set regardless of the supported mask (seen on
 	// iPhone Duo); ask UIKit for one we support, once per unwanted orientation
 	const UIInterfaceOrientationMask AllowedMask = [self.IOSController supportedInterfaceOrientations_Internal];
@@ -1927,6 +1966,9 @@ static FScreenOrientationRecord GetScreenOrientationRecord(UIScreen* Screen)
 
 - (void)ApplyFullScreenSizeRestrictions
 {
+#if defined(UE_BUILD_IOS_LIBRARY) && UE_BUILD_IOS_LIBRARY
+	return;
+#endif
 	if (![IOSAppDelegate SceneRequiresFullScreen])
 	{
 		return;
@@ -2231,10 +2273,12 @@ extern double GCStartTime;
 /*    RequestEngineExit(TEXT("IOS applicationWillTerminate"));
     
     if (!self.bEngineInit)*/
+#if !(defined(UE_BUILD_IOS_LIBRARY) && UE_BUILD_IOS_LIBRARY)
     {
         // we haven't yet made it to the point where the engine is initialized, so just exit the app
         _Exit(0);
     }
+#endif
 /*    else
     {
         // wait for the game thread to shut down

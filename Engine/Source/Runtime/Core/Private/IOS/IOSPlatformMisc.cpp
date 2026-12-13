@@ -45,9 +45,9 @@
 #include <AdSupport/ASIdentifierManager.h>
 #endif // !PLATFORM_TVOS && !PLATFORM_VISIONOS
 
-#if !PLATFORM_TVOS 
+#if !PLATFORM_TVOS && !(defined(UE_BUILD_IOS_LIBRARY) && UE_BUILD_IOS_LIBRARY)
 #include "MarketplaceKit.h"
-#endif // !PLATFORM_TVOS 
+#endif // !PLATFORM_TVOS && !UE_BUILD_IOS_LIBRARY
 
 #import <DeviceCheck/DeviceCheck.h>
 #import <Foundation/Foundation.h>
@@ -1072,7 +1072,7 @@ bool FIOSPlatformMisc::GetDiskTotalAndFreeSpace(const FString& InPath, uint64& O
 
 void FIOSPlatformMisc::RequestStoreReview()
 {
-#if UE_WITH_STORE_KIT && !PLATFORM_TVOS
+#if UE_WITH_STORE_KIT && !PLATFORM_TVOS && !(defined(UE_BUILD_IOS_LIBRARY) && UE_BUILD_IOS_LIBRARY)
 #if UE_BUILD_SHIPPING
 	// Allow testing in non-Shipping builds via local dev builds
 	if (FMarketplaceKitModule::GetCurrentTypeStatic() != EMarketplaceType::AppStore)
@@ -1325,9 +1325,42 @@ void FIOSPlatformMisc::ShareURL(const FString& URL, const FText& Description, in
 }
 
 
+@interface FUECoreBundleAnchor : NSObject
+@end
+@implementation FUECoreBundleAnchor
+@end
+
+static FString GUnrealAssetBundleOverridePath;
+
+void FIOSPlatformMisc::SetUnrealAssetBundlePath(const FString& InBundlePath)
+{
+	GUnrealAssetBundleOverridePath = InBundlePath;
+}
+
+FString FIOSPlatformMisc::GetUnrealBundlePath()
+{
+	if (!GUnrealAssetBundleOverridePath.IsEmpty())
+	{
+		return GUnrealAssetBundleOverridePath;
+	}
+
+	NSBundle* FrameworkBundle = [NSBundle bundleForClass:[FUECoreBundleAnchor class]];
+	if (FrameworkBundle != nil)
+	{
+		NSString* FrameworkPath = [FrameworkBundle bundlePath];
+		NSString* CookedPath = [FrameworkPath stringByAppendingPathComponent:@"cookeddata"];
+		if ([[NSFileManager defaultManager] fileExistsAtPath:CookedPath])
+		{
+			return FString(FrameworkPath);
+		}
+	}
+
+	return FString([[NSBundle mainBundle] bundlePath]);
+}
+
 FString FIOSPlatformMisc::LoadTextFileFromPlatformPackage(const FString& RelativePath)
 {
-	FString FilePath = FString([[NSBundle mainBundle] bundlePath]) / RelativePath;
+	FString FilePath = GetUnrealBundlePath() / RelativePath;
 
 	// read in the command line text file (coming from UnrealFrontend) if it exists
 	int32 File = open(TCHAR_TO_UTF8(*FilePath), O_RDONLY);
@@ -1390,7 +1423,7 @@ bool FIOSPlatformMisc::FileExistsInPlatformPackage(const FString& RelativePath)
 		return false;
 	}
 
-	FString FilePath = FString([[NSBundle mainBundle] bundlePath]) / RelativePath;
+	FString FilePath = GetUnrealBundlePath() / RelativePath;
 
 	return 0 == access(TCHAR_TO_UTF8(*FilePath), F_OK);
 }

@@ -76,9 +76,34 @@ if (Id == 0) \
 
 #define CHECK_JNI_METHOD(Id) checkf(Id != nullptr, TEXT("Failed to find " #Id));
 
+static jobject GHostActivityThis = nullptr;
+
 jobject AndroidJavaEnv::GetGameActivityThis()
 {
 	return FJavaWrapper::GameActivityThis;
+}
+
+jobject AndroidJavaEnv::GetHostActivityThis()
+{
+	return GHostActivityThis ? GHostActivityThis : FJavaWrapper::GameActivityThis;
+}
+
+void AndroidJavaEnv::SetHostActivityThis(jobject InHostActivity)
+{
+	JNIEnv* Env = AndroidJavaEnv::GetJavaEnv();
+	if (!Env)
+	{
+		return;
+	}
+	if (GHostActivityThis != nullptr)
+	{
+		Env->DeleteGlobalRef(GHostActivityThis);
+		GHostActivityThis = nullptr;
+	}
+	if (InHostActivity != nullptr)
+	{
+		GHostActivityThis = Env->NewGlobalRef(InHostActivity);
+	}
 }
 
 void FJavaWrapper::FindClassesAndMethods(JNIEnv* Env)
@@ -2113,6 +2138,9 @@ JNIEXPORT jint JNI_OnLoad(JavaVM* InJavaVM, void* InReserved)
 	{
 		InitWebRTCOnAndroid(GJavaVM);
 	}
+
+	extern void RegisterUnrealEmbedHostNatives(JNIEnv* Env);
+	RegisterUnrealEmbedHostNatives(Env);
 	
 	return JNI_CURRENT_VERSION;
 }

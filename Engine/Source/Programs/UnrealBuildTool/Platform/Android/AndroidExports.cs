@@ -47,6 +47,11 @@ namespace UnrealBuildTool
 		bool GetPackageDataInsideApk();
 
 		/// <summary>
+		/// Returns true when packaging as an embeddable Android Library (.aar).
+		/// </summary>
+		bool GetBuildAsLibrary();
+
+		/// <summary>
 		/// 
 		/// </summary>
 		/// <param name="Configuration"></param>

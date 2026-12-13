@@ -349,6 +349,8 @@ APPLICATIONCORE_API
 @property (atomic) bool bIsSuspended;
 @property (atomic) bool bHasSuspended;
 @property (atomic) bool bHasStarted;
+@property (atomic) bool bHostAppIsActive;
+- (void)InitializeForLibraryHost;
 - (void)ToggleSuspend:(bool)bSuspend;
 
 - (void)ForceExit;

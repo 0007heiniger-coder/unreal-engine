@@ -16,7 +16,8 @@ public class LowSpecBench : ModuleRules
 			"Engine",
 			"InputCore",
 			"RHI",
-			"RenderCore"
+			"RenderCore",
+			"UnrealEmbed"
 		});
 	}
 }

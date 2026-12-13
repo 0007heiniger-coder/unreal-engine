@@ -21,6 +21,7 @@ DEFINE_LOG_CATEGORY(LogAndroidRuntimeSettings);
 
 UAndroidRuntimeSettings::UAndroidRuntimeSettings(const FObjectInitializer& ObjectInitializer)
 	: Super(ObjectInitializer)
+	, bBuildAsLibrary(false)
 	, Orientation(EAndroidScreenOrientation::Landscape)
 	, MinAspectRatio(0.0f)
 	, MaxAspectRatio(2.4f)

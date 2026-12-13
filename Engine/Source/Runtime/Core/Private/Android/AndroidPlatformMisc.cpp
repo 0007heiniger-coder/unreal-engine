@@ -528,12 +528,25 @@ void EnableJavaEventReceivers(bool bEnableReceivers)
 	if (nullptr != JEnv)
 	{
 		extern struct android_app* GNativeAndroidApp;
+		jobject ActivityObj = nullptr;
+		if (!FAndroidMisc::IsEmbeddedMode() && GNativeAndroidApp != nullptr && GNativeAndroidApp->activity != nullptr)
+		{
+			ActivityObj = GNativeAndroidApp->activity->clazz;
+		}
+		else
+		{
+			ActivityObj = AndroidJavaEnv::GetHostActivityThis();
+		}
+		if (ActivityObj == nullptr)
+		{
+			return;
+		}
 		for (auto& JavaEventReceiver : JavaEventReceivers)
 		{
 			jmethodID methodId = bEnableReceivers ? JavaEventReceiver.StartReceiver : JavaEventReceiver.StopReceiver;
 			if (methodId != 0)
 			{
-				JEnv->CallStaticVoidMethod(JavaEventReceiver.Clazz, methodId, GNativeAndroidApp->activity->clazz);
+				JEnv->CallStaticVoidMethod(JavaEventReceiver.Clazz, methodId, ActivityObj);
 			}
 		}
 	}
@@ -653,7 +666,7 @@ void FAndroidMisc::UpdateDeviceOrientation()
 	QUICK_SCOPE_CYCLE_COUNTER(STAT_FAndroidMisc_UpdateDeviceOrientation);
 #if USE_ANDROID_JNI && !USE_ANDROID_STANDALONE
 	JNIEnv* JEnv = AndroidJavaEnv::GetJavaEnv();
-	if (JEnv)
+	if (JEnv && AndroidJavaEnv::GetGameActivityThis() != nullptr)
 	{
 		static jmethodID getOrientationMethod = 0;
 
@@ -677,6 +690,10 @@ void FAndroidMisc::UpdateDeviceOrientation()
 
 void FAndroidMisc::PlatformHandleSplashScreen(bool ShowSplashScreen)
 {
+	if (FAndroidMisc::IsEmbeddedMode())
+	{
+		return;
+	}
 #if USE_ANDROID_JNI && !USE_ANDROID_STANDALONE
 	if (!ShowSplashScreen)
 	{
@@ -1626,6 +1643,11 @@ void FAndroidMisc::SetCrashHandler(void(*CrashHandler)(const FGenericCrashContex
 
 bool FAndroidMisc::GetUseVirtualJoysticks()
 {
+	if (FAndroidMisc::IsEmbeddedMode())
+	{
+		return false;
+	}
+
 	// joystick on commandline means don't require virtual joysticks
 	if (FParse::Param(FCommandLine::Get(), TEXT("joystick")))
 	{
@@ -2871,11 +2893,27 @@ void JNICALL UE::Jni::FGameActivity::nativeSetAndroidStartupState(JNIEnv* jenv, 
 	}
 }
 #endif
+static TAtomic<bool> GAndroidEmbeddedMode(false);
+
+bool FAndroidMisc::IsEmbeddedMode()
+{
+	return GAndroidEmbeddedMode.Load();
+}
+
+void FAndroidMisc::SetEmbeddedMode(bool bInEmbedded)
+{
+	GAndroidEmbeddedMode.Store(bInEmbedded);
+}
+
 bool FAndroidMisc::UseNewWindowBehavior()
 {
 #if USE_ANDROID_STANDALONE
 	return true;
 #endif
+	if (IsEmbeddedMode())
+	{
+		return true;
+	}
 	static bool bUseNewWindowBehavior = FPlatformMisc::GetConfigRulesVariableAsUtf8("EnableNewBackgroundBehavior").Equals("true");
 	return bUseNewWindowBehavior;
 }

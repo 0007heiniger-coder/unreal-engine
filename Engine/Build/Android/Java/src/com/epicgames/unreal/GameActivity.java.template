@@ -713,11 +713,115 @@ public class GameActivity extends $${gameActivitySuperClass}$$ implements Surfac
 		getMainExecutor().execute(action);
 	}
 	
+	private java.lang.ref.WeakReference<Activity> embeddedHostActivity = null;
+
 	private Activity getThisActivity()
 	{
-		//Log.debug( "LIFECYCLE: GameActivity.getThisActivity(), bOnCreateCalled=" + bOnCreateCalled + ", _activity=" + _activity + ", activityContext=" + activityContext);
-
+		if (embeddedHostActivity != null)
+		{
+			Activity host = embeddedHostActivity.get();
+			if (host != null)
+			{
+				return host;
+			}
+		}
 		return this;
+	}
+
+	@Override
+	public Window getWindow()
+	{
+		if (embeddedHostActivity != null)
+		{
+			Activity host = embeddedHostActivity.get();
+			if (host != null)
+			{
+				return host.getWindow();
+			}
+		}
+		return super.getWindow();
+	}
+
+	/**
+	 * Initializes a single persistent GameActivity compatibility shim for Unreal-as-a-Library
+	 * hosts without starting a NativeActivity. Safe to call repeatedly across Activity recreations.
+	 */
+	public static synchronized GameActivity initForEmbedded(Activity hostActivity)
+	{
+		if (hostActivity == null)
+		{
+			throw new IllegalArgumentException("hostActivity must not be null");
+		}
+		GameApplication.ensureInitialized(hostActivity.getApplicationContext());
+		if (_activity != null)
+		{
+			_activity.rebindHostActivity(hostActivity);
+			return _activity;
+		}
+
+		GameActivity ga = new GameActivity();
+		ga.isStandalone = true;
+		ga.embeddedHostActivity = new java.lang.ref.WeakReference<>(hostActivity);
+		ga.activityContext = hostActivity;
+		ga.attachBaseContext(hostActivity.getApplicationContext());
+
+		ga.AssetManagerReference = hostActivity.getAssets();
+		ga.InternalFilesDir = hostActivity.getFilesDir().getAbsolutePath() + "/";
+		File extDir = hostActivity.getExternalFilesDir(null);
+		ga.ExternalFilesDir = (extDir != null ? extDir.getAbsolutePath() : hostActivity.getFilesDir().getAbsolutePath()) + "/";
+
+		ga.onCreatePreBody();
+
+		ga.MainThreadId = android.os.Process.myTid();
+		ga.MainThreadPriority = android.os.Process.getThreadPriority(ga.MainThreadId);
+
+		ga.ProcessSystemInfoThread = new Thread(new Runnable() {
+			public void run() {
+				android.os.Process.setThreadPriority(android.os.Process.myTid(), ga.MainThreadPriority);
+				ga.ParseCommandline(ga.ProjectName, ga.UseExternalFilesDir);
+				ga.processSystemInfo();
+				ga.ConfigRulesRunResult = ga.runConfigRules(ga.ConfigRulesVars, ga.ProjectName, ga.appPackageName);
+				EarlyConfigrulesSetup earlyConfigrulesSetup = new EarlyConfigrulesSetup(ga.ConfigRulesVars);
+				Thread earlyConfigrulesThread = new Thread(earlyConfigrulesSetup);
+				earlyConfigrulesThread.setName("EarlyCRSocket");
+				earlyConfigrulesThread.start();
+			}
+		});
+
+		try
+		{
+			ga.getGraphicsInformation();
+		}
+		catch (Exception e)
+		{
+			Log.debug("initForEmbedded: getGraphicsInformation threw " + e.getMessage());
+		}
+
+		ga.ProcessSystemInfoThread.setName("ProcessSysInfo");
+		ga.ProcessSystemInfoThread.start();
+
+		ga.LoadLibraries();
+
+		_activity = ga;
+		ga.bOnCreateCalled = true;
+		Logger.RegisterCallback(ga);
+
+		ga.onCreateBody(null);
+		if (!ga.bConfigRulesApplied)
+		{
+			ga.SetNativeConfigRuleVariables(new HashMap<String, String>());
+		}
+		return ga;
+	}
+
+	public void rebindHostActivity(Activity hostActivity)
+	{
+		if (hostActivity == null)
+		{
+			return;
+		}
+		this.embeddedHostActivity = new java.lang.ref.WeakReference<>(hostActivity);
+		this.activityContext = hostActivity;
 	}
 
 	public final WindowManager getWindowManager()
@@ -4655,7 +4759,9 @@ Trace.endSection();
 //$${gameActivityOverrideAPKOBBPackaging}$$
 		Log.debug("APK path: " + APKPath);
 		Log.debug("OBB in APK: " + (PackageDataInsideApkValue==1));
-		nativeSetGlobalActivity(UseExternalFilesDir, PublicLogFiles, getFilesDir().getPath(), getExternalFilesDir(null).getPath(), PackageDataInsideApkValue==1, APKPath);
+		File extFilesDir = getExternalFilesDir(null);
+		String extFilesPath = (extFilesDir != null) ? extFilesDir.getPath() : getFilesDir().getPath();
+		nativeSetGlobalActivity(UseExternalFilesDir, PublicLogFiles, getFilesDir().getPath(), extFilesPath, PackageDataInsideApkValue==1, APKPath);
 
 		// tell the engine if this is a portrait app
 		nativeSetWindowInfo(getResources().getConfiguration().orientation == Configuration.ORIENTATION_PORTRAIT, DepthBufferPreference, PropagateAlpha);
@@ -4695,6 +4801,8 @@ Trace.endSection();
 		}
 
 Trace.beginSection("UI Building");
+		if (!isStandalone)
+		{
 		AlertDialog.Builder builder;
 
 		consoleInputBox = new ConsoleKeyboardInput(getThisActivity());
@@ -4812,6 +4920,7 @@ Trace.beginSection("UI Building");
 			}
 		});
 		virtualKeyboardAlert = builder.create();
+		}
 
 		if (!isStandalone) // TODO: maybe this is okay for ASIS
 		{
@@ -6456,6 +6565,10 @@ Trace.endSection();
 
 	public void AndroidThunkJava_ForceQuit()
 	{
+		if (isStandalone)
+		{
+			return;
+		}
 //$${gameActivityForceQuitAdditions}$$
 		System.exit(0);
 		// finish();
@@ -6463,6 +6576,10 @@ Trace.endSection();
 
 	public void AndroidThunkJava_SetOrientation(int value)
 	{
+		if (isStandalone)
+		{
+			return;
+		}
 		final int orientation = value;
 		_activity.runOnUiThread(new Runnable()
 		{

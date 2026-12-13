@@ -5,6 +5,9 @@
 #include "Engine/Canvas.h"
 #include "Engine/Engine.h"
 #include "Engine/Font.h"
+#include "Engine/GameInstance.h"
+#include "UnrealEmbedModule.h"
+#include "UnrealEmbedSubsystem.h"
 #include "DeviceProfiles/DeviceProfileManager.h"
 #include "DeviceProfiles/DeviceProfile.h"
 #include "HAL/PlatformMemory.h"
@@ -16,6 +19,45 @@
 #if PLATFORM_ANDROID
 #include <android/log.h>
 #endif
+
+void ALowSpecBenchHUD::BeginPlay()
+{
+	Super::BeginPlay();
+
+	if (FUnrealEmbedBridge::IsEmbeddedMode())
+	{
+		bShowDebugOverlay = false;
+	}
+
+	if (UGameInstance* GI = GetGameInstance())
+	{
+		if (UUnrealEmbedSubsystem* EmbedSub = GI->GetSubsystem<UUnrealEmbedSubsystem>())
+		{
+			EmbedSub->OnHostMessage.AddDynamic(this, &ALowSpecBenchHUD::HandleEmbedHostMessage);
+		}
+	}
+}
+
+void ALowSpecBenchHUD::EndPlay(const EEndPlayReason::Type EndPlayReason)
+{
+	if (UGameInstance* GI = GetGameInstance())
+	{
+		if (UUnrealEmbedSubsystem* EmbedSub = GI->GetSubsystem<UUnrealEmbedSubsystem>())
+		{
+			EmbedSub->OnHostMessage.RemoveDynamic(this, &ALowSpecBenchHUD::HandleEmbedHostMessage);
+		}
+	}
+	Super::EndPlay(EndPlayReason);
+}
+
+void ALowSpecBenchHUD::HandleEmbedHostMessage(const FString& Target, const FString& Method, const FString& Payload)
+{
+	if (Target.Equals(TEXT("LowSpecBench"), ESearchCase::IgnoreCase)
+		&& Method.Equals(TEXT("setHudVisible"), ESearchCase::IgnoreCase))
+	{
+		bShowDebugOverlay = Payload.Equals(TEXT("true"), ESearchCase::IgnoreCase) || Payload.Equals(TEXT("1"));
+	}
+}
 
 void ALowSpecBenchHUD::DrawHUD()
 {
@@ -107,7 +149,25 @@ void ALowSpecBenchHUD::DrawHUD()
 		WindowMaxMs = 0.0f;
 	}
 
-	if (Canvas)
+	if (FUnrealEmbedBridge::IsEmbeddedMode() && (Now - LastEmbedTelemetryTime) >= 1.0)
+	{
+		LastEmbedTelemetryTime = Now;
+		const FString TelemetryJson = FString::Printf(
+			TEXT("{\"fps\":%.1f,\"avgMs\":%.2f,\"usedMB\":%.1f,\"freeMB\":%.1f,\"totalMB\":%.1f,\"resX\":%d,\"resY\":%d,\"rhi\":\"%s\",\"gpu\":\"%s\",\"uObjects\":%d}"),
+			SmoothedFPS,
+			WindowAvgMs,
+			UsedMB,
+			FreeMB,
+			TotalMB,
+			ResX,
+			ResY,
+			*RHIName.Replace(TEXT("\""), TEXT("\\\"")),
+			*GPUName.Replace(TEXT("\""), TEXT("\\\"")),
+			NumUObjects);
+		FUnrealEmbedBridge::SendMessageToHost(TEXT("LowSpecBench"), TEXT("telemetry"), TelemetryJson);
+	}
+
+	if (Canvas && bShowDebugOverlay)
 	{
 		UFont* Font = GEngine ? GEngine->GetLargeFont() : nullptr;
 		const float Scale = 1.6f;

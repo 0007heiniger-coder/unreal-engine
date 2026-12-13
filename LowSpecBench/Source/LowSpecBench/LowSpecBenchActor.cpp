@@ -13,6 +13,9 @@
 #include "Materials/MaterialInterface.h"
 #include "Materials/MaterialInstanceDynamic.h"
 #include "UObject/ConstructorHelpers.h"
+#include "Engine/GameInstance.h"
+#include "UnrealEmbedModule.h"
+#include "UnrealEmbedSubsystem.h"
 
 ALowSpecBenchActor::ALowSpecBenchActor()
 {
@@ -136,21 +139,21 @@ void ALowSpecBenchActor::BeginPlay()
 	// Center Hero skeletal character (high-priority, full update rate, pinned to LOD0 via SetForcedLOD(1))
 	if (QuinnMesh)
 	{
-		USkeletalMeshComponent* Hero = NewObject<USkeletalMeshComponent>(this);
-		Hero->SetSkeletalMeshAsset(QuinnMesh);
-		Hero->SetRelativeLocation(FVector(0.0f, 0.0f, 22.0f));
-		Hero->SetCastShadow(true);
-		Hero->SetForcedLOD(1);
-		Hero->bEnableUpdateRateOptimizations = false;
-		Hero->SetupAttachment(RootScene);
-		Hero->RegisterComponent();
+		HeroCharacter = NewObject<USkeletalMeshComponent>(this);
+		HeroCharacter->SetSkeletalMeshAsset(QuinnMesh);
+		HeroCharacter->SetRelativeLocation(FVector(0.0f, 0.0f, 22.0f));
+		HeroCharacter->SetCastShadow(true);
+		HeroCharacter->SetForcedLOD(1);
+		HeroCharacter->bEnableUpdateRateOptimizations = false;
+		HeroCharacter->SetupAttachment(RootScene);
+		HeroCharacter->RegisterComponent();
 		if (AttackAnim)
 		{
-			Hero->PlayAnimation(AttackAnim, true);
+			HeroCharacter->PlayAnimation(AttackAnim, true);
 		}
 		else if (IdleAnim)
 		{
-			Hero->PlayAnimation(IdleAnim, true);
+			HeroCharacter->PlayAnimation(IdleAnim, true);
 		}
 	}
 
@@ -183,19 +186,146 @@ void ALowSpecBenchActor::BeginPlay()
 	{
 		SkyLight->RecaptureSky();
 	}
+
+	if (UGameInstance* GI = GetGameInstance())
+	{
+		if (UUnrealEmbedSubsystem* EmbedSub = GI->GetSubsystem<UUnrealEmbedSubsystem>())
+		{
+			EmbedSub->OnHostMessage.AddDynamic(this, &ALowSpecBenchActor::HandleEmbedHostMessage);
+			EmbedSub->FlushPendingHostMessages();
+		}
+	}
+}
+
+void ALowSpecBenchActor::EndPlay(const EEndPlayReason::Type EndPlayReason)
+{
+	if (UGameInstance* GI = GetGameInstance())
+	{
+		if (UUnrealEmbedSubsystem* EmbedSub = GI->GetSubsystem<UUnrealEmbedSubsystem>())
+		{
+			EmbedSub->OnHostMessage.RemoveDynamic(this, &ALowSpecBenchActor::HandleEmbedHostMessage);
+		}
+	}
+	Super::EndPlay(EndPlayReason);
+}
+
+void ALowSpecBenchActor::HandleEmbedHostMessage(const FString& Target, const FString& Method, const FString& Payload)
+{
+	if (!Target.Equals(TEXT("LowSpecBench"), ESearchCase::IgnoreCase))
+	{
+		return;
+	}
+
+	if (Method.Equals(TEXT("setAnimation"), ESearchCase::IgnoreCase))
+	{
+		UAnimSequence* Chosen = nullptr;
+		if (Payload.Equals(TEXT("attack"), ESearchCase::IgnoreCase))
+		{
+			Chosen = AttackAnim;
+			CurrentHeroAnim = TEXT("attack");
+		}
+		else if (Payload.Equals(TEXT("jog"), ESearchCase::IgnoreCase))
+		{
+			Chosen = JogAnim;
+			CurrentHeroAnim = TEXT("jog");
+		}
+		else if (Payload.Equals(TEXT("idle"), ESearchCase::IgnoreCase))
+		{
+			Chosen = IdleAnim;
+			CurrentHeroAnim = TEXT("idle");
+		}
+
+		if (Chosen)
+		{
+			if (HeroCharacter)
+			{
+				HeroCharacter->PlayAnimation(Chosen, true);
+			}
+			for (USkeletalMeshComponent* NPC : OrbitingCharacters)
+			{
+				if (NPC)
+				{
+					NPC->PlayAnimation(Chosen, true);
+				}
+			}
+		}
+
+		FUnrealEmbedBridge::SendMessageToHost(
+			TEXT("LowSpecBench"),
+			TEXT("stateChanged"),
+			FString::Printf(TEXT("{\"animation\":\"%s\",\"orbitSpeed\":%.2f,\"cameraRadius\":%.0f,\"shadows\":%s}"),
+				*CurrentHeroAnim,
+				OrbitSpeedMultiplier,
+				CameraRadius,
+				(SunLight && SunLight->CastShadows) ? TEXT("true") : TEXT("false")));
+	}
+	else if (Method.Equals(TEXT("setCameraZoom"), ESearchCase::IgnoreCase))
+	{
+		if (Payload.Equals(TEXT("close"), ESearchCase::IgnoreCase))
+		{
+			CameraRadius = 320.0f;
+			CameraHeight = 165.0f;
+		}
+		else if (Payload.Equals(TEXT("far"), ESearchCase::IgnoreCase))
+		{
+			CameraRadius = 920.0f;
+			CameraHeight = 360.0f;
+		}
+		else
+		{
+			CameraRadius = 640.0f;
+			CameraHeight = 250.0f;
+		}
+
+		FUnrealEmbedBridge::SendMessageToHost(
+			TEXT("LowSpecBench"),
+			TEXT("stateChanged"),
+			FString::Printf(TEXT("{\"animation\":\"%s\",\"orbitSpeed\":%.2f,\"cameraRadius\":%.0f,\"shadows\":%s}"),
+				*CurrentHeroAnim,
+				OrbitSpeedMultiplier,
+				CameraRadius,
+				(SunLight && SunLight->CastShadows) ? TEXT("true") : TEXT("false")));
+	}
+	else if (Method.Equals(TEXT("setOrbitSpeed"), ESearchCase::IgnoreCase))
+	{
+		OrbitSpeedMultiplier = FMath::Clamp(FCString::Atof(*Payload), 0.0f, 3.0f);
+		FUnrealEmbedBridge::SendMessageToHost(
+			TEXT("LowSpecBench"),
+			TEXT("stateChanged"),
+			FString::Printf(TEXT("{\"animation\":\"%s\",\"orbitSpeed\":%.2f,\"cameraRadius\":%.0f,\"shadows\":%s}"),
+				*CurrentHeroAnim,
+				OrbitSpeedMultiplier,
+				CameraRadius,
+				(SunLight && SunLight->CastShadows) ? TEXT("true") : TEXT("false")));
+	}
+	else if (Method.Equals(TEXT("setShadows"), ESearchCase::IgnoreCase))
+	{
+		const bool bEnableShadows = Payload.Equals(TEXT("true"), ESearchCase::IgnoreCase) || Payload.Equals(TEXT("1"));
+		if (SunLight)
+		{
+			SunLight->SetCastShadows(bEnableShadows);
+		}
+		FUnrealEmbedBridge::SendMessageToHost(
+			TEXT("LowSpecBench"),
+			TEXT("stateChanged"),
+			FString::Printf(TEXT("{\"animation\":\"%s\",\"orbitSpeed\":%.2f,\"cameraRadius\":%.0f,\"shadows\":%s}"),
+				*CurrentHeroAnim,
+				OrbitSpeedMultiplier,
+				CameraRadius,
+				bEnableShadows ? TEXT("true") : TEXT("false")));
+	}
 }
 
 void ALowSpecBenchActor::Tick(float DeltaTime)
 {
 	Super::Tick(DeltaTime);
 
-	ElapsedTime += DeltaTime;
+	ElapsedTime += DeltaTime * OrbitSpeedMultiplier;
 
 	// Orbit camera smoothly around the plaza and animated characters
 	const float CamAngle = ElapsedTime * 0.35f;
-	const float CamRadius = 640.0f;
-	const float CamHeight = 250.0f + FMath::Sin(ElapsedTime * 0.5f) * 45.0f;
-	const FVector CamLoc(FMath::Cos(CamAngle) * CamRadius, FMath::Sin(CamAngle) * CamRadius, CamHeight);
+	const float CamHeight = CameraHeight + FMath::Sin(ElapsedTime * 0.5f) * 35.0f;
+	const FVector CamLoc(FMath::Cos(CamAngle) * CameraRadius, FMath::Sin(CamAngle) * CameraRadius, CamHeight);
 	const FRotator CamRot = (FVector(0.0f, 0.0f, 110.0f) - CamLoc).Rotation();
 	if (BenchCamera)
 	{

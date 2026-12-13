@@ -75,6 +75,25 @@ public class GameApplication extends Application implements LifecycleObserver //
 		return GameApplication.context;
 	}
 
+	/**
+	 * Initializes GameApplication static context for embedded library hosts that keep
+	 * their own android.app.Application class instead of com.epicgames.unreal.GameApplication.
+	 */
+	public static synchronized void ensureInitialized(Context appContext) {
+		if (appContext == null) {
+			return;
+		}
+		if (GameApplication.context == null) {
+			GameApplication.context = appContext.getApplicationContext();
+			isForeground = true;
+			try {
+				NetworkChangedManager.getInstance().initNetworkCallback(GameApplication.context);
+			} catch (Exception e) {
+				Log.debug("GameApplication.ensureInitialized: initNetworkCallback skipped: " + e.getMessage());
+			}
+		}
+	}
+
 	@Override
 	public void attachBaseContext(Context base) {
 		super.attachBaseContext(base);

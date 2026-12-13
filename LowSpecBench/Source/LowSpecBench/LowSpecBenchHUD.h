@@ -13,10 +13,16 @@ class ALowSpecBenchHUD : public AHUD
 	GENERATED_BODY()
 
 public:
+	virtual void BeginPlay() override;
+	virtual void EndPlay(const EEndPlayReason::Type EndPlayReason) override;
 	virtual void DrawHUD() override;
 
 private:
+	UFUNCTION()
+	void HandleEmbedHostMessage(const FString& Target, const FString& Method, const FString& Payload);
+
 	double LastLogTime = 0.0;
+	double LastEmbedTelemetryTime = 0.0;
 	double WindowStartTime = 0.0;
 	int32 WindowFrames = 0;
 	float SmoothedFPS = 0.0f;
@@ -24,4 +30,5 @@ private:
 	float WindowMinMs = 999.0f;
 	float WindowMaxMs = 0.0f;
 	float TotalFrames = 0.0f;
+	bool bShowDebugOverlay = true;
 };

@@ -111,6 +111,14 @@ struct CORE_API FIOSPlatformMisc : public FApplePlatformMisc
 	static FString LoadTextFileFromPlatformPackage(const FString& RelativePath);
 	static bool FileExistsInPlatformPackage(const FString& RelativePath);
 
+	/**
+	 * Returns the bundle root path containing Unreal's cookeddata/ and uecommandline.txt.
+	 * In standalone apps this is [NSBundle mainBundle].bundlePath; in embedded library frameworks
+	 * it resolves to the framework's own NSBundle (or an explicit host override) first.
+	 */
+	static FString GetUnrealBundlePath();
+	static void SetUnrealAssetBundlePath(const FString& InBundlePath);
+
 	static void EnableVoiceChat(bool bEnable);
 	static bool IsVoiceChatEnabled();
 	static bool HasRecordPermission();

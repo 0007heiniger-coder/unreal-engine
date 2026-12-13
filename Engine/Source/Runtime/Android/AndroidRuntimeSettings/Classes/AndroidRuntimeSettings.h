@@ -254,6 +254,10 @@ public:
 	UPROPERTY(GlobalConfig, EditAnywhere, Category = "APK Packaging", Meta = (DisplayName = "Package game data inside .apk?"))
 	bool bPackageDataInsideApk;
 
+	// Build an embeddable Android Library (.aar) instead of a standalone .apk/.aab so Unreal Engine can be embedded into a host Android, React Native, Expo, or Flutter app via UnrealEmbedHost/UnrealEmbedView.
+	UPROPERTY(GlobalConfig, EditAnywhere, Category = "APK Packaging", Meta = (DisplayName = "Build as Embeddable Library (.aar)"))
+	bool bBuildAsLibrary;
+
 	// If checked, both batch (.bat) files and shell script (.command) files will be generated, otherwise only done for the current system (default)
 	UPROPERTY(GlobalConfig, EditAnywhere, Category = "APK Packaging", Meta = (DisplayName = "Generate install files for all platforms"))
 	bool bCreateAllPlatformsInstall;

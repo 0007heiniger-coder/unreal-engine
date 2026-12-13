@@ -1,0 +1,23 @@
+{
+  "name": "expo-unreal-embed",
+  "version": "0.1.0",
+  "description": "Generic Expo / React Native embedding module and config plugin for Unreal Engine 5.9 (Unreal-as-a-Library on Android & iOS).",
+  "main": "src/index.ts",
+  "types": "src/index.ts",
+  "plugin": "./app.plugin.js",
+  "keywords": [
+    "expo",
+    "react-native",
+    "unreal-engine",
+    "unreal-as-a-library",
+    "3d",
+    "android",
+    "ios"
+  ],
+  "license": "SEE LICENSE IN LICENSE.txt",
+  "peerDependencies": {
+    "expo": ">=51.0.0",
+    "react": ">=18.0.0",
+    "react-native": ">=0.74.0"
+  }
+}

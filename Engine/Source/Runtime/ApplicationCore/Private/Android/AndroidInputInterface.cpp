@@ -108,6 +108,11 @@ bool AndroidThunkCpp_InitGameControllerManager()
 {
 	using namespace UE::Jni;
 
+	if (FAndroidMisc::IsEmbeddedMode() || !FGameActivity::Get())
+	{
+		return false;
+	}
+
 	bool bGCMCreated = FGameActivity::createGameControllerManager(FGameActivity::Get());
 	if (bGCMCreated)
 	{

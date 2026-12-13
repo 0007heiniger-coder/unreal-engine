@@ -653,8 +653,42 @@ public class IOSPlatform : ApplePlatform
 		}
 	}
 
+	public override void PreBuildAgenda(UnrealBuild Build, UnrealBuild.BuildAgenda Agenda, ProjectParams Params)
+	{
+		base.PreBuildAgenda(Build, Agenda, Params);
+
+		if (IOSLibraryPackager.IsBuildAsLibraryRequested(Params))
+		{
+			string FrameworkName = IOSLibraryPackager.GetLibraryFrameworkName(Params);
+			foreach (UnrealBuild.BuildTarget Target in Agenda.Targets)
+			{
+				if (Target.Platform == UnrealTargetPlatform.IOS)
+				{
+					string Args = Target.UBTArgs ?? "";
+					if (!Args.Contains("-BuildAsLibrary", StringComparison.OrdinalIgnoreCase) &&
+						!Args.Contains("-build-as-library", StringComparison.OrdinalIgnoreCase))
+					{
+						Args += " -BuildAsLibrary";
+					}
+					if (!Args.Contains("-LibraryFrameworkName=", StringComparison.OrdinalIgnoreCase))
+					{
+						Args += $" -LibraryFrameworkName={FrameworkName}";
+					}
+					Target.UBTArgs = Args;
+				}
+			}
+		}
+	}
+
 	public override void Package(ProjectParams Params, DeploymentContext SC, int WorkingCL)
 	{
+		if (IOSLibraryPackager.IsBuildAsLibrary(Params, SC))
+		{
+			IOSLibraryPackager.PackageLibrary(Params, SC, Logger);
+			PrintRunTime();
+			return;
+		}
+
 		if (AppleExports.CreatingAppOnWindows(Params.RawProjectPath))
 		{
 			AppleOnWindowsAppMaker.Package(this, Params, SC, WorkingCL, Logger);	
@@ -688,7 +722,7 @@ public class IOSPlatform : ApplePlatform
 
 
 			// copy the plist (only if code signing, as it's protected by the code sign blob in the executable and can't be modified independently)
-			if (GetCodeSignDesirability(Params))
+			if (!IOSLibraryPackager.IsBuildAsLibrary(Params, SC) && GetCodeSignDesirability(Params))
 			{
 				// this would be FooClient when making a client-only build
 				string TargetName = SC.StageExecutables[0].Split("-".ToCharArray())[0];
@@ -817,6 +851,12 @@ public class IOSPlatform : ApplePlatform
 
 	public override void GetFilesToArchive(ProjectParams Params, DeploymentContext SC)
 	{
+		if (IOSLibraryPackager.IsBuildAsLibrary(Params, SC))
+		{
+			IOSLibraryPackager.ArchiveLibrary(Params, SC, Logger);
+			return;
+		}
+
 		if (AppleExports.CreatingAppOnWindows(Params.RawProjectPath))
 		{
 			AppleOnWindowsAppMaker.GetFilesToArchive(Params, SC, Logger, PlatformName);
@@ -1766,6 +1806,12 @@ public class IOSPlatform : ApplePlatform
 					// generate the OnDemandResources.plist
 					GenerateOnDemandResourcesPlist (ChunkData, SC.StageDirectory.FullName);
 				}*/
+
+		if (IOSLibraryPackager.IsBuildAsLibrary(Params, SC))
+		{
+			Logger.LogInformation("IOSLibraryPackager: Skipping Xcode stub .app staging (bBuildAsLibrary=true).");
+			return;
+		}
 
 		base.PostStagingFileCopy(Params, SC);
 	}

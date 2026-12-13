@@ -16,6 +16,15 @@
 -keepclassmembers class com.epicgames.unreal.GameActivity {
 	public *;
 }
+-keep class com.epicgames.unreal.UnrealEmbedHost {
+	*;
+}
+-keep class com.epicgames.unreal.UnrealEmbedHost$* {
+	*;
+}
+-keep class com.epicgames.unreal.UnrealEmbedView {
+	*;
+}
 -keep class * extends android.media.MediaPlayer {
 	public *;
 }

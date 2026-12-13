@@ -72,6 +72,27 @@ namespace UnrealBuildTool
 		public bool bGenerateFrameworkWrapperProject = false;
 
 		/// <summary>
+		/// Build the iOS target as an embeddable dynamic framework / XCFramework library (Unreal-as-a-Library).
+		/// </summary>
+		[ConfigFile(ConfigHierarchyType.Engine, "/Script/IOSRuntimeSettings.IOSRuntimeSettings", "bBuildAsLibrary")]
+		[CommandLine("-BuildAsLibrary")]
+		[CommandLine("-build-as-library")]
+		public bool bBuildAsLibrary = false;
+
+		/// <summary>
+		/// Output framework and Swift module name when bBuildAsLibrary is enabled.
+		/// </summary>
+		[ConfigFile(ConfigHierarchyType.Engine, "/Script/IOSRuntimeSettings.IOSRuntimeSettings", "LibraryFrameworkName")]
+		[CommandLine("-LibraryFrameworkName=")]
+		public string LibraryFrameworkName = "UnrealEngine";
+
+		/// <summary>
+		/// Package the dynamic framework into an XCFramework when bBuildAsLibrary is enabled.
+		/// </summary>
+		[ConfigFile(ConfigHierarchyType.Engine, "/Script/IOSRuntimeSettings.IOSRuntimeSettings", "bGenerateXCFramework")]
+		public bool bGenerateXCFramework = true;
+
+		/// <summary>
 		/// Don't generate crashlytics data
 		/// </summary>
 		[CommandLine("-alwaysgeneratedsym", Value = "true")]
@@ -178,6 +199,12 @@ namespace UnrealBuildTool
 #pragma warning disable CS1591
 		public bool bGenerateFrameworkWrapperProject => Inner.bGenerateFrameworkWrapperProject;
 
+		public bool bBuildAsLibrary => Inner.bBuildAsLibrary;
+
+		public string LibraryFrameworkName => String.IsNullOrWhiteSpace(Inner.LibraryFrameworkName) ? "UnrealEngine" : Inner.LibraryFrameworkName;
+
+		public bool bGenerateXCFramework => Inner.bGenerateXCFramework;
+
 		public bool bGeneratedSYM => Inner.bGeneratedSYM;
 
 		public bool bCreateStubIPA => Inner.bCreateStubIPA;
@@ -216,6 +243,24 @@ namespace UnrealBuildTool
 		[ConfigFile(ConfigHierarchyType.Engine, "/Script/IOSRuntimeSettings.IOSRuntimeSettings", "bBuildAsFramework")]
 		[CommandLine("-build-as-framework")]
 		public readonly bool bBuildAsFramework = false;
+
+		/// <summary>
+		/// Whether to build the iOS project as an embeddable XCFramework library (Unreal-as-a-Library).
+		/// </summary>
+		[ConfigFile(ConfigHierarchyType.Engine, "/Script/IOSRuntimeSettings.IOSRuntimeSettings", "bBuildAsLibrary")]
+		public readonly bool bBuildAsLibrary = false;
+
+		/// <summary>
+		/// Output framework and Swift module name when bBuildAsLibrary is enabled.
+		/// </summary>
+		[ConfigFile(ConfigHierarchyType.Engine, "/Script/IOSRuntimeSettings.IOSRuntimeSettings", "LibraryFrameworkName")]
+		public readonly string LibraryFrameworkName = "UnrealEngine";
+
+		/// <summary>
+		/// Whether to wrap the framework in an XCFramework when bBuildAsLibrary is enabled.
+		/// </summary>
+		[ConfigFile(ConfigHierarchyType.Engine, "/Script/IOSRuntimeSettings.IOSRuntimeSettings", "bGenerateXCFramework")]
+		public readonly bool bGenerateXCFramework = true;
 
 		/// <summary>
 		/// Whether to generate a native Xcode project as a wrapper for the framework.
@@ -643,7 +688,8 @@ namespace UnrealBuildTool
 			List<FileReference> BinaryPaths = new List<FileReference>();
 			if (Target.bShouldCompileAsDLL)
 			{
-				BinaryPaths.Add(FileReference.Combine(BinaryName.Directory, Target.Configuration.ToString(), Target.Name + ".framework", Target.Name));
+				string FrameworkName = Target.IOSPlatform.bBuildAsLibrary ? Target.IOSPlatform.LibraryFrameworkName : Target.Name;
+				BinaryPaths.Add(FileReference.Combine(BinaryName.Directory, Target.Configuration.ToString(), FrameworkName + ".framework", FrameworkName));
 			}
 			else
 			{
@@ -669,8 +715,10 @@ namespace UnrealBuildTool
 				}
 			}
 
-			// Set bShouldCompileAsDLL when building as a framework
-			Target.bShouldCompileAsDLL = Target.IOSPlatform.ProjectSettings.bBuildAsFramework;
+			// Set bShouldCompileAsDLL when building as a framework or embeddable library
+			bool bBuildAsLibrary = Target.IOSPlatform.bBuildAsLibrary || Target.IOSPlatform.ProjectSettings.bBuildAsLibrary;
+			Target.IOSPlatform.bBuildAsLibrary = bBuildAsLibrary;
+			Target.bShouldCompileAsDLL = Target.IOSPlatform.ProjectSettings.bBuildAsFramework || bBuildAsLibrary;
 		}
 
 		public override void ValidateTarget(TargetRules Target)
@@ -679,6 +727,9 @@ namespace UnrealBuildTool
 
 			if (Target.bShouldCompileAsDLL)
 			{
+				// Monolithic DLL / dynamic framework targets cannot disable static destructors
+				Target.bNoStaticDestructors = false;
+
 				int PreviousDefinition = Target.GlobalDefinitions.FindIndex(s => s.Contains("BUILD_EMBEDDED_APP", StringComparison.Ordinal));
 				if (PreviousDefinition >= 0)
 				{
@@ -687,7 +738,16 @@ namespace UnrealBuildTool
 
 				Target.GlobalDefinitions.Add("BUILD_EMBEDDED_APP=1");
 
-				if (Target.Platform == UnrealTargetPlatform.IOS)
+				if (Target.IOSPlatform.bBuildAsLibrary)
+				{
+					int PrevLibDef = Target.GlobalDefinitions.FindIndex(s => s.Contains("UE_BUILD_IOS_LIBRARY", StringComparison.Ordinal));
+					if (PrevLibDef >= 0)
+					{
+						Target.GlobalDefinitions.RemoveAt(PrevLibDef);
+					}
+					Target.GlobalDefinitions.Add("UE_BUILD_IOS_LIBRARY=1");
+				}
+				else if (Target.Platform == UnrealTargetPlatform.IOS)
 				{
 					Target.ExportPublicHeader = "Headers/PreIOSEmbeddedView.h";
 				}
@@ -946,12 +1006,13 @@ namespace UnrealBuildTool
 			string[] BoolKeys = new string[] {
 				"bShipForBitcode", "bGeneratedSYMFile",
 				"bGeneratedSYMBundle", "bEnableRemoteNotificationsSupport", "bEnableCloudKitSupport",
-				"bGenerateCrashReportSymbols", "bEnableBackgroundFetch"
+				"bGenerateCrashReportSymbols", "bEnableBackgroundFetch", "bBuildAsLibrary"
 			};
 			string[] StringKeys = new string[] {
 				"MinimumiOSVersion",
 				"AdditionalLinkerFlags",
-				"AdditionalShippingLinkerFlags"
+				"AdditionalShippingLinkerFlags",
+				"LibraryFrameworkName"
 			};
 
 			// check for custom icons

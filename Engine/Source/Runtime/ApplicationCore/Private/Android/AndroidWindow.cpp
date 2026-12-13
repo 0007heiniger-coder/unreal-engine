@@ -332,6 +332,10 @@ void FAndroidWindow::AcquireWindowRef(ANativeWindow* InWindow)
 	STANDALONE_DEBUG_LOG(TEXT("FAndroidWindow::AcquireWindowRef GAcquiredWindow=%p, GAndroidWindowOverride=%p"), GAcquiredWindow, GAndroidWindowOverride);
 #endif //USE_ANDROID_STANDALONE
 
+	if (InWindow == nullptr)
+	{
+		return;
+	}
 	ANativeWindow_acquire(InWindow);
 
 #endif
@@ -356,6 +360,10 @@ void FAndroidWindow::ReleaseWindowRef(ANativeWindow* InWindow)
 
 	STANDALONE_DEBUG_LOG(TEXT("ReleaseWindowRef using window: %p"), InWindow);
 #endif //USE_ANDROID_STANDALONE
+	if (InWindow == nullptr)
+	{
+		return;
+	}
 	ANativeWindow_release(InWindow);
 #endif
 }
@@ -444,6 +452,10 @@ void FAndroidWindow::SetWindowDimensions_EventThread(ANativeWindow* DimensionWin
 // Update the dimensions from FAppEventManager::Tick based on messages posted from the event thread.
 void FAndroidWindow::EventManagerUpdateWindowDimensions(int32 Width, int32 Height)
 {
+	if (!bAreCachedNativeDimensionsValid && FAndroidMisc::IsEmbeddedMode())
+	{
+		bAreCachedNativeDimensionsValid = true;
+	}
 	check(bAreCachedNativeDimensionsValid);
 	check(Width >= 0 && Height >= 0);
 
@@ -741,18 +753,26 @@ void FAndroidWindow::CalculateSurfaceSize(int32_t& SurfaceWidth, int32_t& Surfac
 	else
 	{
 #if !USE_ANDROID_STANDALONE
-		FAndroidWindow::WaitForWindowDimensions();
+		if (!FAndroidMisc::IsEmbeddedMode())
+		{
+			FAndroidWindow::WaitForWindowDimensions();
+		}
 #endif
 		SurfaceWidth = (GSurfaceViewWidth > 0) ? GSurfaceViewWidth : CachedNativeWindowWidth;
 		SurfaceHeight = (GSurfaceViewHeight > 0) ? GSurfaceViewHeight : CachedNativeWindowHeight;
+		if (SurfaceWidth <= 0) { SurfaceWidth = 8; }
+		if (SurfaceHeight <= 0) { SurfaceHeight = 8; }
 	}
 
 #if !USE_ANDROID_STANDALONE
-	// some phones gave it the other way (so, if swap if the app is landscape, but width < height)
-	if ((GAndroidIsPortrait && SurfaceWidth > SurfaceHeight) ||
-		(!GAndroidIsPortrait && SurfaceWidth < SurfaceHeight))
+	if (!FAndroidMisc::IsEmbeddedMode())
 	{
-		Swap(SurfaceWidth, SurfaceHeight);
+		// some phones gave it the other way (so, if swap if the app is landscape, but width < height)
+		if ((GAndroidIsPortrait && SurfaceWidth > SurfaceHeight) ||
+			(!GAndroidIsPortrait && SurfaceWidth < SurfaceHeight))
+		{
+			Swap(SurfaceWidth, SurfaceHeight);
+		}
 	}
 #endif
 
@@ -762,9 +782,9 @@ void FAndroidWindow::CalculateSurfaceSize(int32_t& SurfaceWidth, int32_t& Surfac
 #if USE_ANDROID_STANDALONE
 	const int DividableBy = 1;	// don't change size of external window 
 #else
-	// Mobile VR doesn't need buffer quantization as Unreal never renders directly to the buffer in VR mode. 
+	// Mobile VR and embedded library views don't need buffer quantization
 	static const bool bIsXRImmersiveHMDApp = AndroidThunkCpp_IsXRImmersiveHMDApplication();
-	const int DividableBy = bIsXRImmersiveHMDApp ? 1 : 8;
+	const int DividableBy = (bIsXRImmersiveHMDApp || FAndroidMisc::IsEmbeddedMode()) ? 1 : 8;
 #endif
 
 	SurfaceWidth = (SurfaceWidth / DividableBy) * DividableBy;
