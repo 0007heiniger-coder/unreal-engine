@@ -2,6 +2,7 @@
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
 using UnrealBuildTool;
+using System.Linq;
 
 public class Renderer : ModuleRules
 {
@@ -56,7 +57,12 @@ public class Renderer : ModuleRules
         PrivateIncludePathModuleNames.AddRange(new string[] { "HeadMountedDisplay" });
         DynamicallyLoadedModuleNames.AddRange(new string[] { "HeadMountedDisplay" });
 		PrivateIncludePathModuleNames.AddRange(new string[] { "EyeTracker" });
-		DynamicallyLoadedModuleNames.AddRange(new string[] { "EyeTracker" });
+		bool bUseLeanAndroidRuntime = Target.Platform == UnrealTargetPlatform.Android
+			&& Target.GlobalDefinitions.Contains("UE_ANDROID_LEAN_RUNTIME=1");
+		if (!bUseLeanAndroidRuntime)
+		{
+			DynamicallyLoadedModuleNames.AddRange(new string[] { "EyeTracker" });
+		}
 
 		RuntimeDependencies.Add("$(EngineDir)/Content/Renderer/TessellationTable.bin");
 	}

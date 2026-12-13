@@ -170,6 +170,10 @@ UnrealEngine.cpp: Implements the UEngine class and helpers.
 
 #include "HardwareInfo.h"
 #include "EngineModule.h"
+#include "RenderTargetPool.h"
+#if PLATFORM_ANDROID
+#include "Android/AndroidPlatformCrashContext.h"
+#endif
 #include "UnrealExporter.h"
 #include "BufferVisualizationData.h"
 #include "NaniteVisualizationData.h"
@@ -1702,6 +1706,14 @@ void GetFirstPlayerViewPoint(FVector& out_Location, FRotator& out_Rotation)
 Engine init and exit.
 -----------------------------------------------------------------------------*/
 
+#if PLATFORM_ANDROID
+static TAutoConsoleVariable<int32> CVarAndroidEnableActiveMemoryWarningTrim(
+	TEXT("android.EnableActiveMemoryWarningTrim"),
+	1,
+	TEXT("When non-zero, Android OS onTrimMemory/onLowMemory callbacks actively trim allocator caches, unused render targets, and trigger GC to avoid LMK kills."),
+	ECVF_Default);
+#endif
+
 /** Callback from OS when we get a low memory warning.
 * Note: might not be called from the game thread
 */
@@ -1725,7 +1737,63 @@ static void EngineMemoryWarningHandler(const FGenericMemoryWarningContext& Gener
 	}
 #endif
 
-	GLastMemoryWarningTime = FPlatformTime::Seconds();
+	const double CurrentTime = FPlatformTime::Seconds();
+
+#if PLATFORM_ANDROID
+	if (CVarAndroidEnableActiveMemoryWarningTrim.GetValueOnAnyThread() != 0 && IsInGameThread() && GEngine != nullptr && !GIsEditor)
+	{
+		const FAndroidMemoryWarningContext& AndroidContext = static_cast<const FAndroidMemoryWarningContext&>(GenericContext);
+		const FAndroidPlatformMemory::ETrimValues TrimState = AndroidContext.LastTrimMemoryState;
+
+		const bool bIsCriticalOrBackground =
+			TrimState == FAndroidPlatformMemory::ETrimValues::Running_Critical ||
+			TrimState == FAndroidPlatformMemory::ETrimValues::Background ||
+			TrimState == FAndroidPlatformMemory::ETrimValues::Moderate ||
+			TrimState == FAndroidPlatformMemory::ETrimValues::Complete;
+
+		const bool bIsLowOrHidden =
+			TrimState == FAndroidPlatformMemory::ETrimValues::Running_Low ||
+			TrimState == FAndroidPlatformMemory::ETrimValues::UI_Hidden;
+
+		if (bIsCriticalOrBackground || bIsLowOrHidden)
+		{
+			static double LastActiveTrimTime = -100.0;
+			const double MinCooldown = bIsCriticalOrBackground ? 2.0 : 5.0;
+
+			// Always trim allocator page caches immediately; throttle heavier RT/GC reclamation
+			FMemory::Trim(true);
+
+			if ((CurrentTime - LastActiveTrimTime) >= MinCooldown)
+			{
+				LastActiveTrimTime = CurrentTime;
+
+				FCoreDelegates::GetMemoryTrimDelegate().Broadcast();
+
+				if (GIsRHIInitialized && !IsEngineExitRequested())
+				{
+					ENQUEUE_RENDER_COMMAND(AndroidMemoryWarningTrimRT)(
+						[bIsCriticalOrBackground](FRHICommandListImmediate& RHICmdList)
+						{
+							GRenderTargetPool.FreeUnusedResources();
+							// Flush DeferredDeleteArray immediately so RHI refs are actually dropped even when backgrounded
+							GRenderTargetPool.TickPoolElements();
+							if (bIsCriticalOrBackground)
+							{
+								RHICmdList.ImmediateFlush(EImmediateFlushType::FlushRHIThreadFlushResources);
+							}
+						});
+				}
+
+				if (bIsCriticalOrBackground || TrimState == FAndroidPlatformMemory::ETrimValues::Running_Low)
+				{
+					GEngine->ForceGarbageCollection(bIsCriticalOrBackground);
+				}
+			}
+		}
+	}
+#endif
+
+	GLastMemoryWarningTime = CurrentTime;
 }
 
 UEngine::FOnNewStatRegistered UEngine::NewStatDelegate;

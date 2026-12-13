@@ -150,8 +150,15 @@ FDynamicRHI* PlatformCreateDynamicRHI()
 		DynamicRHIModule = &FModuleManager::LoadModuleChecked<IDynamicRHIModule>(TEXT("VulkanRHI"));
 		if (!DynamicRHIModule->IsSupported())
 		{
-			DynamicRHIModule = &FModuleManager::LoadModuleChecked<IDynamicRHIModule>(TEXT("OpenGLDrv"));
-			GraphicsRHI = TEXT("OpenGL");
+			if (FModuleManager::Get().ModuleExists(TEXT("OpenGLDrv")))
+			{
+				DynamicRHIModule = &FModuleManager::LoadModuleChecked<IDynamicRHIModule>(TEXT("OpenGLDrv"));
+				GraphicsRHI = TEXT("OpenGL");
+			}
+			else
+			{
+				DynamicRHIModule = NULL;
+			}
 		}
 		else
 		{
@@ -159,13 +166,20 @@ FDynamicRHI* PlatformCreateDynamicRHI()
 			GraphicsRHI = TEXT("Vulkan");
 		}
 	}
-	else
+	else if (FModuleManager::Get().ModuleExists(TEXT("OpenGLDrv")))
 	{
 		DynamicRHIModule = &FModuleManager::LoadModuleChecked<IDynamicRHIModule>(TEXT("OpenGLDrv"));
 		GraphicsRHI = TEXT("OpenGL");
 	}
+	else if (FModuleManager::Get().ModuleExists(TEXT("VulkanRHI")))
+	{
+		FAndroidAppEntry::ReleaseEGL();
+		DynamicRHIModule = &FModuleManager::LoadModuleChecked<IDynamicRHIModule>(TEXT("VulkanRHI"));
+		RequestedFeatureLevel = FPlatformMisc::ShouldUseDesktopVulkan() ? ERHIFeatureLevel::SM5 : ERHIFeatureLevel::ES3_1;
+		GraphicsRHI = TEXT("Vulkan");
+	}
 
-	if (!DynamicRHIModule->IsSupported()) 
+	if (!DynamicRHIModule || !DynamicRHIModule->IsSupported()) 
 	{
 
 	//	FMessageDialog::Open(EAppMsgType::Ok, TEXT("OpenGL 3.2 is required to run the engine."));

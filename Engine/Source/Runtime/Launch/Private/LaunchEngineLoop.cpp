@@ -6678,6 +6678,7 @@ void FEngineLoop::AppInitUpToSetupOutputDevices()
 	}
 	// UE 5.9: the log folder is final now, so the run result's crash record can point at its default path
 	UE::RunResult::Private::NoteLogDirectoryReady();
+	UE_LOG(LogInit, Display, TEXT("Unreal Engine 5.9 (Independently Maintained Fork — https://github.com/call-me-sensei-app/unreal-engine)"));
 }
 
 void FEngineLoop::AppInitLoggingOnly()

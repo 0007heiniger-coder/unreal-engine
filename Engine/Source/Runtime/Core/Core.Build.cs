@@ -22,7 +22,25 @@ public class Core : ModuleRules
 		if (Target.Platform == UnrealTargetPlatform.Android)
 		{
 			PrivateDependencyModuleNames.Add("GoogleGameSDK");
-			PrivateDependencyModuleNames.Add("VKQuality");
+			bool bNeedsVKQuality = true;
+			if (Target.GlobalDefinitions.Contains("UE_ANDROID_LEAN_RUNTIME=1"))
+			{
+				ConfigHierarchy AndroidIni = ConfigCache.ReadHierarchy(ConfigHierarchyType.Engine, EpicGames.Core.DirectoryReference.FromFile(Target.ProjectFile), UnrealTargetPlatform.Android);
+				bool bIniVulkan = true;
+				bool bIniVulkanSM5 = false;
+				AndroidIni.GetBool("/Script/AndroidRuntimeSettings.AndroidRuntimeSettings", "bSupportsVulkan", out bIniVulkan);
+				AndroidIni.GetBool("/Script/AndroidRuntimeSettings.AndroidRuntimeSettings", "bSupportsVulkanSM5", out bIniVulkanSM5);
+				bNeedsVKQuality = bIniVulkan || bIniVulkanSM5;
+			}
+			if (bNeedsVKQuality)
+			{
+				PrivateDependencyModuleNames.Add("VKQuality");
+				PrivateDefinitions.Add("UE_ANDROID_WITH_VKQUALITY=1");
+			}
+			else
+			{
+				PrivateDefinitions.Add("UE_ANDROID_WITH_VKQUALITY=0");
+			}
 
 			PrivateIncludePathModuleNames.Add("VulkanRHI"); 				// Required for AndroidPlatformMisc
 

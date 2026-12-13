@@ -69,6 +69,7 @@ void FTextureLODGroup::SetupGroup()
 		// setup 
 		switch (FPlatformMemory::GetMemorySizeBucket())
 		{
+			case EPlatformMemorySizeBucket::Tiniest:
 			case EPlatformMemorySizeBucket::Smallest:
 				// use Smallest values, if they exist, or Smaller, if not
 				if (LODBias_Smallest > 0)

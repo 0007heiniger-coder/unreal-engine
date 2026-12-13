@@ -414,6 +414,14 @@ static FAutoConsoleVariableRef CVarNumRemoteProgramCompileServices(
 	,
 	ECVF_RenderThreadSafe | ECVF_ReadOnly
 );
+
+static int32 GStopRemoteCompileServicesAfterPrecompile = 1;
+static FAutoConsoleVariableRef CVarStopRemoteCompileServicesAfterPrecompile(
+	TEXT("Android.OpenGL.StopRemoteCompileServicesAfterPrecompile"),
+	GStopRemoteCompileServicesAfterPrecompile,
+	TEXT("When non-zero, stop Android remote GL program compile services once precompilation completes to reclaim child-process RAM on low-memory devices."),
+	ECVF_RenderThreadSafe
+);
 #endif
 
 
@@ -620,7 +628,13 @@ void FOpenGLProgramBinaryCache::OnShaderPipelineCacheOpened(FString const& Name,
 			check(!FAndroidOpenGL::AreRemoteCompileServicesActive() || IsPrecachingEnabled());
 			if(FAndroidOpenGL::AreRemoteCompileServicesActive() == false)
 			{
-				FAndroidOpenGL::StartRemoteCompileServices(GNumRemoteProgramCompileServices);
+				int32 NumServices = GNumRemoteProgramCompileServices;
+				if (FPlatformMemory::GetMemorySizeBucket() >= EPlatformMemorySizeBucket::Smaller)
+				{
+					// Low-RAM (<= 3 GB) Android devices cannot afford 4 parallel ART+GLES child processes (~160-320 MB RSS).
+					NumServices = FMath::Min(NumServices, 1);
+				}
+				FAndroidOpenGL::StartRemoteCompileServices(NumServices);
 			}
 		}
 #endif
@@ -661,7 +675,7 @@ void FOpenGLProgramBinaryCache::OnShaderPipelineCachePrecompilationComplete(uint
 	if (bIsBuildingCache)
 	{
 #if PLATFORM_ANDROID
-		if ( !IsPrecachingEnabled() && FAndroidOpenGL::AreRemoteCompileServicesActive())
+		if ( (!IsPrecachingEnabled() || GStopRemoteCompileServicesAfterPrecompile != 0) && FAndroidOpenGL::AreRemoteCompileServicesActive())
 		{
 			FAndroidOpenGL::StopRemoteCompileServices();
 		}

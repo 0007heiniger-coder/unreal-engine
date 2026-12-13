@@ -1051,7 +1051,7 @@ TArray<uint8> FAndroidOpenGL::DispatchAndWaitForRemoteGLProgramCompile(FGraphics
 	TArray<uint8> CompiledProgramBinary;
 	FString ErrorMessage;
 
-	if (Env && ensure(AndroidOGLService::GRemoteCompileServicesActive) && ensure(AreAndroidOpenGLRemoteCompileServicesAvailable()))
+	if (Env && AndroidOGLService::GRemoteCompileServicesActive && AreAndroidOpenGLRemoteCompileServicesAvailable())
 	{
 		// todo: double conversion :(
 		auto jVS = NewScopedJavaObject(Env, Env->NewStringUTF(TCHAR_TO_UTF8(ANSI_TO_TCHAR(VertexGlslCode.IsEmpty() ? "" : VertexGlslCode.GetData()))));
@@ -1106,6 +1106,10 @@ TArray<uint8> FAndroidOpenGL::DispatchAndWaitForRemoteGLProgramCompile(FGraphics
 				FailureMessageOUT = TEXT("Remote compiler passed failure threshold, disabling further remote compiles.");
 			}
 		}
+	}
+	else
+	{
+		FailureMessageOUT = TEXT("Remote GL compile services are not active.");
 	}
 	return CompiledProgramBinary;
 }

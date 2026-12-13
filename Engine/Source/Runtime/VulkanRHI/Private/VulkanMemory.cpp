@@ -439,6 +439,7 @@ namespace VulkanRHI
 	{
 		GPU_ONLY_HEAP_PAGE_SIZE = 128 * 1024 * 1024,
 		STAGING_HEAP_PAGE_SIZE = 32 * 1024 * 1024,
+		ANDROID_STAGING_HEAP_PAGE_SIZE = 4 * 1024 * 1024,
 		ANDROID_MAX_HEAP_PAGE_SIZE = 16 * 1024 * 1024,
 		ANDROID_MAX_HEAP_IMAGE_PAGE_SIZE = 16 * 1024 * 1024,
 		ANDROID_MAX_HEAP_BUFFER_PAGE_SIZE = 4 * 1024 * 1024,
@@ -1145,12 +1146,19 @@ namespace VulkanRHI
 	{
 		FScopeLock Lock(&DeviceMemLock);
 		//blocks are always freed after being reserved for FrameThresholdFull frames.
+#if PLATFORM_ANDROID
+		const uint32 FrameThresholdFull = 20;
+		const uint32 FrameThresholdPartial = 5;
+		const uint32 LargeThresholdPartial = 1;
+		const uint32 SmallThresholdPartial = 2;
+#else
 		const uint32 FrameThresholdFull = 100; 
 		// After being held for FrameThresholdPartial frames, only LargeThresholdPartial/SmallThresholdPartial pages are kept reserved
 		// SmallPageSize defines when Large/Small is used.
 		const uint32 FrameThresholdPartial = 10;
 		const uint32 LargeThresholdPartial = 5;
 		const uint32 SmallThresholdPartial = 10;
+#endif
 		const uint64 SmallPageSize = (8llu << 20); 
 
 		uint32 Frame = GFrameNumberRenderThread;
@@ -2172,13 +2180,26 @@ namespace VulkanRHI
 			uint32 TypeIndex = 0;
 			VERIFYVULKANRESULT(DeviceMemoryManager->GetMemoryTypeFromProperties(TypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, &TypeIndex));
 			uint64 HeapSize = MemoryProperties.memoryHeaps[MemoryProperties.memoryTypes[TypeIndex].heapIndex].size;
-			ResourceTypeHeaps[TypeIndex] = new FVulkanResourceHeap(this, TypeIndex, STAGING_HEAP_PAGE_SIZE);
+#if PLATFORM_ANDROID
+			const uint32 EffectiveStagingPageSize = ANDROID_STAGING_HEAP_PAGE_SIZE;
+#else
+			const uint32 EffectiveStagingPageSize = STAGING_HEAP_PAGE_SIZE;
+#endif
+			ResourceTypeHeaps[TypeIndex] = new FVulkanResourceHeap(this, TypeIndex, EffectiveStagingPageSize);
 
 			auto& PageSizeBuckets = ResourceTypeHeaps[TypeIndex]->PageSizeBuckets;
+#if PLATFORM_ANDROID
+			// Unified-memory Android SoCs share TypeIndex 0 for both staging and device-local images/buffers
+			FVulkanPageSizeBucket BucketImage = { UINT64_MAX, (uint32)ANDROID_MAX_HEAP_IMAGE_PAGE_SIZE, FVulkanPageSizeBucket::BUCKET_MASK_IMAGE };
+			FVulkanPageSizeBucket BucketBuffer = { UINT64_MAX, (uint32)ANDROID_MAX_HEAP_BUFFER_PAGE_SIZE, FVulkanPageSizeBucket::BUCKET_MASK_BUFFER };
+			PageSizeBuckets.Add(BucketImage);
+			PageSizeBuckets.Add(BucketBuffer);
+#else
 			FVulkanPageSizeBucket Bucket0 = {STAGING_HEAP_PAGE_SIZE, STAGING_HEAP_PAGE_SIZE, FVulkanPageSizeBucket::BUCKET_MASK_IMAGE | FVulkanPageSizeBucket::BUCKET_MASK_BUFFER};
 			FVulkanPageSizeBucket Bucket1 = { UINT64_MAX, 0, FVulkanPageSizeBucket::BUCKET_MASK_IMAGE | FVulkanPageSizeBucket::BUCKET_MASK_BUFFER};
 			PageSizeBuckets.Add(Bucket0);
 			PageSizeBuckets.Add(Bucket1);
+#endif
 		}
 
 		// Download heap. Optional type per the spec.
@@ -2204,13 +2225,28 @@ namespace VulkanRHI
 				}
 			}
 			uint64 HeapSize = MemoryProperties.memoryHeaps[MemoryProperties.memoryTypes[TypeIndex].heapIndex].size;
-			ResourceTypeHeaps[TypeIndex] = new FVulkanResourceHeap(this, TypeIndex, STAGING_HEAP_PAGE_SIZE);
+			if (!ResourceTypeHeaps[TypeIndex])
+			{
+#if PLATFORM_ANDROID
+				const uint32 EffectiveStagingPageSize = ANDROID_STAGING_HEAP_PAGE_SIZE;
+#else
+				const uint32 EffectiveStagingPageSize = STAGING_HEAP_PAGE_SIZE;
+#endif
+				ResourceTypeHeaps[TypeIndex] = new FVulkanResourceHeap(this, TypeIndex, EffectiveStagingPageSize);
 
-			auto& PageSizeBuckets = ResourceTypeHeaps[TypeIndex]->PageSizeBuckets;
-			FVulkanPageSizeBucket Bucket0 = { STAGING_HEAP_PAGE_SIZE, STAGING_HEAP_PAGE_SIZE, FVulkanPageSizeBucket::BUCKET_MASK_IMAGE | FVulkanPageSizeBucket::BUCKET_MASK_BUFFER };
-			FVulkanPageSizeBucket Bucket1 = { UINT64_MAX, 0, FVulkanPageSizeBucket::BUCKET_MASK_IMAGE | FVulkanPageSizeBucket::BUCKET_MASK_BUFFER };
-			PageSizeBuckets.Add(Bucket0);
-			PageSizeBuckets.Add(Bucket1);
+				auto& PageSizeBuckets = ResourceTypeHeaps[TypeIndex]->PageSizeBuckets;
+#if PLATFORM_ANDROID
+				FVulkanPageSizeBucket BucketImage = { UINT64_MAX, (uint32)ANDROID_MAX_HEAP_IMAGE_PAGE_SIZE, FVulkanPageSizeBucket::BUCKET_MASK_IMAGE };
+				FVulkanPageSizeBucket BucketBuffer = { UINT64_MAX, (uint32)ANDROID_MAX_HEAP_BUFFER_PAGE_SIZE, FVulkanPageSizeBucket::BUCKET_MASK_BUFFER };
+				PageSizeBuckets.Add(BucketImage);
+				PageSizeBuckets.Add(BucketBuffer);
+#else
+				FVulkanPageSizeBucket Bucket0 = { STAGING_HEAP_PAGE_SIZE, STAGING_HEAP_PAGE_SIZE, FVulkanPageSizeBucket::BUCKET_MASK_IMAGE | FVulkanPageSizeBucket::BUCKET_MASK_BUFFER };
+				FVulkanPageSizeBucket Bucket1 = { UINT64_MAX, 0, FVulkanPageSizeBucket::BUCKET_MASK_IMAGE | FVulkanPageSizeBucket::BUCKET_MASK_BUFFER };
+				PageSizeBuckets.Add(Bucket0);
+				PageSizeBuckets.Add(Bucket1);
+#endif
+			}
 		}
 
 
@@ -4464,6 +4500,34 @@ namespace VulkanRHI
 		//#todo-rco: Better locking!
 		{
 			FScopeLock Lock(&StagingLock);
+#if PLATFORM_ANDROID
+			const uint32 MaxAcceptableSize = FMath::Max<uint32>(Size * 2, Size + (256 * 1024));
+			int32 BestIndex = INDEX_NONE;
+			uint32 BestSize = MAX_uint32;
+			for (int32 Index = 0; Index < FreeStagingBuffers.Num(); ++Index)
+			{
+				FFreeEntry& FreeBuffer = FreeStagingBuffers[Index];
+				const uint32 CandidateSize = FreeBuffer.StagingBuffer->GetSize();
+				if (FreeBuffer.StagingBuffer->MemoryReadFlags == InMemoryReadFlags && CandidateSize >= Size && CandidateSize <= MaxAcceptableSize && CandidateSize < BestSize)
+				{
+					BestSize = CandidateSize;
+					BestIndex = Index;
+					if (CandidateSize == Size)
+					{
+						break;
+					}
+				}
+			}
+			if (BestIndex != INDEX_NONE)
+			{
+				FStagingBuffer* Buffer = FreeStagingBuffers[BestIndex].StagingBuffer;
+				FreeStagingBuffers.RemoveAtSwap(BestIndex, EAllowShrinking::No);
+				UsedStagingBuffers.Add(Buffer);
+				VULKAN_FILL_TRACK_INFO(Buffer->Track, __FILE__, __LINE__);
+				check(Buffer->GetHandle());
+				return Buffer;
+			}
+#else
 			for (int32 Index = 0; Index < FreeStagingBuffers.Num(); ++Index)
 			{
 				FFreeEntry& FreeBuffer = FreeStagingBuffers[Index];
@@ -4477,6 +4541,7 @@ namespace VulkanRHI
 					return Buffer;
 				}
 			}
+#endif
 		}
 
 		FStagingBuffer* StagingBuffer = new FStagingBuffer(Device);

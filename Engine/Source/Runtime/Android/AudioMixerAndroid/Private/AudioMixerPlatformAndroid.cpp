@@ -232,7 +232,10 @@ namespace Audio
 			return false;
 		}
 
-		AudioStreamInfo.DeviceInfo.SampleRate = OpenStreamParams.SampleRate;
+		if (OpenStreamParams.SampleRate > 0)
+		{
+			AudioStreamInfo.DeviceInfo.SampleRate = OpenStreamParams.SampleRate;
+		}
 
 		SLresult Result;
 
@@ -412,7 +415,7 @@ namespace Audio
 			check(PopResult == NumSamplesPerDeviceCallback);
 
 			const auto BufferSize = NumSamplesPerDeviceCallback * sizeof(int16);
-			SLresult Result = (*SL_PlayerBufferQueue)->Enqueue(SL_PlayerBufferQueue, Buffer, BufferSize);
+			SLresult Result = (*SL_PlayerBufferQueue)->Enqueue(SL_PlayerBufferQueue, DeviceBuffer.GetData(), BufferSize);
 			OPENSLES_LOG_ON_FAIL(Result);
 		}
 	}	

@@ -707,7 +707,7 @@ static void InitRHICapabilitiesForGL()
 
 	GTexturePoolSize = 0;
 	GPoolSizeVRAMPercentage = 0;
-#if PLATFORM_WINDOWS || PLATFORM_LINUX
+#if PLATFORM_WINDOWS || PLATFORM_LINUX || PLATFORM_ANDROID
 	GConfig->GetInt( TEXT( "TextureStreaming" ), TEXT( "PoolSizeVRAMPercentage" ), GPoolSizeVRAMPercentage, GEngineIni );
 #endif
 
@@ -1324,6 +1324,27 @@ void FOpenGLDynamicRHI::Init()
 				GOpenGLTotalGraphicsMemory / 1024 / 1024);
 		}
 	}
+
+#elif PLATFORM_ANDROID
+
+	extern int64 GOpenGLTotalGraphicsMemory;
+	const FPlatformMemoryStats MemStats = FPlatformMemory::GetStats();
+	GOpenGLTotalGraphicsMemory = static_cast<int64>(MemStats.TotalPhysical);
+
+	static const auto CVarStreamingTexturePoolSize = IConsoleManager::Get().FindTConsoleVariableDataInt(TEXT("r.Streaming.PoolSize"));
+	const int32 PoolSizeSetting = CVarStreamingTexturePoolSize ? CVarStreamingTexturePoolSize->GetValueOnAnyThread() : 0;
+	if (PoolSizeSetting < 0 && GPoolSizeVRAMPercentage > 0 && GOpenGLTotalGraphicsMemory > 0)
+	{
+		GTexturePoolSize = int64(FGenericPlatformMath::TruncToInt((float(GPoolSizeVRAMPercentage) * 0.01f * float(GOpenGLTotalGraphicsMemory)) / 1024.0f / 1024.0f)) * 1024 * 1024;
+	}
+	else
+	{
+		GTexturePoolSize = int64(FMath::Max(0, PoolSizeSetting)) * 1024 * 1024;
+	}
+
+	UE_LOGF(LogRHI, Log, "Texture pool is %llu MB (total unified RAM %llu MB)",
+		GTexturePoolSize / 1024 / 1024,
+		GOpenGLTotalGraphicsMemory / 1024 / 1024);
 
 #else
 

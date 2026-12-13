@@ -5,6 +5,12 @@
 
 #if USE_ANDROID_JNI
 
+#if !defined(UE_ANDROID_WITH_VKQUALITY)
+#define UE_ANDROID_WITH_VKQUALITY 1
+#endif
+
+#if UE_ANDROID_WITH_VKQUALITY
+
 #include "Android/AndroidJavaEnv.h"
 #include <dlfcn.h>
 #include "vkquality.h"
@@ -121,5 +127,28 @@ namespace AndroidVKQuality
 	}
 
 } // namespace
+
+#else // !UE_ANDROID_WITH_VKQUALITY
+
+namespace AndroidVKQuality
+{
+	bool LoadVkQuality(const char* GLESVersionString, void* VulkanPhysicalDeviceProperties)
+	{
+		(void)GLESVersionString;
+		(void)VulkanPhysicalDeviceProperties;
+		return false;
+	}
+
+	void UnloadVkQuality()
+	{
+	}
+
+	FString GetVKQualityRecommendation()
+	{
+		return TEXT("");
+	}
+} // namespace
+
+#endif // UE_ANDROID_WITH_VKQUALITY
 
 #endif

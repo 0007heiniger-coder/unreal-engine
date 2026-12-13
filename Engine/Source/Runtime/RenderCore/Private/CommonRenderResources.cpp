@@ -7,6 +7,7 @@
 
 #include "CommonRenderResources.h"
 #include "Containers/DynamicRHIResourceArray.h"
+#include "DataDrivenShaderPlatformInfo.h"
 #include "RHIResourceUtils.h"
 #include "StereoRenderUtils.h"
 
@@ -32,8 +33,9 @@ bool FInstancedScreenVertexShaderVS::ShouldCompilePermutation(const FGlobalShade
 
 bool FMobileMultiViewVertexShaderVS::ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 {
+	// RenderMobileCustomResolve (r.Mobile.TonemapSubpass=1) binds this VS for both mono and stereo mobile views, matching FMobileCustomResolvePS.
 	UE::StereoRenderUtils::FStereoShaderAspects Aspects(Parameters.Platform);
-	return Aspects.IsMobileMultiViewEnabled();
+	return Aspects.IsMobileMultiViewEnabled() || IsMobilePlatform(Parameters.Platform);
 }
 
 static const FFilterVertex GScreenRectangleVertexBufferData[] =

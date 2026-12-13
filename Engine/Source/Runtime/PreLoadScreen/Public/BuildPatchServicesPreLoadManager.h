@@ -3,6 +3,8 @@
 
 #pragma once
 
+#if !defined(UE_PRELOADSCREEN_WITH_BUILDPATCHSERVICES) || UE_PRELOADSCREEN_WITH_BUILDPATCHSERVICES
+
 #include "BuildPatchSettings.h"
 #include "BuildPatchState.h"
 #include "Containers/UnrealString.h"
@@ -69,3 +71,5 @@ protected:
     IBuildPatchServicesModule* BuildPatchServicesModule;
     IBuildInstallerPtr ContentBuildInstaller;
 };
+
+#endif // UE_PRELOADSCREEN_WITH_BUILDPATCHSERVICES

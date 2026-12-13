@@ -1,6 +1,9 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 #include "BuildPatchServicesPreLoadManager.h"
+
+#if !defined(UE_PRELOADSCREEN_WITH_BUILDPATCHSERVICES) || UE_PRELOADSCREEN_WITH_BUILDPATCHSERVICES
+
 #include "Modules/ModuleManager.h"
 
 #define LOCTEXT_NAMESPACE "PreLoadManager.BuildPatchServices"
@@ -120,3 +123,5 @@ const FText& FBuildPatchServicesPreLoadManagerBase::GetStatusText() const
 }
 
 #undef LOCTEXT_NAMESPACE
+
+#endif // UE_PRELOADSCREEN_WITH_BUILDPATCHSERVICES

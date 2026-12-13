@@ -21,6 +21,7 @@
 #include "Cooker/CookDependency.h"
 #include "Cooker/CookEvents.h"
 #include "Interfaces/ITargetPlatform.h"
+#include "Misc/ConfigCacheIni.h"
 #endif
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(VolumetricCloudComponent)
@@ -128,6 +129,19 @@ void UVolumetricCloudComponent::OnCookEvent(UE::Cook::ECookEvent CookEvent, UE::
 
 	if (CookEvent == UE::Cook::ECookEvent::PlatformCookDependencies && CookContext.IsCooking())
 	{
+		if (const ITargetPlatform* TargetPlatform = CookContext.GetTargetPlatform())
+		{
+			int32 VolumetricCloudSupport = 1;
+			if (FConfigCacheIni* PlatformConfig = TargetPlatform->GetConfigSystem())
+			{
+				PlatformConfig->GetInt(TEXT("/Script/Engine.RendererSettings"), TEXT("r.VolumetricCloud.Support"), VolumetricCloudSupport, GEngineIni);
+			}
+			if (VolumetricCloudSupport == 0)
+			{
+				return;
+			}
+		}
+
 		// Add a runtime dependency on the material asset.
 		const FString MaterialLongPackageName = Material.GetLongPackageName();
 		CookContext.AddRuntimeDependency(MaterialLongPackageName);

@@ -145,6 +145,9 @@ FString FAndroidDeviceProfileSelector::FindMatchingProfile(const FString& Fallba
 			case ESourceType::SRC_VKQuality:
 				SourceString = &VKQuality;
 				break;
+			case ESourceType::SRC_TotalPhysicalGB:
+				SourceString = &TotalPhysicalGB;
+				break;
 			case ESourceType::SRC_ConfigRuleVar:
 				{
 					// expected Matchstring contents for configrulevar is "configrule_varname|matchstring"

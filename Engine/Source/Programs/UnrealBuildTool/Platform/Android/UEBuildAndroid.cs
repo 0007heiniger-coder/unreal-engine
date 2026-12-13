@@ -53,6 +53,18 @@ namespace UnrealBuildTool
 		public bool bEnableRayTracing = false;
 
 		/// <summary>
+		/// Enables OpenGL ES 3.1/3.2 runtime support on Android.
+		/// </summary>
+		[ConfigFile(ConfigHierarchyType.Engine, "/Script/AndroidRuntimeSettings.AndroidRuntimeSettings")]
+		public bool bBuildForES31 = true;
+
+		/// <summary>
+		/// Enables Vulkan ES 3.1 runtime support on Android.
+		/// </summary>
+		[ConfigFile(ConfigHierarchyType.Engine, "/Script/AndroidRuntimeSettings.AndroidRuntimeSettings")]
+		public bool bSupportsVulkan = true;
+
+		/// <summary>
 		/// Enables the desktop renderer.
 		/// </summary>
 		[ConfigFile(ConfigHierarchyType.Engine, "/Script/AndroidRuntimeSettings.AndroidRuntimeSettings")]
@@ -102,6 +114,10 @@ namespace UnrealBuildTool
 		public bool bEnableMinimalUndefinedBehaviorSanitizer => Inner.bEnableMinimalUndefinedBehaviorSanitizer;
 
 		public bool bEnableRayTracing => Inner.bEnableRayTracing;
+
+		public bool bBuildForES31 => Inner.bBuildForES31;
+
+		public bool bSupportsVulkan => Inner.bSupportsVulkan;
 
 		public bool bSupportsVulkanSM5 => Inner.bSupportsVulkanSM5;
 
@@ -437,7 +453,21 @@ namespace UnrealBuildTool
 		{
 			if (Target.Type != TargetType.Program)
 			{
-				PlatformExtraModules.Add("VulkanRHI");
+				bool bSupportsVulkan = Target.AndroidPlatform.bSupportsVulkan;
+				bool bSupportsVulkanSM5 = Target.AndroidPlatform.bSupportsVulkanSM5;
+				ConfigHierarchy Ini = ConfigCache.ReadHierarchy(ConfigHierarchyType.Engine, DirectoryReference.FromFile(Target.ProjectFile), UnrealTargetPlatform.Android);
+				if (Ini.GetBool("/Script/AndroidRuntimeSettings.AndroidRuntimeSettings", "bSupportsVulkan", out bool bIniVulkan))
+				{
+					bSupportsVulkan = bIniVulkan;
+				}
+				if (Ini.GetBool("/Script/AndroidRuntimeSettings.AndroidRuntimeSettings", "bSupportsVulkanSM5", out bool bIniVulkanSM5))
+				{
+					bSupportsVulkanSM5 = bIniVulkanSM5;
+				}
+				if (bSupportsVulkan || bSupportsVulkanSM5)
+				{
+					PlatformExtraModules.Add("VulkanRHI");
+				}
 			}
 		}
 

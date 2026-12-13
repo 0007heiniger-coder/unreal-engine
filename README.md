@@ -1,3 +1,34 @@
+# Unreal Engine 5.9 — Low-Spec Android Fork (`call-me-sensei-app/unreal-engine`)
+
+> [!IMPORTANT]
+> **Independently Maintained Fork Notice (UE EULA Section 7 & Section 3):**
+> This repository is an **independently maintained fork of Unreal&reg; Engine 5.9** maintained by `call-me-sensei-app`, and is **not** affiliated with, endorsed by, or maintained by Epic Games, Inc.
+>
+> All Unreal Engine source code and Modified Code in this repository is governed exclusively by the **Unreal Engine End User License Agreement (EULA)** in [LICENSE.txt](LICENSE.txt) (also at https://www.unrealengine.com/eula). Recipients are licensed to use this source code **only as Licensed Technology under the terms of that EULA** (including applicable royalty and seat obligations). Third-party software notices and licenses remain in `/Engine/Source/ThirdParty/Licenses` and `/Engine/Extras/ThirdPartyNotUE`.
+
+---
+
+## What This Fork Optimizes
+
+Engine-level C++, UBT, RHI, shader, allocator, and device-profile optimizations targeting **entry-level 2021 Android devices** (2–3 GB RAM, Adreno 610 / Mali-G52 / Mali-G57 / PowerVR GE8320, Android 11+, GLES 3.2 primary) for **stylized/anime 3D character + world games**:
+
+- **Reusable TrimProfile (`Engine/Config/TrimProfiles/AndroidLowSpec2021.json`)**: Opt in from any project `Target.cs` via `ApplyTrimProfile("AndroidLowSpec2021");` — strips 90+ default plugins, single-RHI GLES 3.2 linking (strips `VulkanRHI` & `VKQuality`), removes 18 additional runtime bloat modules (Chaos Destruction/Dataflow, `BuildPatchServices`, `MassEntity`, `EyeTracker`, `MovieSceneCapture`, Vorbis/Opus/RadAudio), strips Shipping unwind tables while preserving ARM64 `x29` frame-pointer stack walking (`-fno-unwind-tables -fno-asynchronous-unwind-tables -fno-omit-frame-pointer`), disables `bWithGCBarrier`, strips `UELibSampleRate` sinc tables (`LIBSAMPLERATE_WITHOUT_SINC=1`), keeps hot modules at `-O3`, and optimizes 70+ cold modules with `-Oz`/`-Os` + ThinLTO + `--icf=all`.
+- **Lean Rendering & Shaders**: Forward Shading + Lean HDR (`r.MobileHDR=1`, `PF_FloatR11G11B10`, `r.Mobile.PropagateAlpha=0`, `r.Mobile.TonemapSubpass=1`), opt-in `r.Shaders.MobileReducedGlobalShaders=1`, per-`ViewKey` 4-slot LUT cache for 3D UI portraits, and upstream fix for `FMobileMultiViewVertexShaderVS` crash on non-VR phones using `r.Mobile.TonemapSubpass=1`.
+- **2–3 GB RAM Survival & LMK Protection**: Halved Android `MallocBinned3` pool metadata (1024 → 512 MB), wired `FMallocBinned3::Trim()` OS page freeing, active Android `EngineMemoryWarningHandler` + Java `onLowMemory()` forwarding, fixed `EPlatformMemorySizeBucket::Tiniest` TextureLOD handling, wired `SRC_TotalPhysicalGB` device profile rules, dedicated `Android_Adreno6xx_Low` / `Android_Mali_G5x` / `Android_PowerVR_GE8xxx` / `Android_LowRAM_Entry` profiles, unified-RAM Vulkan 4 MB staging pages, and `VolumetricCloudComponent::OnCookEvent` gating (eliminating 32.7 MB of leaked `NeverStream` cloud textures).
+- **Sub-200 MB APK Diet**: ASTC 8×8 + ASTC RDO (`bFinalUsesRDO=true`), Mermaid level 7, stripped desktop/debug startup textures & Slate editor assets — verified **`106.25 MiB`** self-contained APK (`70.02 MiB` stripped `libUnreal.so`, `24.61 MiB` cooked OBB; ~93 MiB APK / ~50–60 MB Play Store download with `-distribution` R8).
+
+### Verified Real-Device Benchmarks (`LowSpecBench`, 6 animated skeletal characters + real-time CSM shadows)
+
+| Device (Android) | GPU | Active Profile | Steady Mean FPS (Range) | Avg Frame Time | Process RAM (Peak) |
+|---|---|---|---|---|---|
+| **Huawei Nova 11 SE** (Android 12) | **Adreno 610** | `Android_Adreno6xx_Low` | **53.1 FPS** (`45.0–58.4`) | **18.96 ms** | **316 MB** (**318 MB**) |
+| **Samsung Galaxy M32** (Android 11) | **Mali-G57 MC3** | `Android_Mali_G5x` | **59.6 FPS** (`56.7–61.0`) | **16.80 ms** | **425 MB** (**430 MB**) |
+| **Motorola Moto G71 5G** (Android 11) | **Adreno 619** | `Android_Adreno6xx_Low` | **59.9 FPS** (`59.6–60.5`) | **16.69 ms** | **320 MB** (**322 MB**) |
+
+See [docs/LOW_SPEC_ANDROID_BENCHMARKS.md](docs/LOW_SPEC_ANDROID_BENCHMARKS.md) for the complete changelog, ELF/APK breakdown, screenshots, and studio guidelines.
+
+---
+
 Unreal Engine
 =============
 

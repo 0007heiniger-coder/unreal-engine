@@ -1,0 +1,16 @@
+{
+	"FileVersion": 3,
+	"EngineAssociation": "",
+	"Category": "",
+	"Description": "UE 5.9 Low-Spec 2021 Android Stylized 3D Benchmark",
+	"Modules": [
+		{
+			"Name": "LowSpecBench",
+			"Type": "Runtime",
+			"LoadingPhase": "Default",
+			"AdditionalDependencies": [
+				"Engine"
+			]
+		}
+	]
+}

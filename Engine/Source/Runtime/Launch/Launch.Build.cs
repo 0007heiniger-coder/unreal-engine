@@ -102,9 +102,14 @@ public class Launch : ModuleRules
 				});
 			}
 
-			DynamicallyLoadedModuleNames.AddRange(new string[] {
+			bool bUseLeanAndroidRuntime = Target.Platform == UnrealTargetPlatform.Android
+				&& Target.GlobalDefinitions.Contains("UE_ANDROID_LEAN_RUNTIME=1");
+			if (!bUseLeanAndroidRuntime)
+			{
+				DynamicallyLoadedModuleNames.AddRange(new string[] {
 					"AudioMixerPlatformAudioLink",
 				});
+			}
 
 			if (Target.Platform.IsInGroup(UnrealPlatformGroup.Windows))
 			{
@@ -178,10 +183,13 @@ public class Launch : ModuleRules
 				"MediaAssets",
 			});
 
-			PrivateDependencyModuleNames.AddRange(new string[] {
-				"ClothingSystemRuntimeNv",
-				"ClothingSystemRuntimeInterface"
-			});
+			bool bUseLeanAndroidRuntimeCloth = Target.Platform == UnrealTargetPlatform.Android
+				&& Target.GlobalDefinitions.Contains("UE_ANDROID_LEAN_RUNTIME=1");
+			if (!bUseLeanAndroidRuntimeCloth)
+			{
+				PrivateDependencyModuleNames.Add("ClothingSystemRuntimeNv");
+			}
+			PrivateDependencyModuleNames.Add("ClothingSystemRuntimeInterface");
 
 			if (Target.Configuration != UnrealTargetConfiguration.Shipping)
 			{
@@ -245,7 +253,10 @@ public class Launch : ModuleRules
 
 		if (Target.IsInPlatformGroup(UnrealPlatformGroup.Android))
 		{
-			PrivateDependencyModuleNames.Add("OpenGLDrv");
+			if (Target.AndroidPlatform.bBuildForES31 || (!Target.AndroidPlatform.bSupportsVulkan && !Target.AndroidPlatform.bSupportsVulkanSM5))
+			{
+				PrivateDependencyModuleNames.Add("OpenGLDrv");
+			}
 			PrivateDependencyModuleNames.Add("AudioMixerAndroid");
 
 			// these are, for now, only for basic android

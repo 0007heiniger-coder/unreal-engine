@@ -3,6 +3,7 @@
 
 using UnrealBuildTool;
 using System.IO;
+using System.Linq;
 
 public class AnimGraphRuntime : ModuleRules
 {
@@ -30,10 +31,15 @@ public class AnimGraphRuntime : ModuleRules
                 "Eigen"
                 );
 
-        PublicDependencyModuleNames.AddRange(
-            new string[] {
-				"GeometryCollectionEngine",
-            }
-        );
+		bool bUseLeanAndroidRuntime = Target.Platform == UnrealTargetPlatform.Android
+			&& Target.GlobalDefinitions.Contains("UE_ANDROID_LEAN_RUNTIME=1");
+		if (!bUseLeanAndroidRuntime)
+		{
+			PublicDependencyModuleNames.AddRange(
+				new string[] {
+					"GeometryCollectionEngine",
+				}
+			);
+		}
     }
 }

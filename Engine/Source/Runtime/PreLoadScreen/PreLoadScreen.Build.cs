@@ -2,6 +2,7 @@
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
 using UnrealBuildTool;
+using System.Linq;
 
 public class PreLoadScreen : ModuleRules
 {
@@ -18,6 +19,10 @@ public class PreLoadScreen : ModuleRules
 				}
 		);
 
+		bool bUseLeanAndroidRuntime = Target.Platform == UnrealTargetPlatform.Android
+			&& Target.GlobalDefinitions.Contains("UE_ANDROID_LEAN_RUNTIME=1");
+		PublicDefinitions.Add("UE_PRELOADSCREEN_WITH_BUILDPATCHSERVICES=" + (bUseLeanAndroidRuntime ? "0" : "1"));
+
 		PrivateDependencyModuleNames.AddRange(
 			new string[] {
 					"Core",
@@ -27,10 +32,13 @@ public class PreLoadScreen : ModuleRules
 					"RHI",
 					"Slate",
 					"SlateCore",
-					"BuildPatchServices",
 					"Projects",
 			}
 		);
+		if (!bUseLeanAndroidRuntime)
+		{
+			PrivateDependencyModuleNames.Add("BuildPatchServices");
+		}
 
 
 		//Need to make sure Android has Launch module so it can find and process AndroidEventManager events

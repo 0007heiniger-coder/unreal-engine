@@ -686,7 +686,21 @@ namespace UnrealBuildTool
 			Arguments.Add(GetRTTIFlag(CompileEnvironment));
 			Arguments.Add("-no-canonical-prefixes");
 			Arguments.Add("-fno-PIE");
-			Arguments.Add("-funwind-tables");           // Just generates any needed static data, affects no code
+			bool bNoUnwindTables = CompileEnvironment.Configuration == CppConfiguration.Shipping
+				&& !CompileEnvironment.bEnableExceptions
+				&& (CompileEnvironment.Definitions.Contains("UE_ANDROID_NO_UNWIND_TABLES=1")
+					|| (TargetRules?.GlobalDefinitions.Contains("UE_ANDROID_NO_UNWIND_TABLES=1") == true));
+			if (bNoUnwindTables)
+			{
+				// Match IOSToolChain.cs: drop ~8.5 MiB of .eh_frame/.eh_frame_hdr in Shipping; keep ARM64 x29 FP for stack walking
+				Arguments.Add("-fno-unwind-tables");
+				Arguments.Add("-fno-asynchronous-unwind-tables");
+				Arguments.Add("-fno-omit-frame-pointer");
+			}
+			else
+			{
+				Arguments.Add("-funwind-tables");           // Just generates any needed static data, affects no code
+			}
 			Arguments.Add("-fPIC");                     // Generates position-independent code (PIC) suitable for use in a shared library
 			Arguments.Add("-fno-strict-aliasing");      // Prevents unwanted or invalid optimizations that could produce incorrect code
 			Arguments.Add("-fno-short-enums");          // Do not allocate to an enum type only as many bytes as it needs for the declared range of possible values
@@ -761,7 +775,7 @@ namespace UnrealBuildTool
 
 			if (TargetRules?.bIdenticalCodeFolding == true)
 			{
-				Result += "-Wl,--icf=all";
+				Result += " -Wl,--icf=all";
 			}
 
 			if (LinkEnvironment.Configuration == CppConfiguration.Shipping)
@@ -1283,7 +1297,7 @@ namespace UnrealBuildTool
 					}
 				}
 
-				bool doValidation = DisableLibCppSharedDependencyValidation() && ReadElfPath != null;
+				bool doValidation = !DisableLibCppSharedDependencyValidation() && ReadElfPath != null;
 				List<FileReference> libsToCheck = [];
 
 				foreach (FileReference Library in LinkEnvironment.Libraries)

@@ -273,3 +273,12 @@ Engine/Extras/ThirdPartyNotUE/SDKs/HostLinux/**
 # Ignore large FB data files
 /Engine/Source/ThirdParty/Facebook/IOS/**/*.yml
 /Engine/Source/ThirdParty/Facebook/IOS/**/*.json
+
+# Local Android toolchain env & LowSpecBench build/test outputs
+/env_android.sh
+/LowSpecBench/Binaries/
+/LowSpecBench/Build/
+/LowSpecBench/DerivedDataCache/
+/LowSpecBench/Intermediate/
+/LowSpecBench/Saved/
+/Engine/Extras/AgentTools/Skills/unreal-trim/content/

@@ -1619,9 +1619,10 @@ class FGLProgramCacheLRU
 			LinkedProgram->DeleteGLResources();
 		}
 
-		void RestoreGLProgramFromBinary(const FOpenGLProgramKey& ProgramKey)
+		bool RestoreGLProgramFromBinary(const FOpenGLProgramKey& ProgramKey)
 		{
-			if (LinkedProgram == nullptr)
+			const bool bAllocatedLinkedProgram = (LinkedProgram == nullptr);
+			if (bAllocatedLinkedProgram)
 			{
 				LinkedProgram = new FOpenGLLinkedProgram(ProgramKey, 0);
 			}
@@ -1641,22 +1642,24 @@ class FGLProgramCacheLRU
 					// avoid destruction the program binary by passing the binary back to the linked program.
 					LinkedProgram->LRUInfo.CachedProgramBinary = MoveTemp(CachedProgramBinary);
 				}
+				return true;
 			}
 			else
 			{
 				uint32 ProgramCRC = FCrc::MemCrc32(GetProgramBinaryView().GetData(), GetProgramBinaryView().Num());
-				UE_LOGF(LogRHI, Log, "[%ls, %d, %d, crc 0x%X]", *ProgramKey.ToString(), LinkedProgram->Program, GetProgramBinaryView().Num(), ProgramCRC );
-				// dump first 32 bytes..
-				if (GetProgramBinaryView().Num() >= 32)
+				if (bAllocatedLinkedProgram)
 				{
-					const uint32* MemPtr = (const uint32*)GetProgramBinaryView().GetData();
-					for (int32 Dump = 0; Dump < 8; Dump++)
-					{
-						UE_LOGF(LogRHI, Log, "[%d :  0x%08X]", Dump, *MemPtr++);
-					}
+					// Stale/corrupt on-disk binary (e.g. after Android GPU driver OTA): drop cleanly so caller compiles from GLSL
+					UE_LOGF(LogRHI, Warning, "RestoreGLProgramFromBinary failed for on-disk binary [%ls, crc 0x%X] - discarding stale binary and falling back to GLSL compile", *ProgramKey.ToString(), ProgramCRC);
+					delete LinkedProgram;
+					LinkedProgram = nullptr;
+					return false;
 				}
+				// Live in-session evicted program owned by an active BoundShaderState/ComputeShader cannot safely return nullptr
+				UE_LOGF(LogRHI, Error, "RestoreGLProgramFromBinary failed for live evicted program [%ls, %d, %d, crc 0x%X]", *ProgramKey.ToString(), LinkedProgram->Program, GetProgramBinaryView().Num(), ProgramCRC);
 				RHIGetPanicDelegate().ExecuteIfBound(FName("FailedBinaryProgramCreate"));
-				UE_LOGF(LogRHI, Fatal, "RestoreGLProgramFromBinary : Failed to restore GL program from binary data! [%ls]", *ProgramKey.ToString());
+				UE_LOGF(LogRHI, Fatal, "RestoreGLProgramFromBinary : Failed to restore live GL program from binary data! [%ls]", *ProgramKey.ToString());
+				return false;
 			}
 		}
 
@@ -1697,7 +1700,11 @@ class FGLProgramCacheLRU
 			INC_DWORD_STAT(STAT_OpenGLShaderLRUMissCount);
 
 			// UE_LOGF(LogRHI, Warning, "LRU: found and recovered EVICTED program %ls", *ProgramKey.ToString());
-			FoundEvicted.RestoreGLProgramFromBinary(ProgramKey);
+			if (!FoundEvicted.RestoreGLProgramFromBinary(ProgramKey))
+			{
+				DEC_DWORD_STAT(STAT_OpenGLShaderLRUEvictedProgramCount);
+				return nullptr;
+			}
 			LinkedProgram = FoundEvicted.GetLinkedProgram();
 		}
 
@@ -2805,7 +2812,7 @@ static FOpenGLProgramBinary ExternalProgramCompile(const FOpenGLProgramKey& Prog
 	FString FailLog;
 	TArray<uint8> CompiledProgramBytes = FAndroidOpenGL::DispatchAndWaitForRemoteGLProgramCompile(PSOCompileType, TArrayView<uint8>((uint8*)&ProgramKey, sizeof(ProgramKey)), VSCode, PSCode, ComputeGlslCode, FailLog);
 
-	if (FailLog.IsEmpty())
+	if (FailLog.IsEmpty() && CompiledProgramBytes.Num() >= static_cast<int32>(sizeof(GLenum)))
 	{
 		GLenum glFormat = *(GLenum*)CompiledProgramBytes.GetData();
 		if (UE::OpenGL::IsStoringCompressedBinaryPrograms())

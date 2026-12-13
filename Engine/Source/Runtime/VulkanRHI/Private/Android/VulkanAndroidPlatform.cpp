@@ -2169,7 +2169,13 @@ void FVulkanAndroidPlatform::PostInitGPU(const FVulkanDevice& InDevice)
 	static const auto CVarVulkanPSOPrecaching = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Vulkan.AllowPSOPrecaching"));	
 	if (CVarNumRemoteProgramCompileServices->GetInt() && CVarChunkedPSOCache->GetInt() && CVarPSOPrecaching->GetInt() && CVarVulkanPSOPrecaching->GetInt())
 	{
-		FVulkanAndroidPlatform::StartRemoteCompileServices(CVarNumRemoteProgramCompileServices->GetInt());
+		int32 NumServices = CVarNumRemoteProgramCompileServices->GetInt();
+		if (FPlatformMemory::GetMemorySizeBucket() >= EPlatformMemorySizeBucket::Smaller)
+		{
+			// Avoid spawning up to 6 Vulkan child processes on <= 3 GB RAM Android phones
+			NumServices = FMath::Min(NumServices, 1);
+		}
+		FVulkanAndroidPlatform::StartRemoteCompileServices(NumServices);
 	}
 }
 

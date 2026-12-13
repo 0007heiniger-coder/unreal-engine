@@ -1,0 +1,219 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "LowSpecBenchActor.h"
+#include "Camera/CameraComponent.h"
+#include "Components/DirectionalLightComponent.h"
+#include "Components/SkyLightComponent.h"
+#include "Components/StaticMeshComponent.h"
+#include "Components/SkeletalMeshComponent.h"
+#include "Engine/StaticMesh.h"
+#include "Engine/SkeletalMesh.h"
+#include "Animation/AnimSequence.h"
+#include "Materials/MaterialInterface.h"
+#include "Materials/MaterialInstanceDynamic.h"
+#include "UObject/ConstructorHelpers.h"
+
+ALowSpecBenchActor::ALowSpecBenchActor()
+{
+	PrimaryActorTick.bCanEverTick = true;
+
+	RootScene = CreateDefaultSubobject<USceneComponent>(TEXT("RootScene"));
+	SetRootComponent(RootScene);
+
+	BenchCamera = CreateDefaultSubobject<UCameraComponent>(TEXT("BenchCamera"));
+	BenchCamera->SetupAttachment(RootScene);
+	BenchCamera->SetRelativeLocation(FVector(-620.0f, 0.0f, 260.0f));
+	BenchCamera->SetRelativeRotation(FRotator(-16.0f, 0.0f, 0.0f));
+
+	SunLight = CreateDefaultSubobject<UDirectionalLightComponent>(TEXT("SunLight"));
+	SunLight->SetupAttachment(RootScene);
+	SunLight->SetMobility(EComponentMobility::Movable);
+	SunLight->SetRelativeRotation(FRotator(-45.0f, -35.0f, 0.0f));
+	SunLight->SetIntensity(3.5f);
+	SunLight->SetLightColor(FLinearColor(1.0f, 0.96f, 0.88f));
+	SunLight->CastShadows = true;
+	SunLight->DynamicShadowDistanceMovableLight = 3500.0f;
+	SunLight->DynamicShadowCascades = 1;
+
+	SkyLight = CreateDefaultSubobject<USkyLightComponent>(TEXT("SkyLight"));
+	SkyLight->SetupAttachment(RootScene);
+	SkyLight->SetMobility(EComponentMobility::Movable);
+	SkyLight->SetRealTimeCapture(false);
+	SkyLight->SetIntensity(1.2f);
+	SkyLight->SetLightColor(FLinearColor(0.55f, 0.75f, 1.0f));
+	SkyLight->CastShadows = false;
+
+	static ConstructorHelpers::FObjectFinder<UStaticMesh> CubeFinder(TEXT("/Engine/BasicShapes/Cube.Cube"));
+	if (CubeFinder.Succeeded()) { CubeMesh = CubeFinder.Object; }
+
+	static ConstructorHelpers::FObjectFinder<UStaticMesh> CylFinder(TEXT("/Engine/BasicShapes/Cylinder.Cylinder"));
+	if (CylFinder.Succeeded()) { CylinderMesh = CylFinder.Object; }
+
+	static ConstructorHelpers::FObjectFinder<UStaticMesh> SphereFinder(TEXT("/Engine/BasicShapes/Sphere.Sphere"));
+	if (SphereFinder.Succeeded()) { SphereMesh = SphereFinder.Object; }
+
+	static ConstructorHelpers::FObjectFinder<UStaticMesh> PlaneFinder(TEXT("/Engine/BasicShapes/Plane.Plane"));
+	if (PlaneFinder.Succeeded()) { PlaneMesh = PlaneFinder.Object; }
+
+	static ConstructorHelpers::FObjectFinder<UMaterialInterface> MatFinder(TEXT("/Engine/BasicShapes/BasicShapeMaterial.BasicShapeMaterial"));
+	if (MatFinder.Succeeded()) { BaseShapeMat = MatFinder.Object; }
+
+	static ConstructorHelpers::FObjectFinder<USkeletalMesh> QuinnFinder(TEXT("/Game/Characters/Mannequins/Meshes/SKM_Quinn_Simple.SKM_Quinn_Simple"));
+	if (QuinnFinder.Succeeded()) { QuinnMesh = QuinnFinder.Object; }
+
+	static ConstructorHelpers::FObjectFinder<USkeletalMesh> MannyFinder(TEXT("/Game/Characters/Mannequins/Meshes/SKM_Manny_Simple.SKM_Manny_Simple"));
+	if (MannyFinder.Succeeded()) { MannyMesh = MannyFinder.Object; }
+
+	static ConstructorHelpers::FObjectFinder<UAnimSequence> JogFinder(TEXT("/Game/Characters/Mannequins/Anims/Unarmed/Jog/MF_Unarmed_Jog_Fwd.MF_Unarmed_Jog_Fwd"));
+	if (JogFinder.Succeeded()) { JogAnim = JogFinder.Object; }
+
+	static ConstructorHelpers::FObjectFinder<UAnimSequence> AttackFinder(TEXT("/Game/Characters/Mannequins/Anims/Unarmed/Attack/MM_Attack_01.MM_Attack_01"));
+	if (AttackFinder.Succeeded()) { AttackAnim = AttackFinder.Object; }
+
+	static ConstructorHelpers::FObjectFinder<UAnimSequence> IdleFinder(TEXT("/Game/Characters/Mannequins/Anims/Unarmed/MM_Idle.MM_Idle"));
+	if (IdleFinder.Succeeded()) { IdleAnim = IdleFinder.Object; }
+}
+
+void ALowSpecBenchActor::BeginPlay()
+{
+	Super::BeginPlay();
+
+	auto AddProp = [this](UStaticMesh* Mesh, const FVector& Loc, const FVector& Scale, const FLinearColor& Color, bool bCastShadow)
+	{
+		if (!Mesh)
+		{
+			return;
+		}
+		UStaticMeshComponent* Comp = NewObject<UStaticMeshComponent>(this);
+		Comp->SetStaticMesh(Mesh);
+		Comp->SetMobility(EComponentMobility::Static);
+		Comp->SetCastShadow(bCastShadow);
+		Comp->SetRelativeLocation(Loc);
+		Comp->SetRelativeScale3D(Scale);
+		if (BaseShapeMat)
+		{
+			if (UMaterialInstanceDynamic* MID = UMaterialInstanceDynamic::Create(BaseShapeMat, this))
+			{
+				MID->SetVectorParameterValue(TEXT("Color"), Color);
+				Comp->SetMaterial(0, MID);
+			}
+		}
+		Comp->SetupAttachment(RootScene);
+		Comp->RegisterComponent();
+	};
+
+	// Stylized anime plaza floor & stepped dais
+	AddProp(PlaneMesh, FVector(0.0f, 0.0f, 0.0f), FVector(60.0f, 60.0f, 1.0f), FLinearColor(0.32f, 0.52f, 0.34f), false);
+	AddProp(CylinderMesh, FVector(0.0f, 0.0f, 5.0f), FVector(12.0f, 12.0f, 0.12f), FLinearColor(0.84f, 0.80f, 0.72f), false);
+	AddProp(CylinderMesh, FVector(0.0f, 0.0f, 14.0f), FVector(3.2f, 3.2f, 0.16f), FLinearColor(0.92f, 0.86f, 0.74f), true);
+
+	// 12 perimeter stylized colonnade pillars + glowing orbs + accent walls
+	const int32 NumPillars = 12;
+	for (int32 i = 0; i < NumPillars; ++i)
+	{
+		const float Angle = (2.0f * PI * i) / NumPillars;
+		const FVector PillarPos(FMath::Cos(Angle) * 780.0f, FMath::Sin(Angle) * 780.0f, 180.0f);
+		const FLinearColor PillarColor = (i % 2 == 0) ? FLinearColor(0.90f, 0.88f, 0.84f) : FLinearColor(0.45f, 0.62f, 0.88f);
+		AddProp(CylinderMesh, PillarPos, FVector(0.75f, 0.75f, 3.6f), PillarColor, true);
+		AddProp(SphereMesh, PillarPos + FVector(0.0f, 0.0f, 215.0f), FVector(0.65f, 0.65f, 0.65f), FLinearColor(0.98f, 0.78f, 0.35f), false);
+	}
+
+	// Stylized distant skyline blocks around the plaza
+	for (int32 i = 0; i < 16; ++i)
+	{
+		const float Angle = (2.0f * PI * i) / 16.0f + 0.15f;
+		const float Dist = 1450.0f + (i % 3) * 260.0f;
+		const float HeightScale = 4.0f + (i % 4) * 2.2f;
+		AddProp(
+			CubeMesh,
+			FVector(FMath::Cos(Angle) * Dist, FMath::Sin(Angle) * Dist, HeightScale * 50.0f),
+			FVector(2.2f, 2.2f, HeightScale),
+			FLinearColor(0.58f + (i % 3) * 0.08f, 0.66f, 0.82f),
+			false);
+	}
+
+	// Center Hero skeletal character (high-priority, full update rate, pinned to LOD0 via SetForcedLOD(1))
+	if (QuinnMesh)
+	{
+		USkeletalMeshComponent* Hero = NewObject<USkeletalMeshComponent>(this);
+		Hero->SetSkeletalMeshAsset(QuinnMesh);
+		Hero->SetRelativeLocation(FVector(0.0f, 0.0f, 22.0f));
+		Hero->SetCastShadow(true);
+		Hero->SetForcedLOD(1);
+		Hero->bEnableUpdateRateOptimizations = false;
+		Hero->SetupAttachment(RootScene);
+		Hero->RegisterComponent();
+		if (AttackAnim)
+		{
+			Hero->PlayAnimation(AttackAnim, true);
+		}
+		else if (IdleAnim)
+		{
+			Hero->PlayAnimation(IdleAnim, true);
+		}
+	}
+
+	// 5 orbiting animated NPCs with URO enabled (simulating party / town NPCs)
+	const int32 NumNPCs = 5;
+	for (int32 i = 0; i < NumNPCs; ++i)
+	{
+		USkeletalMesh* NPCMesh = (i % 2 == 0) ? MannyMesh : QuinnMesh;
+		if (!NPCMesh)
+		{
+			continue;
+		}
+		const float Angle = (2.0f * PI * i) / NumNPCs;
+		USkeletalMeshComponent* NPC = NewObject<USkeletalMeshComponent>(this);
+		NPC->SetSkeletalMeshAsset(NPCMesh);
+		NPC->SetRelativeLocation(FVector(FMath::Cos(Angle) * 320.0f, FMath::Sin(Angle) * 320.0f, 12.0f));
+		NPC->SetRelativeRotation(FRotator(0.0f, FMath::RadiansToDegrees(Angle) + 90.0f, 0.0f));
+		NPC->SetCastShadow(true);
+		NPC->bEnableUpdateRateOptimizations = true;
+		NPC->SetupAttachment(RootScene);
+		NPC->RegisterComponent();
+		if (JogAnim)
+		{
+			NPC->PlayAnimation(JogAnim, true);
+		}
+		OrbitingCharacters.Add(NPC);
+	}
+
+	if (SkyLight)
+	{
+		SkyLight->RecaptureSky();
+	}
+}
+
+void ALowSpecBenchActor::Tick(float DeltaTime)
+{
+	Super::Tick(DeltaTime);
+
+	ElapsedTime += DeltaTime;
+
+	// Orbit camera smoothly around the plaza and animated characters
+	const float CamAngle = ElapsedTime * 0.35f;
+	const float CamRadius = 640.0f;
+	const float CamHeight = 250.0f + FMath::Sin(ElapsedTime * 0.5f) * 45.0f;
+	const FVector CamLoc(FMath::Cos(CamAngle) * CamRadius, FMath::Sin(CamAngle) * CamRadius, CamHeight);
+	const FRotator CamRot = (FVector(0.0f, 0.0f, 110.0f) - CamLoc).Rotation();
+	if (BenchCamera)
+	{
+		BenchCamera->SetRelativeLocation(CamLoc);
+		BenchCamera->SetRelativeRotation(CamRot);
+	}
+
+	// Move orbiting NPCs around the central dais
+	const int32 NumNPCs = OrbitingCharacters.Num();
+	for (int32 i = 0; i < NumNPCs; ++i)
+	{
+		if (USkeletalMeshComponent* NPC = OrbitingCharacters[i])
+		{
+			const float BaseAngle = (2.0f * PI * i) / FMath::Max(1, NumNPCs);
+			const float Angle = BaseAngle + ElapsedTime * 0.65f;
+			const float Radius = 290.0f + (i % 2) * 90.0f;
+			NPC->SetRelativeLocation(FVector(FMath::Cos(Angle) * Radius, FMath::Sin(Angle) * Radius, 12.0f));
+			NPC->SetRelativeRotation(FRotator(0.0f, FMath::RadiansToDegrees(Angle) + 90.0f, 0.0f));
+		}
+	}
+}

@@ -273,6 +273,10 @@ uint32 FAndroidPlatformStackWalk::CaptureStackBackTrace(uint64* BackTrace, uint3
 	{
 		return DefaultUnwindBacktrace();
 	}
+#elif PLATFORM_ANDROID_ARM64 && defined(UE_ANDROID_NO_UNWIND_TABLES) && UE_ANDROID_NO_UNWIND_TABLES
+	// Shipping build compiled with -fno-unwind-tables: use ARM64 x29 frame-pointer walker instead of .eh_frame libunwind
+	(void)Context;
+	return CaptureStackBackTraceViaFramePointerWalking(BackTrace, MaxDepth);
 #elif HAS_LIBUNWIND
 	if (Context)
 	{

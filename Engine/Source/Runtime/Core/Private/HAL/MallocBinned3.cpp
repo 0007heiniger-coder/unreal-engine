@@ -16,8 +16,24 @@ PRAGMA_DISABLE_UNSAFE_TYPECAST_WARNINGS
 
 #if UE_MB3_USE_CACHED_PAGE_ALLOCATOR_FOR_LARGE_ALLOCS
 #	include "HAL/Allocators/CachedOSPageAllocator.h"
-#	define UE_MB3_MAX_CACHED_OS_FREES (64)
-#	define UE_MB3_MAX_CACHED_OS_FREES_BYTE_LIMIT (64*1024*1024)
+#	ifndef UE_MB3_MAX_CACHED_OS_FREES
+#		if PLATFORM_ANDROID
+#			define UE_MB3_MAX_CACHED_OS_FREES (32)
+#		else
+#			define UE_MB3_MAX_CACHED_OS_FREES (64)
+#		endif
+#	endif
+#	ifndef UE_MB3_MAX_CACHED_OS_FREES_BYTE_LIMIT
+#		if PLATFORM_ANDROID
+#			if AGGRESSIVE_MEMORY_SAVING
+#				define UE_MB3_MAX_CACHED_OS_FREES_BYTE_LIMIT (8*1024*1024)
+#			else
+#				define UE_MB3_MAX_CACHED_OS_FREES_BYTE_LIMIT (16*1024*1024)
+#			endif
+#		else
+#			define UE_MB3_MAX_CACHED_OS_FREES_BYTE_LIMIT (64*1024*1024)
+#		endif
+#	endif
 
 	enum class EMB3CacheState : int8
 	{
@@ -1056,12 +1072,21 @@ void FMallocBinned3::Trim(bool bTrimThreadCaches)
 	}
 
 #if UE_MB3_USE_CACHED_PAGE_ALLOCATOR_FOR_LARGE_ALLOCS
-	if (LargeAllocsCacheEnabledState.load(std::memory_order_relaxed) == EMB3CacheState::Disabled)
 	{
-		// trim cache as some allocations might have been stored in it due to a race condition
-		UE::TUniqueLock Lock(ExternalAllocMutex);
-		GetCachedOSPageAllocator().FreeAll();
-		LargeAllocsCacheEnabledState.store(EMB3CacheState::Trimmed, std::memory_order_relaxed);
+		const EMB3CacheState CacheState = LargeAllocsCacheEnabledState.load(std::memory_order_relaxed);
+		if (CacheState == EMB3CacheState::Disabled)
+		{
+			// trim cache as some allocations might have been stored in it due to a race condition
+			UE::TUniqueLock Lock(ExternalAllocMutex);
+			GetCachedOSPageAllocator().FreeAll();
+			LargeAllocsCacheEnabledState.store(EMB3CacheState::Trimmed, std::memory_order_relaxed);
+		}
+		else if (CacheState == EMB3CacheState::Enabled && bTrimThreadCaches)
+		{
+			// Release cached large OS pages during explicit memory trims (critical on low-RAM mobile devices)
+			UE::TUniqueLock Lock(ExternalAllocMutex);
+			GetCachedOSPageAllocator().FreeAll();
+		}
 	}
 #endif
 }

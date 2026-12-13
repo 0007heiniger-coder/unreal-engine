@@ -760,8 +760,49 @@ uint32 GenerateFinalTable(const FFinalPostProcessSettings& Settings, const FText
 
 FRDGTextureRef AddCombineLUTPass(FRDGBuilder& GraphBuilder, const FViewInfo& View)
 {
-	static FCachedLUTSettings CachedLUTSettings;
-	static FCachedInnerLUTSettings CachedInnerLUTSettings;
+	// Cache LUT settings per view key (small ring) so secondary views such as 3D UI character
+	// portraits (SceneCapture2D) do not invalidate the primary viewport's 32^3 LUT every frame.
+	struct FPerViewLUTCacheSlot
+	{
+		uint32 ViewKey = MAX_uint32;
+		uint32 LastUsedFrame = 0;
+		FCachedLUTSettings LUTSettings;
+		FCachedInnerLUTSettings InnerLUTSettings;
+	};
+	static constexpr int32 NumLUTCacheSlots = 4;
+	static FPerViewLUTCacheSlot LUTCacheSlots[NumLUTCacheSlots];
+
+	const uint32 CurrentViewKey = View.State ? View.State->GetViewKey() : 0u;
+	int32 SelectedSlotIndex = 0;
+	uint32 OldestFrame = MAX_uint32;
+	for (int32 SlotIdx = 0; SlotIdx < NumLUTCacheSlots; ++SlotIdx)
+	{
+		if (LUTCacheSlots[SlotIdx].ViewKey == CurrentViewKey)
+		{
+			SelectedSlotIndex = SlotIdx;
+			break;
+		}
+		if (LUTCacheSlots[SlotIdx].ViewKey == MAX_uint32)
+		{
+			SelectedSlotIndex = SlotIdx;
+			OldestFrame = 0;
+		}
+		else if (LUTCacheSlots[SlotIdx].LastUsedFrame < OldestFrame)
+		{
+			OldestFrame = LUTCacheSlots[SlotIdx].LastUsedFrame;
+			SelectedSlotIndex = SlotIdx;
+		}
+	}
+	FPerViewLUTCacheSlot& ActiveSlot = LUTCacheSlots[SelectedSlotIndex];
+	if (ActiveSlot.ViewKey != CurrentViewKey)
+	{
+		ActiveSlot = FPerViewLUTCacheSlot();
+		ActiveSlot.ViewKey = CurrentViewKey;
+	}
+	ActiveSlot.LastUsedFrame = GFrameNumberRenderThread;
+
+	FCachedLUTSettings& CachedLUTSettings = ActiveSlot.LUTSettings;
+	FCachedInnerLUTSettings& CachedInnerLUTSettings = ActiveSlot.InnerLUTSettings;
 
 	const FSceneViewFamily& ViewFamily = *(View.Family);
 	const FTexture* LocalTextures[GMaxLUTBlendCount];

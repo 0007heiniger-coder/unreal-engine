@@ -68,7 +68,7 @@ static FAutoConsoleCommand ResizeMainFrameCommand(
 
 const FText StaticGetApplicationTitle( const bool bIncludeGameName )
 {
-	static const FText ApplicationTitle = NSLOCTEXT("UnrealEditor", "ApplicationTitle", "Unreal Editor");
+	static const FText ApplicationTitle = NSLOCTEXT("UnrealEditor", "ApplicationTitle", "Unreal Editor (Independently Maintained Fork — call-me-sensei-app)");
 
 	if (bIncludeGameName && FApp::HasProjectName())
 	{

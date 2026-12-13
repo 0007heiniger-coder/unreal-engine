@@ -3,6 +3,7 @@
 
 using UnrealBuildTool;
 using System.IO;
+using System.Linq;
 
 public class Engine : ModuleRules
 {
@@ -173,7 +174,6 @@ public class Engine : ModuleRules
 				"Icmp",
 				"UniversalObjectLocator",
 				"XmlParser",
-				"IoStoreOnDemand",
 				"HTTP",
 				"GeometryCore",
 				"DownlinkBandwidthManager",
@@ -190,13 +190,23 @@ public class Engine : ModuleRules
 		}
 
 		// Cross platform Audio Codecs: (we build here, but don't depend on them directly)
-		DynamicallyLoadedModuleNames.Add("RadAudioDecoder");
 		DynamicallyLoadedModuleNames.Add("BinkAudioDecoder");
-		DynamicallyLoadedModuleNames.Add("VorbisAudioDecoder");
-		DynamicallyLoadedModuleNames.Add("OpusAudioDecoder");
 		DynamicallyLoadedModuleNames.Add("AdpcmAudioDecoder");
+		bool bUseLeanAndroidAudioDecoders = Target.Platform == UnrealTargetPlatform.Android
+			&& Target.GlobalDefinitions.Contains("UE_ANDROID_LEAN_AUDIO_DECODERS=1");
+		if (!bUseLeanAndroidAudioDecoders)
+		{
+			DynamicallyLoadedModuleNames.Add("RadAudioDecoder");
+			DynamicallyLoadedModuleNames.Add("VorbisAudioDecoder");
+			DynamicallyLoadedModuleNames.Add("OpusAudioDecoder");
+		}
 		
-		DynamicallyLoadedModuleNames.Add("EyeTracker");
+		bool bUseLeanAndroidRuntime = Target.Platform == UnrealTargetPlatform.Android
+			&& Target.GlobalDefinitions.Contains("UE_ANDROID_LEAN_RUNTIME=1");
+		if (!bUseLeanAndroidRuntime)
+		{
+			DynamicallyLoadedModuleNames.Add("EyeTracker");
+		}
 
 		if (Target.Configuration != UnrealTargetConfiguration.Shipping)
 		{
@@ -272,7 +282,6 @@ public class Engine : ModuleRules
 			new string[]
 			{
 				"MovieScene",
-				"MovieSceneCapture",
 				"MovieSceneTracks",
 				"LevelSequence",
 				"HeadMountedDisplay",
@@ -280,6 +289,10 @@ public class Engine : ModuleRules
 				"StreamingPauseRendering",
 			}
 		);
+		if (!bUseLeanAndroidRuntime)
+		{
+			DynamicallyLoadedModuleNames.Add("MovieSceneCapture");
+		}
 
 		if (Target.Type != TargetType.Server)
 		{
@@ -367,14 +380,17 @@ public class Engine : ModuleRules
 			}
 		}
 
-		DynamicallyLoadedModuleNames.AddRange(
-			new string[] {
-				"NullNetworkReplayStreaming",
-				"LocalFileNetworkReplayStreaming",
-				"HttpNetworkReplayStreaming",
-				"Advertising"
-			}
-		);
+		if (!(Target.Platform == UnrealTargetPlatform.Android && Target.GlobalDefinitions.Contains("UE_ANDROID_LEAN_RUNTIME=1")))
+		{
+			DynamicallyLoadedModuleNames.AddRange(
+				new string[] {
+					"NullNetworkReplayStreaming",
+					"LocalFileNetworkReplayStreaming",
+					"HttpNetworkReplayStreaming",
+					"Advertising"
+				}
+			);
+		}
 
 		if (Target.bWithLiveCoding)
 		{
@@ -399,9 +415,12 @@ public class Engine : ModuleRules
 
 		}
 
-		DynamicallyLoadedModuleNames.Add("MassCore");
-		DynamicallyLoadedModuleNames.Add("MassEntity");
-		DynamicallyLoadedModuleNames.Add("MassSignals");
+		if (!bUseLeanAndroidRuntime)
+		{
+			DynamicallyLoadedModuleNames.Add("MassCore");
+			DynamicallyLoadedModuleNames.Add("MassEntity");
+			DynamicallyLoadedModuleNames.Add("MassSignals");
+		}
 
 		if (Target.bBuildEditor == true)
 		{

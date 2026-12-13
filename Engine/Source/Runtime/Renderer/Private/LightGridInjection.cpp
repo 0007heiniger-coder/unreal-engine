@@ -646,7 +646,8 @@ public:
 		if (IsWebReducedGlobalShaderPlatform(Parameters.Platform))
 		{
 			const FPermutationDomain PermutationVector(Parameters.PermutationId);
-			if (!PermutationVector.Get<FUseLinkedList>() || PermutationVector.Get<FUseParentLightGrid>() || PermutationVector.Get<FUseThreadGroupPerCell>()
+			const bool bExpectedLinkedList = IsWebGPUShaderPlatform(Parameters.Platform);
+			if (PermutationVector.Get<FUseLinkedList>() != bExpectedLinkedList || PermutationVector.Get<FUseParentLightGrid>() || PermutationVector.Get<FUseThreadGroupPerCell>()
 				|| PermutationVector.Get<FUseThreadGroupSize32>() || !PermutationVector.Get<FApplyIndirection>())
 			{
 				return false;
@@ -1382,11 +1383,13 @@ FLightGrid LightGridInjection(
 	}
 	else
 	{
-		// The reduced web shader set's light grid (FLightGridInjectionCS::ShouldCompilePermutation)
+		// The reduced web/mobile shader set's light grid (FLightGridInjectionCS::ShouldCompilePermutation)
 		const bool bWebReduced = IsWebReducedGlobalShaderPlatform(View.GetShaderPlatform());
 		const bool bWebMobileReduced = IsWebMobileReducedGlobalShaderPlatform(View.GetShaderPlatform());
+		const bool bWebGpuReduced = bWebReduced && IsWebGPUShaderPlatform(View.GetShaderPlatform());
+		const bool bMobileReducedNoLinkedList = bWebReduced && !bWebGpuReduced;
 		FLightGridInjectionCS::FPermutationDomain PermutationVector;
-		PermutationVector.Set<FLightGridInjectionCS::FUseLinkedList>(GLightLinkedListCulling != 0 || bWebReduced);
+		PermutationVector.Set<FLightGridInjectionCS::FUseLinkedList>(bMobileReducedNoLinkedList ? false : (GLightLinkedListCulling != 0 || bWebGpuReduced));
 		PermutationVector.Set<FLightGridInjectionCS::FRefineRectLightBounds>(bRefineRectLightBounds && !bWebMobileReduced);
 		PermutationVector.Set<FLightGridInjectionCS::FUseHZBCull>(GLightGridHZBCull != 0 && bIsHZBValid && !bWebMobileReduced);
 		PermutationVector.Set<FLightGridInjectionCS::FUseParentLightGrid>(ParentNumCulledLightsGridSRV != nullptr && ParentCulledLightDataGridSRV != nullptr);
@@ -2135,8 +2138,11 @@ FComputeLightGridOutput FSceneRenderer::ComputeLightGrid(FRDGBuilder& GraphBuild
 		ForwardLightUniformParameters->NumReflectionCaptures = View.NumBoxReflectionCaptures + View.NumSphereReflectionCaptures;
 		ForwardLightUniformParameters->NumGridCells = LightGridSizeXY.X * LightGridSizeXY.Y * GLightGridSizeZ;
 		ForwardLightUniformParameters->CulledGridSize = FIntVector(LightGridSizeXY.X, LightGridSizeXY.Y, GLightGridSizeZ);
-		// The reduced web shader set always culls into the linked list (FLightGridInjectionCS::ShouldCompilePermutation)
-		ForwardLightUniformParameters->MaxCulledLightsPerCell = (GLightLinkedListCulling || IsWebReducedGlobalShaderPlatform(View.GetShaderPlatform())) ? NumVisibleLocalLights : GMaxCulledLightsPerCell;
+		// The reduced web shader set always culls into the linked list on WebGPU, while mobile reduced uses fixed cells (FLightGridInjectionCS::ShouldCompilePermutation)
+		const bool bWebReducedLightGrid = IsWebReducedGlobalShaderPlatform(View.GetShaderPlatform());
+		const bool bWebGpuReducedLightGrid = bWebReducedLightGrid && IsWebGPUShaderPlatform(View.GetShaderPlatform());
+		const bool bMobileReducedNoLinkedList = bWebReducedLightGrid && !bWebGpuReducedLightGrid;
+		ForwardLightUniformParameters->MaxCulledLightsPerCell = (!bMobileReducedNoLinkedList && (GLightLinkedListCulling || bWebGpuReducedLightGrid)) ? NumVisibleLocalLights : GMaxCulledLightsPerCell;
 		ForwardLightUniformParameters->LightGridPixelSizeShift = FMath::FloorLog2(GLightGridPixelSize);
 		ForwardLightUniformParameters->DirectionalStochasticLightingSupportedStartIndex = DirectionalStochasticLightingSupportedStart;
 		ForwardLightUniformParameters->DirectLightingShowFlag = (ViewFamily.EngineShowFlags.Lighting && ViewFamily.EngineShowFlags.DirectLighting) ? 1 : 0;
@@ -2258,8 +2264,6 @@ FComputeLightGridOutput FSceneRenderer::ComputeLightGrid(FRDGBuilder& GraphBuild
 		uint32 ParentLightGridFactor = 1;
 
 		// The reduced web shader set builds one grid level with one thread per cell (FLightGridInjectionCS::ShouldCompilePermutation)
-		const bool bWebReducedLightGrid = IsWebReducedGlobalShaderPlatform(View.GetShaderPlatform());
-
 		bool bUseTwoLevel = !bWebReducedLightGrid && CVarLightCullingTwoLevel.GetValueOnRenderThread() && (int32)ForwardLightUniformParameters->NumLocalLights > CVarLightCullingTwoLevelThreshold.GetValueOnRenderThread();
 
 		if (View.bIsSinglePassStereo)

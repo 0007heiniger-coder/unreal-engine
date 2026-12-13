@@ -614,15 +614,28 @@ static TAutoConsoleVariable<int32> CVarWebReducedGlobalShaders(
 	TEXT("shadows in the sky LUTs."),
 	ECVF_ReadOnly | ECVF_RenderThreadSafe);
 
+static TAutoConsoleVariable<int32> CVarMobileReducedGlobalShaders(
+	TEXT("r.Shaders.MobileReducedGlobalShaders"),
+	0,
+	TEXT("Opt-in reduced global shader set for mobile (Android/iOS ES3.1) shader platforms, reusing UE 5.9's mobile reduced global shader contract ")
+	TEXT("to prune unused fog, tonemap, volumetric fog, DOF, light shaft, SMAA, HZB, AO, and occlusion-query shaders on low-spec phones.\n")
+	TEXT("Set in the platform's engine ini (e.g. AndroidEngine.ini) so cooker and runtime agree. Default 0."),
+	ECVF_ReadOnly | ECVF_RenderThreadSafe);
+
 RENDERCORE_API bool IsWebReducedGlobalShaderPlatform(const FStaticShaderPlatform Platform)
 {
-	if (!IsWebGPUShaderPlatform(Platform))
+	if (IsWebGPUShaderPlatform(Platform))
 	{
-		return false;
+		// The cook reads the target platform's value, a game its own (a read-only variable set from ini at start-up)
+		static FShaderPlatformCachedIniValue<int32> WebReducedGlobalShadersIniValue(CVarWebReducedGlobalShaders.AsVariable());
+		return WebReducedGlobalShadersIniValue.Get(Platform) != 0;
 	}
-	// The cook reads the target platform's value, a game its own (a read-only variable set from ini at start-up)
-	static FShaderPlatformCachedIniValue<int32> WebReducedGlobalShadersIniValue(CVarWebReducedGlobalShaders.AsVariable());
-	return WebReducedGlobalShadersIniValue.Get(Platform) != 0;
+	if (IsMobilePlatform(Platform))
+	{
+		static FShaderPlatformCachedIniValue<int32> MobileReducedGlobalShadersIniValue(CVarMobileReducedGlobalShaders.AsVariable());
+		return MobileReducedGlobalShadersIniValue.Get(Platform) != 0;
+	}
+	return false;
 }
 
 RENDERCORE_API bool IsWebMobileReducedGlobalShaderPlatform(const FStaticShaderPlatform Platform)
