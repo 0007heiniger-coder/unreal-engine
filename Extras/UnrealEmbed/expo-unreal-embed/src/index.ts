@@ -2,7 +2,7 @@
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
 import React from 'react';
-import { ViewProps } from 'react-native';
+import { View, ViewProps } from 'react-native';
 import { requireNativeModule, requireNativeViewManager } from 'expo-modules-core';
 
 export interface UnrealMessageEvent {
@@ -26,6 +26,17 @@ export interface UnrealViewProps extends ViewProps {
   onMessage?: (event: { nativeEvent: UnrealMessageEvent }) => void;
 }
 
+interface NativeUnrealMessageEvent {
+  target?: string | number;
+  messageTarget?: string;
+  method: string;
+  payload: string;
+}
+
+interface NativeUnrealViewProps extends Omit<UnrealViewProps, 'onMessage'> {
+  onMessage?: (event: { nativeEvent: NativeUnrealMessageEvent }) => void;
+}
+
 interface ExpoUnrealEmbedNativeModule {
   postMessage(target: string, method: string, payload: string): void;
   setPaused(paused: boolean): void;
@@ -33,13 +44,53 @@ interface ExpoUnrealEmbedNativeModule {
   isReady(): boolean;
 }
 
-const NativeModule = requireNativeModule<ExpoUnrealEmbedNativeModule>('ExpoUnrealEmbed');
-const NativeUnrealView: React.ComponentType<UnrealViewProps> = requireNativeViewManager('ExpoUnrealEmbed');
+let cachedNativeModule: ExpoUnrealEmbedNativeModule | null | undefined;
+let cachedNativeView:
+  | React.ComponentType<NativeUnrealViewProps & React.RefAttributes<unknown>>
+  | null
+  | undefined;
 
-export const UnrealView: React.FC<UnrealViewProps> = (props: UnrealViewProps) => {
-  const { onMessage, ...rest } = props;
+function getNativeModule(): ExpoUnrealEmbedNativeModule | null {
+  if (cachedNativeModule !== undefined) {
+    return cachedNativeModule;
+  }
+  try {
+    cachedNativeModule = requireNativeModule<ExpoUnrealEmbedNativeModule>('ExpoUnrealEmbed');
+  } catch {
+    cachedNativeModule = null;
+  }
+  return cachedNativeModule;
+}
+
+function getNativeUnrealView(): React.ComponentType<
+  NativeUnrealViewProps & React.RefAttributes<unknown>
+> | null {
+  if (cachedNativeView !== undefined) {
+    return cachedNativeView;
+  }
+  try {
+    cachedNativeView = requireNativeViewManager<NativeUnrealViewProps>(
+      'ExpoUnrealEmbed'
+    ) as React.ComponentType<NativeUnrealViewProps & React.RefAttributes<unknown>>;
+  } catch {
+    cachedNativeView = null;
+  }
+  return cachedNativeView;
+}
+
+export const UnrealView = React.forwardRef<View, UnrealViewProps>(function UnrealView(props, ref) {
+  const {
+    onMessage,
+    extraCommandLine,
+    paused,
+    autoTrimOnDetach,
+    forwardTouchEvents,
+    onReady,
+    ...viewProps
+  } = props;
+
   const handleNativeMessage = React.useCallback(
-    (event: { nativeEvent: UnrealMessageEvent & { messageTarget?: string } }) => {
+    (event: { nativeEvent: NativeUnrealMessageEvent }) => {
       if (!onMessage) {
         return;
       }
@@ -58,11 +109,22 @@ export const UnrealView: React.FC<UnrealViewProps> = (props: UnrealViewProps) =>
     [onMessage]
   );
 
-  return React.createElement(NativeUnrealView, {
-    ...rest,
+  const NativeView = getNativeUnrealView();
+  if (!NativeView) {
+    return React.createElement(View, { ...viewProps, ref });
+  }
+
+  return React.createElement(NativeView, {
+    ...viewProps,
+    ref,
+    extraCommandLine,
+    paused,
+    autoTrimOnDetach,
+    forwardTouchEvents,
+    onReady,
     onMessage: onMessage ? handleNativeMessage : undefined,
   });
-};
+});
 
 export const UnrealEmbed = {
   /**
@@ -71,32 +133,32 @@ export const UnrealEmbed = {
    */
   postMessage(target: string, method: string, payload: string | Record<string, unknown> = ''): void {
     const serialized = typeof payload === 'string' ? payload : JSON.stringify(payload);
-    NativeModule.postMessage(target, method, serialized);
+    getNativeModule()?.postMessage(target, method, serialized);
   },
 
   /** Request a built-in health & telemetry roundtrip from Unreal's "__embed" target. */
   ping(): void {
-    NativeModule.postMessage('__embed', 'ping', '');
+    getNativeModule()?.postMessage('__embed', 'ping', '');
   },
 
   /** Request live FPS / RAM / RHI telemetry JSON from Unreal's "__embed" target. */
   requestMetrics(): void {
-    NativeModule.postMessage('__embed', 'getMetrics', '');
+    getNativeModule()?.postMessage('__embed', 'getMetrics', '');
   },
 
   /** Pause or resume Unreal rendering/ticking globally. */
   setPaused(paused: boolean): void {
-    NativeModule.setPaused(paused);
+    getNativeModule()?.setPaused(paused);
   },
 
   /** Trim Unreal memory (GC + pool trim) e.g. when navigating away from the 3D screen. */
   trimMemory(): void {
-    NativeModule.trimMemory();
+    getNativeModule()?.trimMemory();
   },
 
   /** Returns true once Unreal Engine has finished booting and GameInstance is ready. */
   isReady(): boolean {
-    return NativeModule.isReady();
+    return getNativeModule()?.isReady() ?? false;
   },
 };
 

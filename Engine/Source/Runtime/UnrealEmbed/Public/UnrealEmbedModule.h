@@ -9,7 +9,7 @@
 
 class UUnrealEmbedSubsystem;
 
-DECLARE_MULTICAST_DELEGATE_ThreeParams(
+DECLARE_TS_MULTICAST_DELEGATE_ThreeParams(
 	FOnUnrealEmbedNativeMessage,
 	const FString& /*Target*/,
 	const FString& /*Method*/,
@@ -70,22 +70,38 @@ public:
 	/** Notify the native host that Unreal is initialized and ready for bidirectional messaging. */
 	static void NotifyHostReady();
 
-	/** Pause or resume embedded rendering/ticking (safe to call from any thread). */
+	/** Pause or resume embedded rendering/ticking (safe to call from any thread; no-op outside embedded mode). */
 	static void SetRenderingPaused(bool bInPaused);
+
+	/**
+	 * Synchronize the bridge's cached pause state from platform lifecycle code (e.g. view detach or
+	 * backgrounding) without re-invoking the registered platform pause handler.
+	 */
+	static void SyncPlatformPauseState(bool bPaused);
 
 	/** Returns true when embedded rendering is currently paused by the host. */
 	static bool IsRenderingPaused();
 
 	/**
-	 * Trim engine memory (GC, texture/pool trim, malloc trim) when the host unmounts or
+	 * Trim engine memory (GC, GPU render target pools, malloc trim) when the host unmounts or
 	 * backgrounds the embedded 3D view. Safe to call from any thread.
 	 */
 	static void TrimMemoryForBackground();
 
-	/** Returns a JSON object string with live FPS, frame time, physical memory, and RHI metadata. */
+	/**
+	 * Returns a JSON object string with live FPS, frame time, physical memory, and RHI metadata.
+	 * Live collection executes on the Game Thread; off-Game-Thread callers receive the last
+	 * Game Thread snapshot (or safe defaults before first Game Thread collection).
+	 */
 	static FString GetRuntimeMetricsJson();
 
-	/** Native C++ delegate broadcast on the Game Thread for every host message. */
+	/** Escape a string according to RFC 8259 for embedding inside a JSON string literal. */
+	static FString EscapeJsonString(const FString& In);
+
+	/** Format a finite floating-point value as a locale-independent JSON decimal string (non-finite -> 0). */
+	static FString FormatJsonNumber(double Value, int32 DecimalPlaces = 1);
+
+	/** Thread-safe native C++ delegate broadcast on the Game Thread for every host message. */
 	static FOnUnrealEmbedNativeMessage& OnHostMessage();
 
 	/** Replay any host messages received before a listener bound to OnHostMessage. */

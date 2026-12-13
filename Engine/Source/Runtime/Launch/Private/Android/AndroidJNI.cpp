@@ -76,6 +76,7 @@ if (Id == 0) \
 
 #define CHECK_JNI_METHOD(Id) checkf(Id != nullptr, TEXT("Failed to find " #Id));
 
+static FCriticalSection GHostActivityLock;
 static jobject GHostActivityThis = nullptr;
 
 jobject AndroidJavaEnv::GetGameActivityThis()
@@ -85,7 +86,27 @@ jobject AndroidJavaEnv::GetGameActivityThis()
 
 jobject AndroidJavaEnv::GetHostActivityThis()
 {
-	return GHostActivityThis ? GHostActivityThis : FJavaWrapper::GameActivityThis;
+	FScopeLock Lock(&GHostActivityLock);
+	if (GHostActivityThis != nullptr)
+	{
+		return GHostActivityThis;
+	}
+	return FAndroidMisc::IsEmbeddedMode() ? nullptr : FJavaWrapper::GameActivityThis;
+}
+
+jobject AndroidJavaEnv::GetHostActivityLocalRef(JNIEnv* Env)
+{
+	if (!Env)
+	{
+		return nullptr;
+	}
+	FScopeLock Lock(&GHostActivityLock);
+	jobject Ref = GHostActivityThis;
+	if (Ref == nullptr && !FAndroidMisc::IsEmbeddedMode())
+	{
+		Ref = FJavaWrapper::GameActivityThis;
+	}
+	return (Ref != nullptr) ? Env->NewLocalRef(Ref) : nullptr;
 }
 
 void AndroidJavaEnv::SetHostActivityThis(jobject InHostActivity)
@@ -95,14 +116,16 @@ void AndroidJavaEnv::SetHostActivityThis(jobject InHostActivity)
 	{
 		return;
 	}
-	if (GHostActivityThis != nullptr)
+	FScopeLock Lock(&GHostActivityLock);
+	if (GHostActivityThis != nullptr && InHostActivity != nullptr && Env->IsSameObject(GHostActivityThis, InHostActivity))
 	{
-		Env->DeleteGlobalRef(GHostActivityThis);
-		GHostActivityThis = nullptr;
+		return;
 	}
-	if (InHostActivity != nullptr)
+	jobject OldRef = GHostActivityThis;
+	GHostActivityThis = (InHostActivity != nullptr) ? Env->NewGlobalRef(InHostActivity) : nullptr;
+	if (OldRef != nullptr)
 	{
-		GHostActivityThis = Env->NewGlobalRef(InHostActivity);
+		Env->DeleteGlobalRef(OldRef);
 	}
 }
 

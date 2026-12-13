@@ -2,6 +2,7 @@
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Linq;
 using System.Text;
@@ -15,7 +16,7 @@ using UnrealBuildTool;
 namespace IOS.Automation
 {
 	/// <summary>
-	/// Assembles an embeddable iOS dynamic framework, XCFramework, and CocoaPods podspec
+	/// Assembles an embeddable iOS dynamic framework, multi-slice XCFramework, and CocoaPods podspec
 	/// when bBuildAsLibrary (or -BuildAsLibrary) is enabled.
 	/// </summary>
 	public static class IOSLibraryPackager
@@ -67,6 +68,11 @@ namespace IOS.Automation
 
 		public static bool IsBuildAsLibrary(ProjectParams Params, DeploymentContext SC)
 		{
+			// Never trigger iOS library packaging for TVOS or other subclasses of IOSPlatform.
+			if (SC?.StageTargetPlatform != null && SC.StageTargetPlatform.PlatformType != UnrealTargetPlatform.IOS)
+			{
+				return false;
+			}
 			return IsBuildAsLibraryRequested(Params);
 		}
 
@@ -138,30 +144,111 @@ namespace IOS.Automation
 			}
 		}
 
+		private static string ReadMinimumOSVersionFromMachO(FileReference BinaryPath, ProjectParams Params, ILogger Logger)
+		{
+			string Output = RunExternalTool("/usr/bin/xcrun", $"vtool -show-build \"{BinaryPath}\"", Logger, bThrowOnError: false);
+			if (!string.IsNullOrEmpty(Output))
+			{
+				Match MinOsMatch = Regex.Match(Output, @"\bminos\s+([0-9]+(?:\.[0-9]+)*)");
+				if (MinOsMatch.Success)
+				{
+					return MinOsMatch.Groups[1].Value;
+				}
+			}
+			return GetMinimumOSVersion(Params);
+		}
+
 		public static DirectoryReference GetLibraryOutputRoot(DeploymentContext SC, UnrealTargetConfiguration Config)
 		{
 			DirectoryReference BaseRoot = SC.IsCodeBasedProject ? SC.ProjectRoot : SC.EngineRoot;
 			return DirectoryReference.Combine(BaseRoot, "Binaries", "IOS", "LibraryPackage", Config.ToString());
 		}
 
+		/// <summary>
+		/// Sanitizes a framework / Clang module name to a valid C/Swift identifier (^[A-Za-z_][A-Za-z0-9_]*$).
+		/// </summary>
 		private static string SanitizeFrameworkName(string RawName)
 		{
 			string Cleaned = Regex.Replace(RawName.Trim(), @"[^A-Za-z0-9_]", "");
-			return string.IsNullOrEmpty(Cleaned) ? "UnrealEngine" : Cleaned;
+			if (string.IsNullOrEmpty(Cleaned))
+			{
+				return "UnrealEngine";
+			}
+			if (char.IsDigit(Cleaned[0]))
+			{
+				Cleaned = "UE" + Cleaned;
+			}
+			return Cleaned;
+		}
+
+		/// <summary>
+		/// Produces a valid Apple CFBundleIdentifier (alphanumeric, hyphens, and dots only — no underscores).
+		/// </summary>
+		private static string GetBundleIdentifier(ProjectParams Params, string FrameworkName)
+		{
+			string RawBundleId = GetCommandLineValue("LibraryBundleIdentifier");
+			if (string.IsNullOrWhiteSpace(RawBundleId))
+			{
+				ConfigHierarchy EngineConfig = ConfigCache.ReadHierarchy(
+					ConfigHierarchyType.Engine,
+					Params?.RawProjectPath?.Directory,
+					UnrealTargetPlatform.IOS);
+				EngineConfig.GetString("/Script/IOSRuntimeSettings.IOSRuntimeSettings", "LibraryBundleIdentifier", out RawBundleId);
+			}
+
+			if (!string.IsNullOrWhiteSpace(RawBundleId))
+			{
+				string[] Segments = RawBundleId.Trim().Split('.', StringSplitOptions.RemoveEmptyEntries);
+				List<string> CleanSegments = new List<string>();
+				foreach (string Segment in Segments)
+				{
+					string CleanSeg = Regex.Replace(Segment.Replace('_', '-'), @"[^A-Za-z0-9-]", "");
+					CleanSeg = Regex.Replace(CleanSeg, @"-{2,}", "-").Trim('-');
+					if (!string.IsNullOrEmpty(CleanSeg))
+					{
+						CleanSegments.Add(CleanSeg);
+					}
+				}
+				if (CleanSegments.Count >= 2)
+				{
+					return string.Join(".", CleanSegments);
+				}
+			}
+
+			string Component = Regex.Replace(FrameworkName.Replace('_', '-'), @"[^A-Za-z0-9-]", "");
+			Component = Regex.Replace(Component, @"-{2,}", "-").Trim('-').ToLowerInvariant();
+			if (string.IsNullOrEmpty(Component))
+			{
+				Component = "unrealengine";
+			}
+			return $"com.unrealengine.{Component}";
+		}
+
+		private static string GetPodspecHomepage(ProjectParams Params)
+		{
+			string Homepage = GetCommandLineValue("LibraryHomepage");
+			if (string.IsNullOrWhiteSpace(Homepage))
+			{
+				ConfigHierarchy EngineConfig = ConfigCache.ReadHierarchy(
+					ConfigHierarchyType.Engine,
+					Params?.RawProjectPath?.Directory,
+					UnrealTargetPlatform.IOS);
+				EngineConfig.GetString("/Script/IOSRuntimeSettings.IOSRuntimeSettings", "LibraryHomepage", out Homepage);
+			}
+			return string.IsNullOrWhiteSpace(Homepage) ? "https://www.unrealengine.com" : Homepage.Trim();
 		}
 
 		private static FileReference LocateBuiltDylib(DeploymentContext SC, TargetReceipt Receipt, string FrameworkName, UnrealTargetConfiguration Config)
 		{
+			string ExpectedFrameworkDirName = FrameworkName + ".framework";
 			if (Receipt != null)
 			{
+				// Strictly match the expected <FrameworkName>.framework/<FrameworkName> dynamic library product;
+				// never fall back to an arbitrary unrelated plugin or third-party dylib.
 				BuildProduct DynamicLib = Receipt.BuildProducts.FirstOrDefault(
-					x => x.Type == BuildProductType.DynamicLibrary && x.Path.FullName.Contains(".framework", StringComparison.Ordinal));
-				if (DynamicLib != null && FileReference.Exists(DynamicLib.Path))
-				{
-					return DynamicLib.Path;
-				}
-
-				DynamicLib = Receipt.BuildProducts.FirstOrDefault(x => x.Type == BuildProductType.DynamicLibrary);
+					x => x.Type == BuildProductType.DynamicLibrary
+						&& x.Path.GetFileName().Equals(FrameworkName, StringComparison.Ordinal)
+						&& x.Path.Directory.GetDirectoryName().Equals(ExpectedFrameworkDirName, StringComparison.Ordinal));
 				if (DynamicLib != null && FileReference.Exists(DynamicLib.Path))
 				{
 					return DynamicLib.Path;
@@ -170,19 +257,20 @@ namespace IOS.Automation
 
 			DirectoryReference BaseRoot = SC.IsCodeBasedProject ? SC.ProjectRoot : SC.EngineRoot;
 			FileReference FallbackPath = FileReference.Combine(
-				BaseRoot, "Binaries", "IOS", Config.ToString(), FrameworkName + ".framework", FrameworkName);
+				BaseRoot, "Binaries", "IOS", Config.ToString(), ExpectedFrameworkDirName, FrameworkName);
 			if (FileReference.Exists(FallbackPath))
 			{
 				return FallbackPath;
 			}
 
 			throw new AutomationException(
-				"IOSLibraryPackager: Unable to locate built dynamic framework binary for '{0}' (checked receipt and {1}). Ensure the target was compiled with -BuildAsLibrary.",
+				"IOSLibraryPackager: Unable to locate built dynamic framework binary '{0}/{1}' (checked receipt and {2}). Ensure the target was compiled with -BuildAsLibrary.",
+				ExpectedFrameworkDirName,
 				FrameworkName,
 				FallbackPath);
 		}
 
-		private static void RunExternalTool(string Executable, string Arguments, ILogger Logger, bool bThrowOnError = true)
+		private static string RunExternalTool(string Executable, string Arguments, ILogger Logger, bool bThrowOnError = true)
 		{
 			Logger.LogInformation("IOSLibraryPackager: Running {Exe} {Args}", Executable, Arguments);
 			int ExitCode;
@@ -191,6 +279,7 @@ namespace IOS.Automation
 			{
 				throw new AutomationException("Command failed (exit {0}): {1} {2}\n{3}", ExitCode, Executable, Arguments, Output);
 			}
+			return Output;
 		}
 
 		public static void PackageLibrary(ProjectParams Params, DeploymentContext SC, ILogger Logger)
@@ -204,22 +293,31 @@ namespace IOS.Automation
 			UnrealTargetConfiguration Config = Receipt.Configuration;
 			string FrameworkName = GetLibraryFrameworkName(Params);
 			bool bGenerateXCFramework = ShouldGenerateXCFramework(Params);
-			string MinOSVersion = GetMinimumOSVersion(Params);
 			bool bIsSimulator = Receipt.Architectures.SingleArchitecture == UnrealArch.IOSSimulator;
+			string ArchSlice = bIsSimulator ? "ios-arm64-simulator" : "ios-arm64";
 
 			FileReference BuiltDylib = LocateBuiltDylib(SC, Receipt, FrameworkName, Config);
-			Logger.LogInformation("IOSLibraryPackager: Packaging {FrameworkName} ({Config}, Simulator={IsSim}) from {Binary}",
-				FrameworkName, Config, bIsSimulator, BuiltDylib);
+			string MinOSVersion = ReadMinimumOSVersionFromMachO(BuiltDylib, Params, Logger);
+			Logger.LogInformation("IOSLibraryPackager: Packaging {FrameworkName} ({Config}, Slice={Slice}, MinOS={MinOS}) from {Binary}",
+				FrameworkName, Config, ArchSlice, MinOSVersion, BuiltDylib);
 
-			DirectoryReference StagingRoot = DirectoryReference.Combine(
-				SC.IsCodeBasedProject ? SC.ProjectRoot : SC.EngineRoot,
-				"Intermediate", "IOS", "LibraryPackage", Config.ToString());
-			DirectoryReference FrameworkDir = DirectoryReference.Combine(StagingRoot, FrameworkName + ".framework");
+			DirectoryReference BaseRoot = SC.IsCodeBasedProject ? SC.ProjectRoot : SC.EngineRoot;
+			DirectoryReference ConfigStagingRoot = DirectoryReference.Combine(
+				BaseRoot, "Intermediate", "IOS", "LibraryPackage", Config.ToString());
 
-			if (DirectoryReference.Exists(FrameworkDir))
+			// Remove any legacy flat <Config>/<FrameworkName>.framework staging folder so slice discovery stays clean.
+			DirectoryReference LegacyFlatFrameworkDir = DirectoryReference.Combine(ConfigStagingRoot, FrameworkName + ".framework");
+			if (DirectoryReference.Exists(LegacyFlatFrameworkDir))
 			{
-				DirectoryReference.Delete(FrameworkDir, true);
+				DirectoryReference.Delete(LegacyFlatFrameworkDir, true);
 			}
+
+			DirectoryReference SliceStagingDir = DirectoryReference.Combine(ConfigStagingRoot, ArchSlice);
+			if (DirectoryReference.Exists(SliceStagingDir))
+			{
+				DirectoryReference.Delete(SliceStagingDir, true);
+			}
+			DirectoryReference FrameworkDir = DirectoryReference.Combine(SliceStagingDir, FrameworkName + ".framework");
 			DirectoryReference.CreateDirectory(FrameworkDir);
 
 			// 1. Copy Mach-O dynamic library binary
@@ -229,15 +327,15 @@ namespace IOS.Automation
 			// Strip local non-exported symbols in Shipping while keeping global/Obj-C symbols intact
 			if (Config == UnrealTargetConfiguration.Shipping)
 			{
-				RunExternalTool("/usr/bin/xcrun", $"strip -x \"{FrameworkBinary}\"", Logger, bThrowOnError: false);
+				RunExternalTool("/usr/bin/xcrun", $"strip -x \"{FrameworkBinary}\"", Logger, bThrowOnError: true);
 			}
 
 			// Ensure install name is @rpath/<FrameworkName>.framework/<FrameworkName>
-			RunExternalTool("/usr/bin/xcrun", $"install_name_tool -id \"@rpath/{FrameworkName}.framework/{FrameworkName}\" \"{FrameworkBinary}\"", Logger, bThrowOnError: false);
+			RunExternalTool("/usr/bin/xcrun", $"install_name_tool -id \"@rpath/{FrameworkName}.framework/{FrameworkName}\" \"{FrameworkBinary}\"", Logger, bThrowOnError: true);
 
 			// 2. Write standard Apple dynamic framework Info.plist
 			string SupportedPlatform = bIsSimulator ? "iPhoneSimulator" : "iPhoneOS";
-			string BundleId = $"com.unrealengine.{FrameworkName.ToLowerInvariant()}";
+			string BundleId = GetBundleIdentifier(Params, FrameworkName);
 			string InfoPlist = $@"<?xml version=""1.0"" encoding=""UTF-8""?>
 <!DOCTYPE plist PUBLIC ""-//Apple//DTD PLIST 1.0//EN"" ""http://www.apple.com/DTDs/PropertyList-1.0.dtd"">
 <plist version=""1.0"">
@@ -274,6 +372,19 @@ namespace IOS.Automation
 ";
 			File.WriteAllText(FileReference.Combine(FrameworkDir, "Info.plist").FullName, InfoPlist, new UTF8Encoding(false));
 
+			// 2b. Bundle Apple Privacy Manifest (PrivacyInfo.xcprivacy) to satisfy App Store ITMS-91053
+			FileReference ProjectPrivacyManifest = FileReference.Combine(SC.ProjectRoot, "Build", "IOS", "Resources", "UEMetadata", "PrivacyInfo.xcprivacy");
+			FileReference EnginePrivacyManifest = FileReference.Combine(SC.EngineRoot, "Build", "IOS", "Resources", "UEMetadata", "PrivacyInfo.xcprivacy");
+			FileReference PrivacyManifestSrc = FileReference.Exists(ProjectPrivacyManifest) ? ProjectPrivacyManifest : EnginePrivacyManifest;
+			if (!FileReference.Exists(PrivacyManifestSrc))
+			{
+				throw new AutomationException(
+					"IOSLibraryPackager: Missing PrivacyInfo.xcprivacy (checked {0} and {1}).",
+					ProjectPrivacyManifest,
+					EnginePrivacyManifest);
+			}
+			FileReference.Copy(PrivacyManifestSrc, FileReference.Combine(FrameworkDir, "PrivacyInfo.xcprivacy"), true);
+
 			// 3. Populate public pure Objective-C / Swift Headers and modulemap
 			DirectoryReference HeadersDir = DirectoryReference.Combine(FrameworkDir, "Headers");
 			DirectoryReference ModulesDir = DirectoryReference.Combine(FrameworkDir, "Modules");
@@ -289,17 +400,27 @@ namespace IOS.Automation
 				{
 					throw new AutomationException("IOSLibraryPackager: Missing public embed header: {0}", SrcHeader);
 				}
-				FileReference.Copy(SrcHeader, FileReference.Combine(HeadersDir, HeaderName), true);
+
+				FileReference DestHeader = FileReference.Combine(HeadersDir, HeaderName);
+				if (HeaderName.Equals("UnrealEmbedView.h", StringComparison.Ordinal))
+				{
+					// Rewrite quoted include to framework angle-bracket include so -Wquoted-include-in-framework-header is clean.
+					string HeaderContent = File.ReadAllText(SrcHeader.FullName, Encoding.UTF8);
+					HeaderContent = HeaderContent.Replace("#import \"UnrealEngineHost.h\"", $"#import <{FrameworkName}/UnrealEngineHost.h>");
+					File.WriteAllText(DestHeader.FullName, HeaderContent, new UTF8Encoding(false));
+				}
+				else
+				{
+					FileReference.Copy(SrcHeader, DestHeader, true);
+				}
 			}
 
 			string UmbrellaHeader = $@"// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 // Auto-generated umbrella header for {FrameworkName}.framework
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
-
-FOUNDATION_EXPORT double {FrameworkName}VersionNumber;
-FOUNDATION_EXPORT const unsigned char {FrameworkName}VersionString[];
 
 #import <{FrameworkName}/UnrealEngineHost.h>
 #import <{FrameworkName}/UnrealEmbedView.h>
@@ -317,15 +438,14 @@ FOUNDATION_EXPORT const unsigned char {FrameworkName}VersionString[];
 
 			// 4. Bundle staged cookeddata/, uecommandline.txt, and mute.caf inside the framework
 			DirectoryReference StagedCookedData = DirectoryReference.Combine(SC.StageDirectory, "cookeddata");
-			if (DirectoryReference.Exists(StagedCookedData))
+			if (!DirectoryReference.Exists(StagedCookedData) || !Directory.EnumerateFiles(StagedCookedData.FullName, "*", SearchOption.AllDirectories).Any())
 			{
-				DirectoryReference DestCookedData = DirectoryReference.Combine(FrameworkDir, "cookeddata");
-				RunExternalTool("/usr/bin/ditto", $"\"{StagedCookedData}\" \"{DestCookedData}\"", Logger);
+				throw new AutomationException(
+					"IOSLibraryPackager: Missing or empty staged cookeddata directory at {0}. Run with -cook -stage before packaging the self-contained iOS library.",
+					StagedCookedData);
 			}
-			else
-			{
-				Logger.LogWarning("IOSLibraryPackager: No cookeddata directory found at {Path}", StagedCookedData);
-			}
+			DirectoryReference DestCookedData = DirectoryReference.Combine(FrameworkDir, "cookeddata");
+			RunExternalTool("/usr/bin/ditto", $"\"{StagedCookedData}\" \"{DestCookedData}\"", Logger);
 
 			FileReference StagedCmdLine = FileReference.Combine(SC.StageDirectory, "uecommandline.txt");
 			if (FileReference.Exists(StagedCmdLine))
@@ -345,9 +465,25 @@ FOUNDATION_EXPORT const unsigned char {FrameworkName}VersionString[];
 				File.Delete(DSStore);
 			}
 
-			// 5. Emit output XCFramework (or raw .framework) + CocoaPods .podspec
+			// 5. Emit output XCFramework (merging all staged arch slices) or raw .framework + CocoaPods .podspec
 			DirectoryReference OutputRoot = GetLibraryOutputRoot(SC, Config);
 			DirectoryReference.CreateDirectory(OutputRoot);
+
+			// Stage matching dSYM next to this slice (supporting both bundle directory and flat file formats)
+			string CandidateDsymPath = Path.Combine(BuiltDylib.Directory.ParentDirectory.FullName, FrameworkName + ".dSYM");
+			if (Directory.Exists(CandidateDsymPath))
+			{
+				DirectoryReference StagedDsymDir = DirectoryReference.Combine(SliceStagingDir, FrameworkName + ".dSYM");
+				RunExternalTool("/usr/bin/ditto", $"\"{CandidateDsymPath}\" \"{StagedDsymDir}\"", Logger);
+			}
+			else if (File.Exists(CandidateDsymPath))
+			{
+				FileReference FlatDsymDest = FileReference.Combine(OutputRoot, $"{FrameworkName}.{ArchSlice}.dSYM");
+				File.Copy(CandidateDsymPath, FlatDsymDest.FullName, true);
+				Logger.LogInformation(
+					"IOSLibraryPackager: Copied flat dSYM file to {Dest}. Enable bGeneratedSYMBundle=True to embed dSYM bundles inside the XCFramework via -debug-symbols.",
+					FlatDsymDest);
+			}
 
 			string VendoredName;
 			if (bGenerateXCFramework)
@@ -358,17 +494,36 @@ FOUNDATION_EXPORT const unsigned char {FrameworkName}VersionString[];
 					DirectoryReference.Delete(XCFrameworkDir, true);
 				}
 
-				StringBuilder XcArgs = new StringBuilder();
-				XcArgs.Append($"-create-xcframework -framework \"{FrameworkDir}\"");
-
-				// Attach dSYM bundle if present next to the built framework
-				DirectoryReference CandidateDsym = DirectoryReference.Combine(BuiltDylib.Directory.ParentDirectory, FrameworkName + ".dSYM");
-				if (DirectoryReference.Exists(CandidateDsym))
+				// Merge all available per-architecture slices staged under ConfigStagingRoot (e.g. ios-arm64 + ios-arm64-simulator)
+				StringBuilder XcArgs = new StringBuilder("-create-xcframework");
+				List<string> IncludedSlices = new List<string>();
+				foreach (DirectoryReference SliceDir in DirectoryReference.EnumerateDirectories(ConfigStagingRoot).OrderBy(d => d.GetDirectoryName(), StringComparer.Ordinal))
 				{
-					XcArgs.Append($" -debug-symbols \"{CandidateDsym}\"");
+					DirectoryReference SliceFrameworkDir = DirectoryReference.Combine(SliceDir, FrameworkName + ".framework");
+					FileReference SliceFrameworkBin = FileReference.Combine(SliceFrameworkDir, FrameworkName);
+					if (!FileReference.Exists(SliceFrameworkBin))
+					{
+						continue;
+					}
+
+					XcArgs.Append($" -framework \"{SliceFrameworkDir}\"");
+					IncludedSlices.Add(SliceDir.GetDirectoryName());
+
+					// Only pass -debug-symbols for bundle-directory .dSYM (xcodebuild rejects flat files)
+					DirectoryReference SliceDsymDir = DirectoryReference.Combine(SliceDir, FrameworkName + ".dSYM");
+					if (Directory.Exists(SliceDsymDir.FullName))
+					{
+						XcArgs.Append($" -debug-symbols \"{SliceDsymDir}\"");
+					}
+				}
+
+				if (IncludedSlices.Count == 0)
+				{
+					throw new AutomationException("IOSLibraryPackager: No valid framework slices found under {0}.", ConfigStagingRoot);
 				}
 
 				XcArgs.Append($" -output \"{XCFrameworkDir}\"");
+				Logger.LogInformation("IOSLibraryPackager: Creating XCFramework with slices: {Slices}", string.Join(", ", IncludedSlices));
 				RunExternalTool("/usr/bin/xcodebuild", XcArgs.ToString(), Logger);
 				VendoredName = FrameworkName + ".xcframework";
 			}
@@ -384,15 +539,16 @@ FOUNDATION_EXPORT const unsigned char {FrameworkName}VersionString[];
 			}
 
 			// 6. Generate CocoaPods .podspec sidecar
+			string Homepage = GetPodspecHomepage(Params);
 			string PodspecContent = $@"# Auto-generated by Unreal Engine (bBuildAsLibrary=true)
 Pod::Spec.new do |s|
   s.name                  = '{FrameworkName}'
   s.version               = '1.0.0'
   s.summary               = 'Embeddable Unreal Engine iOS dynamic framework (Unreal-as-a-Library).'
-  s.description           = 'Self-contained Unreal Engine iOS {VendoredName} bundling engine runtime, cooked assets, and pure Objective-C/Swift UnrealEngineHost + UnrealEmbedView API.'
-  s.homepage              = 'https://github.com/call-me-sensei-app/unreal-engine'
+  s.description           = 'Self-contained Unreal Engine iOS {VendoredName} bundling engine runtime, cooked assets, privacy manifest, and pure Objective-C/Swift UnrealEngineHost + UnrealEmbedView API.'
+  s.homepage              = '{Homepage}'
   s.license               = {{ :type => 'Unreal Engine EULA', :text => 'Governed by the Unreal Engine End User License Agreement (https://www.unrealengine.com/eula).' }}
-  s.author                = 'Unreal Engine'
+  s.author                = {{ 'Unreal Engine Library' => 'noreply@example.com' }}
   s.source                = {{ :path => '.' }}
   s.ios.deployment_target = '{MinOSVersion}'
   s.vendored_frameworks   = '{VendoredName}'

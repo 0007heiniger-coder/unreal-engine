@@ -716,7 +716,8 @@ namespace UnrealBuildTool
 			}
 
 			// Set bShouldCompileAsDLL when building as a framework or embeddable library
-			bool bBuildAsLibrary = Target.IOSPlatform.bBuildAsLibrary || Target.IOSPlatform.ProjectSettings.bBuildAsLibrary;
+			bool bBuildAsLibrary = (Target.Platform == UnrealTargetPlatform.IOS)
+				&& (Target.IOSPlatform.bBuildAsLibrary || Target.IOSPlatform.ProjectSettings.bBuildAsLibrary);
 			Target.IOSPlatform.bBuildAsLibrary = bBuildAsLibrary;
 			Target.bShouldCompileAsDLL = Target.IOSPlatform.ProjectSettings.bBuildAsFramework || bBuildAsLibrary;
 		}
@@ -727,9 +728,6 @@ namespace UnrealBuildTool
 
 			if (Target.bShouldCompileAsDLL)
 			{
-				// Monolithic DLL / dynamic framework targets cannot disable static destructors
-				Target.bNoStaticDestructors = false;
-
 				int PreviousDefinition = Target.GlobalDefinitions.FindIndex(s => s.Contains("BUILD_EMBEDDED_APP", StringComparison.Ordinal));
 				if (PreviousDefinition >= 0)
 				{
@@ -740,6 +738,9 @@ namespace UnrealBuildTool
 
 				if (Target.IOSPlatform.bBuildAsLibrary)
 				{
+					// Monolithic DLL / dynamic library framework targets cannot disable static destructors
+					Target.bNoStaticDestructors = false;
+
 					int PrevLibDef = Target.GlobalDefinitions.FindIndex(s => s.Contains("UE_BUILD_IOS_LIBRARY", StringComparison.Ordinal));
 					if (PrevLibDef >= 0)
 					{

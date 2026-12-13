@@ -24,6 +24,7 @@ namespace AndroidJavaEnv
 	CORE_API void InitializeJavaEnv();
 	CORE_API jobject GetGameActivityThis();
 	CORE_API jobject GetHostActivityThis();
+	CORE_API jobject GetHostActivityLocalRef(JNIEnv* Env);
 	CORE_API void SetHostActivityThis(jobject InHostActivity);
 	CORE_API jobject GetClassLoader();
 	//UE_DEPRECATED(5.7, "Use UE::Jni::Env global instead.")

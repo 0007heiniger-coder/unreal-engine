@@ -739,6 +739,20 @@ CA::MetalDrawable* FMetalViewport::GetDrawableInternal(EMetalViewportAccessFlag 
 	
 	
 	SCOPE_CYCLE_COUNTER(STAT_MetalMakeDrawableTime);
+#if !PLATFORM_MAC && defined(UE_BUILD_IOS_LIBRARY) && UE_BUILD_IOS_LIBRARY
+	{
+		IOSAppDelegate* LibraryAppDelegate = [IOSAppDelegate GetDelegate];
+		if (LibraryAppDelegate == nil || LibraryAppDelegate.bIsSuspended || LibraryAppDelegate.IOSView == nil || !LibraryAppDelegate.bEmbedViewAttached)
+		{
+			if (Drawable != nullptr)
+			{
+				Drawable->release();
+				Drawable = nullptr;
+			}
+			return nullptr;
+		}
+	}
+#endif
 	if (!Drawable || (Drawable->texture()->width() != BackBufferPtr->GetSizeX() ||
 					  Drawable->texture()->height() != BackBufferPtr->GetSizeY()))
 	{
@@ -784,13 +798,18 @@ CA::MetalDrawable* FMetalViewport::GetDrawableInternal(EMetalViewportAccessFlag 
 #endif // METAL_DEBUG_OPTIONS
 
 #else // PLATFORM_MAC
-			CGSize Size;
+			CGSize Size = CGSizeZero;
 			IOSAppDelegate* AppDelegate = [IOSAppDelegate GetDelegate];
+#if defined(UE_BUILD_IOS_LIBRARY) && UE_BUILD_IOS_LIBRARY
+			constexpr int32 MaxLibraryDrawableRetries = 60;
+			int32 LibraryDrawableRetries = 0;
+#endif
 			do
 			{
 #if defined(UE_BUILD_IOS_LIBRARY) && UE_BUILD_IOS_LIBRARY
-				if (AppDelegate.bIsSuspended || AppDelegate.IOSView == nil || AppDelegate.IOSView.window == nil)
+				if (AppDelegate == nil || AppDelegate.bIsSuspended || AppDelegate.IOSView == nil || !AppDelegate.bEmbedViewAttached)
 				{
+					Drawable = nullptr;
 					break;
 				}
 #endif
@@ -804,6 +823,24 @@ CA::MetalDrawable* FMetalViewport::GetDrawableInternal(EMetalViewportAccessFlag 
 				{
 					FPlatformProcess::SleepNoStats(0.001f);
 				}
+#if defined(UE_BUILD_IOS_LIBRARY) && UE_BUILD_IOS_LIBRARY
+				const bool bDrawableSizeMismatch = (Drawable == nullptr)
+					|| (Size.width != BackBuffer[GetViewportIndex(Accessor)]->GetSizeX())
+					|| (Size.height != BackBuffer[GetViewportIndex(Accessor)]->GetSizeY());
+				if (bDrawableSizeMismatch)
+				{
+					if (++LibraryDrawableRetries >= MaxLibraryDrawableRetries)
+					{
+						Drawable = nullptr;
+						break;
+					}
+					if (Drawable != nullptr)
+					{
+						Drawable = nullptr;
+						FPlatformProcess::SleepNoStats(0.001f);
+					}
+				}
+#endif
 			}
 			while (Drawable == nullptr || Size.width != BackBuffer[GetViewportIndex(Accessor)]->GetSizeX() || Size.height != BackBuffer[GetViewportIndex(Accessor)]->GetSizeY());
 
@@ -980,10 +1017,13 @@ FMetalViewport::CommittedDrawable FMetalViewport::GetCommittedDrawableToPresent(
 #endif
 {
 	CA::MetalDrawable* LocalDrawable = GetDrawable(EMetalViewportAccessDisplayLink, DrawLayer);
-	LocalDrawable->retain();
+	if (LocalDrawable != nullptr)
+	{
+		LocalDrawable->retain();
+	}
 	MTL::Texture* DrawableTexture = GetDrawableTexture(EMetalViewportAccessDisplayLink, DrawLayer);
 	
-	if(DrawableTexture)
+	if (DrawableTexture && LocalDrawable)
 	{
 		check(CommandBuffer);
 		
@@ -993,19 +1033,19 @@ FMetalViewport::CommittedDrawable FMetalViewport::GetCommittedDrawableToPresent(
 			check(IsValidRef(Texture));
 			
 			MTLTexturePtr Src = Texture->Texture;
-			MTLTexturePtr Dst = NS::RetainPtr(DrawableTexture);
-			
-			NS::UInteger Width = FMath::Min(Src->width(), Dst->width());
-			NS::UInteger Height = FMath::Min(Src->height(), Dst->height());
-			
-			MTLBlitCommandEncoderPtr Encoder = NS::RetainPtr(CommandBuffer->GetMTLCmdBuffer()->blitCommandEncoder());
-			check(Encoder);
+			if (Src)
+			{
+				MTLTexturePtr Dst = NS::RetainPtr(DrawableTexture);
 
-			Encoder->copyFromTexture(Src.get(), 0, 0, MTL::Origin(0, 0, 0), MTL::Size(Width, Height, 1), Dst.get(), 0, 0, MTL::Origin(0, 0, 0));
-			Encoder->endEncoding();
-			
-			LocalDrawable->release();
-			LocalDrawable = nullptr;
+				NS::UInteger Width = FMath::Min(Src->width(), Dst->width());
+				NS::UInteger Height = FMath::Min(Src->height(), Dst->height());
+
+				MTLBlitCommandEncoderPtr Encoder = NS::RetainPtr(CommandBuffer->GetMTLCmdBuffer()->blitCommandEncoder());
+				check(Encoder);
+
+				Encoder->copyFromTexture(Src.get(), 0, 0, MTL::Origin(0, 0, 0), MTL::Size(Width, Height, 1), Dst.get(), 0, 0, MTL::Origin(0, 0, 0));
+				Encoder->endEncoding();
+			}
 		}
 		
 		if(!bLayersToDraw)
@@ -1017,6 +1057,11 @@ FMetalViewport::CommittedDrawable FMetalViewport::GetCommittedDrawableToPresent(
 		}
 		
 		bLayersToDraw = true;
+	}
+	else if (LocalDrawable != nullptr)
+	{
+		LocalDrawable->release();
+		LocalDrawable = nullptr;
 	}
 	
 	return CommittedDrawable
@@ -1049,9 +1094,8 @@ void FMetalViewport::PresentDrawLayers(FMetalCommandBuffer* CommandBuffer)
 															 bLayersToDraw, &TheView));
 	}
 #else
-	CA::MetalDrawable* LocalDrawable = GetDrawable(EMetalViewportAccessDisplayLink);
-	LocalDrawable->retain();
-	
+	// Single-layer present acquires and retains the drawable once inside GetCommittedDrawableToPresent
+	// (avoiding the unbalanced extra retain that leaked a CAMetalDrawable reference every frame on iOS).
 	CommittedDrawables.Add(GetCommittedDrawableToPresent(std::numeric_limits<int32>::min(), CommandBuffer, bLayersToDraw));
 #endif
 	
@@ -1107,6 +1151,8 @@ void FMetalViewport::PresentDrawLayers(FMetalCommandBuffer* CommandBuffer)
 #else // PLATFORM_MAC
 	CommandBuffer->GetMTLCmdBuffer()->addCompletedHandler(CommandBufferHandler);
 
+	CA::MetalDrawable* DrawableToPresent = CommittedDrawables.Num() > 0 ? CommittedDrawables[0].Drawable : nullptr;
+	if (DrawableToPresent != nullptr)
 	{
 		uint32 FramePace = FPlatformRHIFramePacer::GetFramePace();
 		float MinPresentDuration = FramePace ? (1.0f / (float)FramePace) : 0.0f;
@@ -1114,11 +1160,11 @@ void FMetalViewport::PresentDrawLayers(FMetalCommandBuffer* CommandBuffer)
 		// Queue this on the current command buffer to ensure that all work is committed prior to the present, present only knows about dependencies on committed work.
 		if (MinPresentDuration && GEnablePresentPacing)
 		{
-			CommandBuffer->GetMTLCmdBuffer()->presentDrawableAfterMinimumDuration(LocalDrawable, 1.0f/(float)FramePace);
+			CommandBuffer->GetMTLCmdBuffer()->presentDrawableAfterMinimumDuration(DrawableToPresent, 1.0f/(float)FramePace);
 		}
 		else
 		{
-			CommandBuffer->GetMTLCmdBuffer()->presentDrawable(LocalDrawable);
+			CommandBuffer->GetMTLCmdBuffer()->presentDrawable(DrawableToPresent);
 		}
 	}
 #endif // PLATFORM_MAC

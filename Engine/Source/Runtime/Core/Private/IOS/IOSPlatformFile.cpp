@@ -1023,7 +1023,7 @@ FString FIOSPlatformFile::ConvertToPlatformPath(const FString& Filename, bool bF
 
 	if (Result.StartsWith(TEXT("~/")))
 	{
-		FString ReadPathBase = FIOSPlatformMisc::GetUnrealBundlePath();
+		static const FString ReadPathBase = FIOSPlatformMisc::GetUnrealBundlePath();
 		Result.ReplaceInline(TEXT("~"), TEXT(""));
 		return ReadPathBase + Result;
 	}
@@ -1082,7 +1082,7 @@ FString FIOSPlatformFile::ConvertToPlatformPath(const FString& Filename, bool bF
 		}
 		else
 		{
-			FString ReadPathBase = FIOSPlatformMisc::GetUnrealBundlePath() + TEXT("/cookeddata/");
+			static const FString ReadPathBase = FIOSPlatformMisc::GetUnrealBundlePath() + TEXT("/cookeddata/");
             return ReadPathBase + Result.ToLower();
 		}
 	}

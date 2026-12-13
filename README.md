@@ -1,4 +1,4 @@
-# Unreal Engine 5.9 — Low-Spec Android Fork (`call-me-sensei-app/unreal-engine`)
+# Unreal Engine 5.9 — Low-Spec Mobile & Unreal-as-a-Library (UEAL) Fork (`call-me-sensei-app/unreal-engine`)
 
 > [!IMPORTANT]
 > **Independently Maintained Fork Notice (UE EULA Section 7 & Section 3):**
@@ -8,14 +8,34 @@
 
 ---
 
-## What This Fork Optimizes
+## Headline Features of This Fork
+
+1. **[Unreal-as-a-Library (UEAL)](docs/UNREAL_AS_A_LIBRARY.md)** — Opt-in `-BuildAsLibrary` / `bBuildAsLibrary=True` packaging that builds any UE 5.9 project into a self-contained **Android `.aar`** or **iOS `.xcframework` + `.podspec`**, plus a drop-in **React Native / Expo module (`expo-unreal-embed`)** so existing 2D mobile apps can embed live 3D Unreal Engine 5.9 viewports natively behind 2D UI.
+2. **[Low-Spec Android Optimizations (`AndroidLowSpec2021`)](docs/LOW_SPEC_ANDROID_BENCHMARKS.md)** — Reusable UBT `TrimProfile`, lean Forward HDR rendering, 2–3 GB RAM LMK protection, and a sub-110 MiB self-contained APK diet for entry-level Android GPUs.
+
+---
+
+## Unreal-as-a-Library (UEAL) — Android `.aar` + iOS `.xcframework` + React Native / Expo
+
+Embed live 3D Unreal Engine 5.9 scenes natively behind 2D UI inside existing **native Android (Kotlin/Java)**, **native iOS (Swift/Objective-C)**, **React Native**, or **Expo** applications (replacing Unity-as-a-Library), enabled opt-in via `-BuildAsLibrary` / `bBuildAsLibrary=True`:
+
+- **Generic C++ Runtime Module (`Engine/Source/Runtime/UnrealEmbed/`)**: Thread-safe bidirectional host bridge (`FUnrealEmbedBridge` + Blueprint-callable `UUnrealEmbedSubsystem`) with startup message buffering and built-in `ping`, `getMetrics`, `trimMemory`, and `setPause`.
+- **Android Self-Contained `.aar`**: Verified live on **Motorola Moto G71 5G (Android 11, Adreno 619, GLES 3.2)** inside Expo SDK 52 — **`46.92 MiB`** `.aar` (**`96.28 MiB`** full Expo Release `.apk`), **`59.2–60.6 FPS`** (`16.5–16.9 ms`), **`357–365 MB`** process RAM, **`11–39 ms`** JS↔UE ping RTT, and verified Pause→Unmount→Mount→Resume with automatic warm-remount `onReady` and memory trim.
+- **iOS Self-Contained `.xcframework` + `.podspec`**: Verified live on **iPhone 15 (iOS 17, Apple A16 GPU, Metal ES3.1)** inside Expo SDK 52 — **`122.26 MiB`** uncompressed `.xcframework` (bundling Apple `PrivacyInfo.xcprivacy`; **`61.85 MiB`** unsigned Expo Release `.ipa`), **`29.9–30.2 FPS`** (`33.1–33.4 ms`, default iOS 30 fps cap), **`166–204 MB`** process RAM (`-26 MB` auto-trim on detach), **`11–33 ms`** JS↔UE ping RTT, and verified Pause→Unmount→Mount→Resume with automatic warm-remount `onReady` and zero `AppDelegate` subclassing.
+- **Drop-In Expo Module & Runnable Demo**: [`Extras/UnrealEmbed/expo-unreal-embed/`](Extras/UnrealEmbed/expo-unreal-embed/) (Config Plugin applying the generated `.dependencies.gradle` sidecar & wiring `UnrealEngine.xcframework`) and [`Samples/UnrealEmbedExpo/`](Samples/UnrealEmbedExpo/).
+
+See [docs/UNREAL_AS_A_LIBRARY.md](docs/UNREAL_AS_A_LIBRARY.md) for build commands, API usage, architecture, and real-device screenshots for both Android and iOS.
+
+---
+
+## Low-Spec Android Optimizations (`AndroidLowSpec2021`)
 
 Engine-level C++, UBT, RHI, shader, allocator, and device-profile optimizations targeting **entry-level 2021 Android devices** (2–3 GB RAM, Adreno 610 / Mali-G52 / Mali-G57 / PowerVR GE8320, Android 11+, GLES 3.2 primary) for **stylized/anime 3D character + world games**:
 
 - **Reusable TrimProfile (`Engine/Config/TrimProfiles/AndroidLowSpec2021.json`)**: Opt in from any project `Target.cs` via `ApplyTrimProfile("AndroidLowSpec2021");` — strips 90+ default plugins, single-RHI GLES 3.2 linking (strips `VulkanRHI` & `VKQuality`), removes 18 additional runtime bloat modules (Chaos Destruction/Dataflow, `BuildPatchServices`, `MassEntity`, `EyeTracker`, `MovieSceneCapture`, Vorbis/Opus/RadAudio), strips Shipping unwind tables while preserving ARM64 `x29` frame-pointer stack walking (`-fno-unwind-tables -fno-asynchronous-unwind-tables -fno-omit-frame-pointer`), disables `bWithGCBarrier`, strips `UELibSampleRate` sinc tables (`LIBSAMPLERATE_WITHOUT_SINC=1`), keeps hot modules at `-O3`, and optimizes 70+ cold modules with `-Oz`/`-Os` + ThinLTO + `--icf=all`.
 - **Lean Rendering & Shaders**: Forward Shading + Lean HDR (`r.MobileHDR=1`, `PF_FloatR11G11B10`, `r.Mobile.PropagateAlpha=0`, `r.Mobile.TonemapSubpass=1`), opt-in `r.Shaders.MobileReducedGlobalShaders=1`, per-`ViewKey` 4-slot LUT cache for 3D UI portraits, and upstream fix for `FMobileMultiViewVertexShaderVS` crash on non-VR phones using `r.Mobile.TonemapSubpass=1`.
 - **2–3 GB RAM Survival & LMK Protection**: Halved Android `MallocBinned3` pool metadata (1024 → 512 MB), wired `FMallocBinned3::Trim()` OS page freeing, active Android `EngineMemoryWarningHandler` + Java `onLowMemory()` forwarding, fixed `EPlatformMemorySizeBucket::Tiniest` TextureLOD handling, wired `SRC_TotalPhysicalGB` device profile rules, dedicated `Android_Adreno6xx_Low` / `Android_Mali_G5x` / `Android_PowerVR_GE8xxx` / `Android_LowRAM_Entry` profiles, unified-RAM Vulkan 4 MB staging pages, and `VolumetricCloudComponent::OnCookEvent` gating (eliminating 32.7 MB of leaked `NeverStream` cloud textures).
-- **Sub-200 MB APK Diet**: ASTC 8×8 + ASTC RDO (`bFinalUsesRDO=true`), Mermaid level 7, stripped desktop/debug startup textures & Slate editor assets — verified **`106.25 MiB`** self-contained APK (`70.02 MiB` stripped `libUnreal.so`, `24.61 MiB` cooked OBB; ~93 MiB APK / ~50–60 MB Play Store download with `-distribution` R8).
+- **Sub-200 MiB APK Diet**: ASTC 8×8 + ASTC RDO (`bFinalUsesRDO=true`), Mermaid level 7, stripped desktop/debug startup textures & Slate editor assets — verified **`106.25 MiB`** self-contained APK (`70.02 MiB` stripped `libUnreal.so`, `24.61 MiB` cooked OBB; ~93 MiB APK / ~50–60 MiB Play Store download with `-distribution` R8).
 
 ### Verified Real-Device Benchmarks (`LowSpecBench`, 6 animated skeletal characters + real-time CSM shadows)
 
@@ -26,19 +46,6 @@ Engine-level C++, UBT, RHI, shader, allocator, and device-profile optimizations 
 | **Motorola Moto G71 5G** (Android 11) | **Adreno 619** | `Android_Adreno6xx_Low` | **59.9 FPS** (`59.6–60.5`) | **16.69 ms** | **320 MB** (**322 MB**) |
 
 See [docs/LOW_SPEC_ANDROID_BENCHMARKS.md](docs/LOW_SPEC_ANDROID_BENCHMARKS.md) for the complete changelog, ELF/APK breakdown, screenshots, and studio guidelines.
-
----
-
-## Unreal-as-a-Library (Android `.aar` + iOS `.xcframework` + React Native / Expo)
-
-This fork also includes a **100% generic, opt-in Unreal-as-a-Library (UEAL)** embedding layer (`-BuildAsLibrary` / `bBuildAsLibrary=True`) to embed live 3D Unreal Engine 5.9 scenes natively behind 2D UI in existing Android, iOS, React Native, or Expo apps (replacing Unity-as-a-Library):
-
-- **Generic C++ Runtime Module (`Engine/Source/Runtime/UnrealEmbed/`)**: Thread-safe bidirectional host bridge (`FUnrealEmbedBridge` + Blueprint-callable `UUnrealEmbedSubsystem`) with built-in `ping`, `getMetrics`, `trimMemory`, and `setPause`.
-- **Android Self-Contained `.aar`**: Verified live on **Motorola Moto G71 5G (Android 11, Adreno 619)** inside Expo SDK 52 — **47 MB** `.aar` (**95.4 MiB** full Expo Release APK), **59.4–60.7 FPS** (`16.5 ms`), **346–367 MB RAM**, **15–50 ms** JS↔UE ping RTT, and clean 0%-idle Unmount/Remount with automatic memory trim.
-- **iOS Self-Contained `.xcframework` + `.podspec`**: Verified live on **iPhone 15 (iOS 17, Apple A16 GPU, Metal)** inside Expo SDK 52 — **122 MB** uncompressed `.xcframework` (**62 MB** full Expo Release `.ipa`), **29.9–30.2 FPS** (default iOS 30 fps cap), **176–195 MB RAM**, **1–5 ms** JS↔UE ping RTT, and clean Unmount/Remount with zero `AppDelegate` subclassing.
-- **Drop-In Expo Module & Runnable Demo**: [`Extras/UnrealEmbed/expo-unreal-embed/`](Extras/UnrealEmbed/expo-unreal-embed/) and [`Samples/UnrealEmbedExpo/`](Samples/UnrealEmbedExpo/).
-
-See [docs/UNREAL_AS_A_LIBRARY.md](docs/UNREAL_AS_A_LIBRARY.md) for build commands, API usage, architecture, and real-device screenshots for both Android and iOS.
 
 ---
 

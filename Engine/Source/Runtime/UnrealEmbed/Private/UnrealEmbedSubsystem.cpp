@@ -4,6 +4,8 @@
 #include "UnrealEmbedSubsystem.h"
 #include "UnrealEmbedModule.h"
 #include "Async/Async.h"
+#include "CoreGlobals.h"
+#include "Misc/EmbeddedCommunication.h"
 
 void UUnrealEmbedSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 {
@@ -11,15 +13,30 @@ void UUnrealEmbedSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 
 	FUnrealEmbedBridge::RegisterSubsystem(this);
 
+	// Skip startup ready notification & metrics collection completely when not running embedded
+	// so standalone, Editor, PIE, and Dedicated Server targets incur zero overhead.
+	if (!FUnrealEmbedBridge::IsEmbeddedMode())
+	{
+		return;
+	}
+
 	// Notify the native host once GameInstance initialization has finished on the Game Thread.
 	TWeakObjectPtr<UUnrealEmbedSubsystem> WeakThis(this);
-	AsyncTask(ENamedThreads::GameThread, [WeakThis]()
+	auto NotifyTask = [WeakThis]()
 	{
-		if (WeakThis.IsValid())
+		if (WeakThis.IsValid() && !IsEngineExitRequested())
 		{
 			FUnrealEmbedBridge::NotifyHostReady();
 		}
-	});
+	};
+
+#if BUILD_EMBEDDED_APP
+	FEmbeddedCommunication::RunOnGameThread(0, MoveTemp(NotifyTask));
+	FEmbeddedCommunication::WakeGameThread();
+#else
+	AsyncTask(ENamedThreads::GameThread, MoveTemp(NotifyTask));
+	FEmbeddedCommunication::WakeGameThread();
+#endif
 }
 
 void UUnrealEmbedSubsystem::Deinitialize()

@@ -216,48 +216,72 @@ void ALowSpecBenchActor::HandleEmbedHostMessage(const FString& Target, const FSt
 		return;
 	}
 
+	auto SendStateChanged = [this]()
+	{
+		FUnrealEmbedBridge::SendMessageToHost(
+			TEXT("LowSpecBench"),
+			TEXT("stateChanged"),
+			FString::Printf(
+				TEXT("{\"animation\":\"%s\",\"orbitSpeed\":%s,\"cameraRadius\":%s,\"shadows\":%s}"),
+				*FUnrealEmbedBridge::EscapeJsonString(CurrentHeroAnim),
+				*FUnrealEmbedBridge::FormatJsonNumber(OrbitSpeedMultiplier, 2),
+				*FUnrealEmbedBridge::FormatJsonNumber(CameraRadius, 0),
+				(SunLight && SunLight->CastShadows) ? TEXT("true") : TEXT("false")));
+	};
+
 	if (Method.Equals(TEXT("setAnimation"), ESearchCase::IgnoreCase))
 	{
 		UAnimSequence* Chosen = nullptr;
+		FString RequestedAnimName;
+		bool bKnownAnimation = false;
 		if (Payload.Equals(TEXT("attack"), ESearchCase::IgnoreCase))
 		{
 			Chosen = AttackAnim;
-			CurrentHeroAnim = TEXT("attack");
+			RequestedAnimName = TEXT("attack");
+			bKnownAnimation = true;
 		}
 		else if (Payload.Equals(TEXT("jog"), ESearchCase::IgnoreCase))
 		{
 			Chosen = JogAnim;
-			CurrentHeroAnim = TEXT("jog");
+			RequestedAnimName = TEXT("jog");
+			bKnownAnimation = true;
 		}
 		else if (Payload.Equals(TEXT("idle"), ESearchCase::IgnoreCase))
 		{
 			Chosen = IdleAnim;
-			CurrentHeroAnim = TEXT("idle");
+			RequestedAnimName = TEXT("idle");
+			bKnownAnimation = true;
 		}
 
-		if (Chosen)
+		if (!Chosen)
 		{
-			if (HeroCharacter)
+			UE_LOG(LogTemp, Warning, TEXT("LowSpecBench: setAnimation failed (%s) for payload '%s'"),
+				bKnownAnimation ? TEXT("animation asset not loaded") : TEXT("unknown animation"),
+				*Payload);
+			FUnrealEmbedBridge::SendMessageToHost(
+				TEXT("LowSpecBench"),
+				TEXT("error"),
+				FString::Printf(
+					TEXT("{\"method\":\"setAnimation\",\"error\":\"%s\",\"requested\":\"%s\"}"),
+					bKnownAnimation ? TEXT("animation_asset_missing") : TEXT("unknown_animation"),
+					*FUnrealEmbedBridge::EscapeJsonString(Payload)));
+			return;
+		}
+
+		CurrentHeroAnim = RequestedAnimName;
+		if (HeroCharacter)
+		{
+			HeroCharacter->PlayAnimation(Chosen, true);
+		}
+		for (USkeletalMeshComponent* NPC : OrbitingCharacters)
+		{
+			if (NPC)
 			{
-				HeroCharacter->PlayAnimation(Chosen, true);
-			}
-			for (USkeletalMeshComponent* NPC : OrbitingCharacters)
-			{
-				if (NPC)
-				{
-					NPC->PlayAnimation(Chosen, true);
-				}
+				NPC->PlayAnimation(Chosen, true);
 			}
 		}
 
-		FUnrealEmbedBridge::SendMessageToHost(
-			TEXT("LowSpecBench"),
-			TEXT("stateChanged"),
-			FString::Printf(TEXT("{\"animation\":\"%s\",\"orbitSpeed\":%.2f,\"cameraRadius\":%.0f,\"shadows\":%s}"),
-				*CurrentHeroAnim,
-				OrbitSpeedMultiplier,
-				CameraRadius,
-				(SunLight && SunLight->CastShadows) ? TEXT("true") : TEXT("false")));
+		SendStateChanged();
 	}
 	else if (Method.Equals(TEXT("setCameraZoom"), ESearchCase::IgnoreCase))
 	{
@@ -277,26 +301,13 @@ void ALowSpecBenchActor::HandleEmbedHostMessage(const FString& Target, const FSt
 			CameraHeight = 250.0f;
 		}
 
-		FUnrealEmbedBridge::SendMessageToHost(
-			TEXT("LowSpecBench"),
-			TEXT("stateChanged"),
-			FString::Printf(TEXT("{\"animation\":\"%s\",\"orbitSpeed\":%.2f,\"cameraRadius\":%.0f,\"shadows\":%s}"),
-				*CurrentHeroAnim,
-				OrbitSpeedMultiplier,
-				CameraRadius,
-				(SunLight && SunLight->CastShadows) ? TEXT("true") : TEXT("false")));
+		SendStateChanged();
 	}
 	else if (Method.Equals(TEXT("setOrbitSpeed"), ESearchCase::IgnoreCase))
 	{
-		OrbitSpeedMultiplier = FMath::Clamp(FCString::Atof(*Payload), 0.0f, 3.0f);
-		FUnrealEmbedBridge::SendMessageToHost(
-			TEXT("LowSpecBench"),
-			TEXT("stateChanged"),
-			FString::Printf(TEXT("{\"animation\":\"%s\",\"orbitSpeed\":%.2f,\"cameraRadius\":%.0f,\"shadows\":%s}"),
-				*CurrentHeroAnim,
-				OrbitSpeedMultiplier,
-				CameraRadius,
-				(SunLight && SunLight->CastShadows) ? TEXT("true") : TEXT("false")));
+		const float ParsedSpeed = FCString::Atof(*Payload);
+		OrbitSpeedMultiplier = FMath::IsFinite(ParsedSpeed) ? FMath::Clamp(ParsedSpeed, 0.0f, 3.0f) : 1.0f;
+		SendStateChanged();
 	}
 	else if (Method.Equals(TEXT("setShadows"), ESearchCase::IgnoreCase))
 	{
@@ -305,14 +316,7 @@ void ALowSpecBenchActor::HandleEmbedHostMessage(const FString& Target, const FSt
 		{
 			SunLight->SetCastShadows(bEnableShadows);
 		}
-		FUnrealEmbedBridge::SendMessageToHost(
-			TEXT("LowSpecBench"),
-			TEXT("stateChanged"),
-			FString::Printf(TEXT("{\"animation\":\"%s\",\"orbitSpeed\":%.2f,\"cameraRadius\":%.0f,\"shadows\":%s}"),
-				*CurrentHeroAnim,
-				OrbitSpeedMultiplier,
-				CameraRadius,
-				bEnableShadows ? TEXT("true") : TEXT("false")));
+		SendStateChanged();
 	}
 }
 

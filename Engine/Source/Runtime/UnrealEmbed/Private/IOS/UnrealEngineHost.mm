@@ -1,7 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
-#if PLATFORM_IOS
+#if PLATFORM_IOS && (!defined(PLATFORM_TVOS) || !PLATFORM_TVOS) && (!defined(PLATFORM_VISIONOS) || !PLATFORM_VISIONOS)
 
 #include "UnrealEmbedModule.h"
 #import "IOS/UnrealEngineHost.h"
@@ -22,28 +22,41 @@
 @interface UnrealEngineHost ()
 @property (nonatomic, retain, nullable) FIOSView *persistentIOSView;
 @property (nonatomic, assign, nullable) UnrealEmbedView *activeHostView;
+@property (nonatomic, assign, nullable) UIWindow *attachedHostWindow;
 @property (nonatomic, retain) NSMutableDictionary<NSUUID *, UnrealEmbedMessageCallback> *messageListeners;
 @property (nonatomic, retain) NSMutableDictionary<NSUUID *, UnrealEmbedReadyCallback> *readyListeners;
 @property (nonatomic, assign) BOOL startedFlag;
 @property (nonatomic, assign) BOOL inisReadyFlag;
+@property (nonatomic, assign) BOOL engineRunningFlag;
 @property (nonatomic, assign) BOOL readyFlag;
 @property (nonatomic, assign) BOOL explicitPaused;
 @property (nonatomic, assign) BOOL observersRegistered;
+@property (nonatomic, assign) BOOL hostViewAwakeHeld;
+@property (nonatomic, assign) BOOL engineSuspendedByHost;
+@property (nonatomic, assign) BOOL appResignedActive;
+@property (nonatomic, assign) BOOL forwardedResignToDelegate;
+@property (nonatomic, assign) BOOL pendingAudioReactivation;
+@property (nonatomic, assign) BOOL appInBackground;
 @end
 
 @implementation UnrealEngineHost
+{
+	std::atomic<bool> _startedAtomic;
+	std::atomic<bool> _readyAtomic;
+	std::atomic<bool> _explicitPausedAtomic;
+}
 
 + (instancetype)shared
 {
 	static UnrealEngineHost *SharedInstance = nil;
 	static dispatch_once_t OnceToken;
 	dispatch_once(&OnceToken, ^{
-		SharedInstance = [[UnrealEngineHost alloc] init];
+		SharedInstance = [[UnrealEngineHost alloc] initPrivate];
 	});
 	return SharedInstance;
 }
 
-- (instancetype)init
+- (instancetype)initPrivate
 {
 	self = [super init];
 	if (self)
@@ -52,9 +65,19 @@
 		_readyListeners = [[NSMutableDictionary alloc] init];
 		_startedFlag = NO;
 		_inisReadyFlag = NO;
+		_engineRunningFlag = NO;
 		_readyFlag = NO;
 		_explicitPaused = NO;
 		_observersRegistered = NO;
+		_hostViewAwakeHeld = NO;
+		_engineSuspendedByHost = NO;
+		_appResignedActive = NO;
+		_forwardedResignToDelegate = NO;
+		_pendingAudioReactivation = NO;
+		_appInBackground = NO;
+		_startedAtomic.store(false, std::memory_order_relaxed);
+		_readyAtomic.store(false, std::memory_order_relaxed);
+		_explicitPausedAtomic.store(false, std::memory_order_relaxed);
 	}
 	return self;
 }
@@ -66,6 +89,71 @@
 	[_messageListeners release];
 	[_readyListeners release];
 	[super dealloc];
+}
+
+- (void)setHostViewAwake:(BOOL)awake
+{
+	if (awake && !self.hostViewAwakeHeld)
+	{
+		self.hostViewAwakeHeld = YES;
+		FEmbeddedCommunication::KeepAwake(TEXT("HostView"), true);
+	}
+	else if (!awake && self.hostViewAwakeHeld)
+	{
+		self.hostViewAwakeHeld = NO;
+		FEmbeddedCommunication::AllowSleep(TEXT("HostView"));
+	}
+}
+
+- (BOOL)isHostApplicationActive
+{
+	IOSAppDelegate *AppDelegate = [IOSAppDelegate GetDelegate];
+	return AppDelegate != nil
+		&& AppDelegate.bHostAppIsActive
+		&& ([UIApplication sharedApplication].applicationState == UIApplicationStateActive);
+}
+
+- (BOOL)shouldRenderNow
+{
+	return self.startedFlag
+		&& self.inisReadyFlag
+		&& self.activeHostView != nil
+		&& self.activeHostView.window != nil
+		&& !self.explicitPaused
+		&& [self isHostApplicationActive];
+}
+
+- (void)enqueueGpuDrainAndOptionalTrim:(BOOL)bAutoTrim
+{
+	if (!self.startedFlag)
+	{
+		return;
+	}
+	bool bTrim = bAutoTrim ? true : false;
+	FEmbeddedCommunication::RunOnGameThread(0, [bTrim]()
+	{
+		IOSAppDelegate *AppDelegate = [IOSAppDelegate GetDelegate];
+		if (AppDelegate == nil || !AppDelegate.bEngineInit)
+		{
+			return;
+		}
+		if (FTaskGraphInterface::IsRunning() && GIsThreadedRendering)
+		{
+			ENQUEUE_RENDER_COMMAND(UnrealEmbedIOSDrainGPU)([](FRHICommandListImmediate& RHICmdList)
+			{
+				if (!RHICmdList.Bypass())
+				{
+					RHICmdList.SubmitAndBlockUntilGPUIdle();
+				}
+			});
+			FlushRenderingCommands();
+		}
+		if (bTrim)
+		{
+			FUnrealEmbedBridge::TrimMemoryForBackground();
+		}
+	});
+	FEmbeddedCommunication::WakeGameThread();
 }
 
 - (void)registerLifecycleObserversIfNeeded
@@ -99,6 +187,22 @@
 	return self.persistentIOSView;
 }
 
+- (void)reconcileRenderState
+{
+	if (!self.startedFlag || !self.inisReadyFlag)
+	{
+		return;
+	}
+	if ([self shouldRenderNow])
+	{
+		[self applyPausedState:NO];
+	}
+	else
+	{
+		[self applyPausedState:YES];
+	}
+}
+
 - (void)createPersistentIOSViewAfterIniReady
 {
 	self.inisReadyFlag = YES;
@@ -123,14 +227,28 @@
 			[HostView insertSubview:IOSView atIndex:0];
 		}
 		AppDelegate.Window = HostView.window;
+		self.attachedHostWindow = HostView.window;
 		AppDelegate.RootView = HostView;
+		AppDelegate.bEmbedViewAttached = true;
 	}
-	else if (AppDelegate.RootView == nil)
+	else
 	{
-		AppDelegate.RootView = IOSView;
+		AppDelegate.bEmbedViewAttached = false;
+		if (AppDelegate.RootView == nil)
+		{
+			AppDelegate.RootView = IOSView;
+		}
 	}
 	AppDelegate.IOSView = IOSView;
 	[AppDelegate CacheScreenProperties];
+
+	[self reconcileRenderState];
+}
+
+- (void)onEngineRunning
+{
+	self.engineRunningFlag = YES;
+	[self reconcileRenderState];
 }
 
 - (void)startIfNeededWithCommandLine:(nullable NSString *)commandLine
@@ -146,32 +264,48 @@
 
 	[self registerLifecycleObserversIfNeeded];
 
+	if (self.startedFlag)
+	{
+		if (assetBundle != nil)
+		{
+			NSLog(@"[UnrealEngineHost] Ignoring assetBundle override '%@' after engine startup.", [assetBundle bundlePath]);
+		}
+		return;
+	}
+
 	if (assetBundle != nil)
 	{
 		FIOSPlatformMisc::SetUnrealAssetBundlePath(FString([assetBundle bundlePath]));
 	}
 
-	if (self.startedFlag)
-	{
-		return;
-	}
 	self.startedFlag = YES;
+	_startedAtomic.store(true, std::memory_order_release);
 
 	FUnrealEmbedBridge::SetEmbeddedMode(true);
 
 	UnrealEngineHost *HostSingleton = self;
 	FUnrealEmbedBridge::RegisterHostMessageSender([HostSingleton](const FString& Target, const FString& Method, const FString& Payload)
 	{
-		NSString *NSTarget = [Target.GetNSString() copy];
-		NSString *NSMethod = [Method.GetNSString() copy];
-		NSString *NSPayload = [Payload.GetNSString() copy];
+		NSString *NSTarget = nil;
+		NSString *NSMethod = nil;
+		NSString *NSPayload = nil;
+		@autoreleasepool
+		{
+			NSTarget = [Target.GetNSString() copy];
+			NSMethod = [Method.GetNSString() copy];
+			NSPayload = [Payload.GetNSString() copy];
+		}
 		dispatch_async(dispatch_get_main_queue(), ^{
-			NSArray<UnrealEmbedMessageCallback> *Snapshot = [[HostSingleton.messageListeners allValues] copy];
-			for (UnrealEmbedMessageCallback Listener in Snapshot)
+			NSArray<NSUUID *> *Keys = [[HostSingleton.messageListeners allKeys] copy];
+			for (NSUUID *Key in Keys)
 			{
-				Listener(NSTarget, NSMethod, NSPayload);
+				UnrealEmbedMessageCallback Listener = HostSingleton.messageListeners[Key];
+				if (Listener != nil)
+				{
+					Listener(NSTarget, NSMethod, NSPayload);
+				}
 			}
-			[Snapshot release];
+			[Keys release];
 			[NSTarget release];
 			[NSMethod release];
 			[NSPayload release];
@@ -182,23 +316,39 @@
 	{
 		dispatch_async(dispatch_get_main_queue(), ^{
 			HostSingleton.readyFlag = YES;
-			NSArray<UnrealEmbedReadyCallback> *Snapshot = [[HostSingleton.readyListeners allValues] copy];
-			for (UnrealEmbedReadyCallback Listener in Snapshot)
+			HostSingleton->_readyAtomic.store(true, std::memory_order_release);
+			NSArray<NSUUID *> *Keys = [[HostSingleton.readyListeners allKeys] copy];
+			for (NSUUID *Key in Keys)
 			{
-				Listener();
+				UnrealEmbedReadyCallback Listener = HostSingleton.readyListeners[Key];
+				if (Listener != nil)
+				{
+					Listener();
+				}
 			}
-			[Snapshot release];
+			[Keys release];
 		});
 	});
 
 	FUnrealEmbedBridge::RegisterPlatformPauseHandler([HostSingleton](bool bPaused)
 	{
+		HostSingleton->_explicitPausedAtomic.store(bPaused, std::memory_order_release);
 		dispatch_async(dispatch_get_main_queue(), ^{
-			[HostSingleton applyPausedState:(bPaused ? YES : NO)];
+			HostSingleton.explicitPaused = bPaused ? YES : NO;
+			[HostSingleton reconcileRenderState];
 		});
 	});
 
-	// Wait for GConfig to be initialized before instantiating FIOSView (FIOSView::initInternal reads GConfig).
+	// Propagate any pre-boot explicit pause request into the bridge now that embedded mode is active.
+	if (self.explicitPaused || _explicitPausedAtomic.load(std::memory_order_acquire))
+	{
+		self.explicitPaused = YES;
+		_explicitPausedAtomic.store(true, std::memory_order_release);
+		FUnrealEmbedBridge::SyncPlatformPauseState(true);
+	}
+
+	// Wait for GConfig to be initialized before instantiating FIOSView (FIOSView::initInternal reads GConfig),
+	// and reconcile initial pause/detach state once the main engine loop starts ("engineisrunning").
 	FEmbeddedDelegates::GetEmbeddedToNativeParamsDelegateForSubsystem(TEXT("native")).AddLambda(
 		[HostSingleton](const FEmbeddedCallParamsHelper& Params)
 		{
@@ -208,28 +358,36 @@
 					[HostSingleton createPersistentIOSViewAfterIniReady];
 				});
 			}
+			else if (Params.Command == TEXT("engineisrunning"))
+			{
+				dispatch_async(dispatch_get_main_queue(), ^{
+					[HostSingleton onEngineRunning];
+				});
+			}
 		});
 
 	IOSAppDelegate *AppDelegate = [IOSAppDelegate GetDelegate];
-	AppDelegate.bHostAppIsActive = ([UIApplication sharedApplication].applicationState == UIApplicationStateActive);
+	BOOL bAppActiveNow = ([UIApplication sharedApplication].applicationState == UIApplicationStateActive);
+	AppDelegate.bHostAppIsActive = bAppActiveNow ? true : false;
+	self.appResignedActive = !bAppActiveNow;
 	[AppDelegate CacheScreenProperties];
 
 	FString ExtraArgs = commandLine != nil ? FString(commandLine) : FString();
 	FIOSCommandLineHelper::InitCommandArgs(ExtraArgs);
 	[AppDelegate NoUrlCommandLine];
 
-	FEmbeddedCommunication::KeepAwake(TEXT("HostView"), true);
+	[self setHostViewAwake:YES];
 	[AppDelegate StartGameThread];
 }
 
 - (BOOL)isStarted
 {
-	return self.startedFlag;
+	return _startedAtomic.load(std::memory_order_acquire) ? YES : NO;
 }
 
 - (BOOL)isReady
 {
-	return self.readyFlag;
+	return _readyAtomic.load(std::memory_order_acquire) ? YES : NO;
 }
 
 - (void)sendMessageToUnreal:(NSString *)target method:(NSString *)method payload:(NSString *)payload
@@ -240,9 +398,53 @@
 	FUnrealEmbedBridge::DispatchHostMessage(TargetStr, MethodStr, PayloadStr);
 }
 
+- (void)pauseEngineWithAutoTrim:(BOOL)bAutoTrim
+{
+	if (!self.startedFlag)
+	{
+		return;
+	}
+
+	IOSAppDelegate *AppDelegate = [IOSAppDelegate GetDelegate];
+
+	// Never call ToggleSuspend:true before inisareready + engineisrunning (avoids cold-boot deadlock).
+	if (self.inisReadyFlag)
+	{
+		FViewport::SetGameRenderingEnabled(false);
+	}
+	if (!self.inisReadyFlag || !self.engineRunningFlag)
+	{
+		return;
+	}
+
+	if (self.engineSuspendedByHost)
+	{
+		if (bAutoTrim)
+		{
+			[self trimMemory];
+		}
+		return;
+	}
+
+	self.engineSuspendedByHost = YES;
+	FUnrealEmbedBridge::SyncPlatformPauseState(true);
+	// Queue GPU drain (and optional trim) on the embedded GT queue BEFORE suspending so it runs
+	// immediately instead of stalling until the next resume.
+	[self enqueueGpuDrainAndOptionalTrim:bAutoTrim];
+	[self setHostViewAwake:NO];
+	[AppDelegate ToggleSuspend:true];
+}
+
 - (void)applyPausedState:(BOOL)paused
 {
-	IOSAppDelegate *AppDelegate = [IOSAppDelegate GetDelegate];
+	if (![NSThread isMainThread])
+	{
+		dispatch_async(dispatch_get_main_queue(), ^{
+			[self applyPausedState:paused];
+		});
+		return;
+	}
+
 	if (!self.startedFlag)
 	{
 		return;
@@ -250,42 +452,69 @@
 
 	if (paused)
 	{
-		FViewport::SetGameRenderingEnabled(false);
-		FEmbeddedCommunication::AllowSleep(TEXT("HostView"));
-		[AppDelegate ToggleSuspend:true];
-		if (FTaskGraphInterface::IsRunning() && GIsThreadedRendering)
+		[self pauseEngineWithAutoTrim:NO];
+		return;
+	}
+
+	if (![self shouldRenderNow])
+	{
+		return;
+	}
+
+	IOSAppDelegate *AppDelegate = [IOSAppDelegate GetDelegate];
+	[self setHostViewAwake:YES];
+	FViewport::SetGameRenderingEnabled(true);
+
+	if (self.engineSuspendedByHost || AppDelegate.bIsSuspended)
+	{
+		self.engineSuspendedByHost = NO;
+		FUnrealEmbedBridge::SyncPlatformPauseState(false);
+		[AppDelegate ToggleSuspend:false];
+		if (self.pendingAudioReactivation)
 		{
-			FFunctionGraphTask::CreateAndDispatchWhenReady([]()
-			{
-				ENQUEUE_RENDER_COMMAND(UnrealEmbedIOSDrainGPU)([](FRHICommandListImmediate& RHICmdList)
-				{
-					RHICmdList.SubmitAndBlockUntilGPUIdle();
-				});
-				FlushRenderingCommands();
-			}, TStatId(), nullptr, ENamedThreads::GameThread);
+			self.pendingAudioReactivation = NO;
+			[AppDelegate reactivateAudioAfterDeferredBecomeActive];
 		}
 	}
-	else if (self.activeHostView != nil && self.activeHostView.window != nil && !self.explicitPaused)
-	{
-		FEmbeddedCommunication::KeepAwake(TEXT("HostView"), true);
-		FViewport::SetGameRenderingEnabled(true);
-		[AppDelegate ToggleSuspend:false];
-		[AppDelegate SyncToSceneGeometry];
-	}
+	[AppDelegate SyncToSceneGeometry];
 }
 
 - (void)setRenderingPaused:(BOOL)paused
 {
-	self.explicitPaused = paused;
-	FUnrealEmbedBridge::SetRenderingPaused(paused ? true : false);
+	_explicitPausedAtomic.store(paused ? true : false, std::memory_order_release);
+	dispatch_block_t ApplyBlock = ^{
+		self.explicitPaused = paused;
+		FUnrealEmbedBridge::SyncPlatformPauseState(paused ? true : false);
+		if (self.startedFlag)
+		{
+			[self reconcileRenderState];
+		}
+	};
+	if ([NSThread isMainThread])
+	{
+		ApplyBlock();
+	}
+	else
+	{
+		dispatch_async(dispatch_get_main_queue(), ApplyBlock);
+	}
 }
 
 - (void)trimMemory
 {
-	if (self.startedFlag)
+	if (!_startedAtomic.load(std::memory_order_acquire))
 	{
-		FUnrealEmbedBridge::TrimMemoryForBackground();
+		return;
 	}
+	FEmbeddedCommunication::RunOnGameThread(0, []()
+	{
+		IOSAppDelegate *AppDelegate = [IOSAppDelegate GetDelegate];
+		if (AppDelegate != nil && AppDelegate.bEngineInit)
+		{
+			FUnrealEmbedBridge::TrimMemoryForBackground();
+		}
+	});
+	FEmbeddedCommunication::WakeGameThread();
 }
 
 - (id)addMessageListener:(UnrealEmbedMessageCallback)callback
@@ -334,16 +563,36 @@
 {
 	NSUUID *Token = [NSUUID UUID];
 	UnrealEmbedReadyCallback CopyBlock = [callback copy];
-	[Token retain];
-	dispatch_async(dispatch_get_main_queue(), ^{
+	if ([NSThread isMainThread])
+	{
 		self.readyListeners[Token] = CopyBlock;
+		[CopyBlock release];
 		if (self.readyFlag)
 		{
-			CopyBlock();
+			[Token retain];
+			dispatch_async(dispatch_get_main_queue(), ^{
+				UnrealEmbedReadyCallback ActiveListener = self.readyListeners[Token];
+				if (ActiveListener != nil)
+				{
+					ActiveListener();
+				}
+				[Token release];
+			});
 		}
-		[CopyBlock release];
-		[Token release];
-	});
+	}
+	else
+	{
+		[Token retain];
+		dispatch_async(dispatch_get_main_queue(), ^{
+			self.readyListeners[Token] = CopyBlock;
+			if (self.readyFlag)
+			{
+				CopyBlock();
+			}
+			[CopyBlock release];
+			[Token release];
+		});
+	}
 	return Token;
 }
 
@@ -354,11 +603,18 @@
 		return;
 	}
 	NSUUID *UUID = (NSUUID *)token;
-	[UUID retain];
-	dispatch_async(dispatch_get_main_queue(), ^{
+	if ([NSThread isMainThread])
+	{
 		[self.readyListeners removeObjectForKey:UUID];
-		[UUID release];
-	});
+	}
+	else
+	{
+		[UUID retain];
+		dispatch_async(dispatch_get_main_queue(), ^{
+			[self.readyListeners removeObjectForKey:UUID];
+			[UUID release];
+		});
+	}
 }
 
 - (void)attachHostView:(UnrealEmbedView *)hostView
@@ -373,6 +629,7 @@
 	self.activeHostView = hostView;
 	IOSAppDelegate *AppDelegate = [IOSAppDelegate GetDelegate];
 	AppDelegate.Window = hostView.window;
+	self.attachedHostWindow = hostView.window;
 	AppDelegate.RootView = hostView;
 
 	FIOSView *IOSView = [self ensurePersistentIOSViewWithFrame:hostView.bounds];
@@ -385,10 +642,11 @@
 			[hostView insertSubview:IOSView atIndex:0];
 		}
 		AppDelegate.IOSView = IOSView;
+		AppDelegate.bEmbedViewAttached = true;
 	}
 	[AppDelegate CacheScreenProperties];
 
-	if (self.inisReadyFlag && !self.explicitPaused && !hostView.isRenderingPaused)
+	if (self.inisReadyFlag && [self shouldRenderNow])
 	{
 		[self applyPausedState:NO];
 	}
@@ -414,57 +672,193 @@
 	{
 		return;
 	}
-	if (autoTrim)
-	{
-		[self trimMemory];
-	}
-	// Pause rendering & drain GPU before detaching FIOSView so MetalViewport never spins on nil drawable.
-	[self applyPausedState:YES];
+
+	IOSAppDelegate *AppDelegate = [IOSAppDelegate GetDelegate];
+	// Publish detached state atomically on the main thread before removing the subview so
+	// MetalViewport never acquires new drawables or reads UIKit state from the RenderThread.
+	AppDelegate.bEmbedViewAttached = false;
+
+	// Drain GPU + trim memory before suspending so autoTrim frees memory on unmount.
+	[self pauseEngineWithAutoTrim:autoTrim];
+
 	if (self.persistentIOSView.superview == hostView)
 	{
 		[self.persistentIOSView removeFromSuperview];
 	}
+
+	// Drop retained host view & window references on IOSAppDelegate so detached RN/UIKit subtrees dealloc cleanly.
+	if (AppDelegate.RootView == hostView)
+	{
+		AppDelegate.RootView = self.persistentIOSView;
+	}
+	if ((self.attachedHostWindow != nil && AppDelegate.Window == self.attachedHostWindow) ||
+		(hostView.window != nil && AppDelegate.Window == hostView.window))
+	{
+		AppDelegate.Window = nil;
+	}
+	self.attachedHostWindow = nil;
 	self.activeHostView = nil;
 }
 
 - (void)onWillResignActive
 {
-	if (!self.startedFlag) { return; }
+	if (![NSThread isMainThread])
+	{
+		dispatch_async(dispatch_get_main_queue(), ^{
+			[self onWillResignActive];
+		});
+		return;
+	}
+	if (!self.startedFlag || self.appResignedActive)
+	{
+		return;
+	}
+	self.appResignedActive = YES;
+
 	IOSAppDelegate *AppDelegate = [IOSAppDelegate GetDelegate];
 	AppDelegate.bHostAppIsActive = false;
+
+	if (self.inisReadyFlag)
+	{
+		FViewport::SetGameRenderingEnabled(false);
+	}
+
+	// Skip handleWillResignActive when the engine is already suspended or still booting so we avoid
+	// 4s main-thread waits on a suspended game thread and avoid sticking GC SetSkipDestroy(true).
+	if (!self.engineRunningFlag || !AppDelegate.bEngineInit || self.engineSuspendedByHost)
+	{
+		self.forwardedResignToDelegate = NO;
+		return;
+	}
+
+	self.forwardedResignToDelegate = YES;
+	[self setHostViewAwake:NO];
 	[AppDelegate handleWillResignActive];
+	self.engineSuspendedByHost = YES;
+	FUnrealEmbedBridge::SyncPlatformPauseState(true);
 }
 
 - (void)onDidEnterBackground
 {
-	if (!self.startedFlag) { return; }
+	if (![NSThread isMainThread])
+	{
+		dispatch_async(dispatch_get_main_queue(), ^{
+			[self onDidEnterBackground];
+		});
+		return;
+	}
+	if (!self.startedFlag || self.appInBackground)
+	{
+		return;
+	}
+	if (!self.appResignedActive)
+	{
+		[self onWillResignActive];
+	}
+	self.appInBackground = YES;
+
 	IOSAppDelegate *AppDelegate = [IOSAppDelegate GetDelegate];
 	AppDelegate.bHostAppIsActive = false;
-	[AppDelegate handleDidEnterBackground];
+	if (AppDelegate.bEngineInit)
+	{
+		[AppDelegate handleDidEnterBackground];
+	}
 }
 
 - (void)onWillEnterForeground
 {
-	if (!self.startedFlag) { return; }
-	[[IOSAppDelegate GetDelegate] handleWillEnterForeground];
+	if (![NSThread isMainThread])
+	{
+		dispatch_async(dispatch_get_main_queue(), ^{
+			[self onWillEnterForeground];
+		});
+		return;
+	}
+	if (!self.startedFlag || !self.appInBackground)
+	{
+		return;
+	}
+	self.appInBackground = NO;
+
+	IOSAppDelegate *AppDelegate = [IOSAppDelegate GetDelegate];
+	if (AppDelegate.bEngineInit)
+	{
+		[AppDelegate handleWillEnterForeground];
+	}
 }
 
 - (void)onDidBecomeActive
 {
-	if (!self.startedFlag) { return; }
-	IOSAppDelegate *AppDelegate = [IOSAppDelegate GetDelegate];
-	AppDelegate.bHostAppIsActive = true;
-	if (self.activeHostView != nil && self.activeHostView.window != nil && !self.explicitPaused)
+	if (![NSThread isMainThread])
 	{
-		[AppDelegate handleDidBecomeActive];
+		dispatch_async(dispatch_get_main_queue(), ^{
+			[self onDidBecomeActive];
+		});
+		return;
+	}
+	if (!self.startedFlag)
+	{
+		return;
+	}
+
+	IOSAppDelegate *AppDelegate = [IOSAppDelegate GetDelegate];
+	BOOL bWasResigned = self.appResignedActive;
+	self.appResignedActive = NO;
+	self.appInBackground = NO;
+	AppDelegate.bHostAppIsActive = true;
+
+	if (!bWasResigned && !self.forwardedResignToDelegate)
+	{
+		[self reconcileRenderState];
+		return;
+	}
+
+	BOOL bShouldRender = [self shouldRenderNow];
+	if (self.forwardedResignToDelegate)
+	{
+		self.forwardedResignToDelegate = NO;
+		if (bShouldRender)
+		{
+			[self setHostViewAwake:YES];
+			self.engineSuspendedByHost = NO;
+			self.pendingAudioReactivation = NO;
+			FUnrealEmbedBridge::SyncPlatformPauseState(false);
+			[AppDelegate handleDidBecomeActiveKeepSuspended:false];
+			[AppDelegate SyncToSceneGeometry];
+		}
+		else
+		{
+			// Always balance GC SetSkipDestroy(false) and reactivation delegate even when detached/paused,
+			// while keeping Metal rendering suspended and deferring audio restart until resume.
+			self.pendingAudioReactivation = YES;
+			[AppDelegate handleDidBecomeActiveKeepSuspended:true];
+		}
+	}
+	else if (bShouldRender)
+	{
+		[self applyPausedState:NO];
 	}
 }
 
 - (void)onDidReceiveMemoryWarning
 {
-	if (!self.startedFlag) { return; }
+	if (![NSThread isMainThread])
+	{
+		dispatch_async(dispatch_get_main_queue(), ^{
+			[self onDidReceiveMemoryWarning];
+		});
+		return;
+	}
+	if (!self.startedFlag)
+	{
+		return;
+	}
 	[self trimMemory];
-	[[IOSAppDelegate GetDelegate] applicationDidReceiveMemoryWarning:[UIApplication sharedApplication]];
+	IOSAppDelegate *AppDelegate = [IOSAppDelegate GetDelegate];
+	if (AppDelegate.bEngineInit)
+	{
+		[AppDelegate applicationDidReceiveMemoryWarning:[UIApplication sharedApplication]];
+	}
 }
 
 @end
@@ -476,30 +870,76 @@
 
 @implementation UnrealEmbedView
 
+- (void)commonInit
+{
+	_extraCommandLine = [@"" copy];
+	_autoTrimOnDetach = YES;
+	_renderingPaused = NO;
+	self.backgroundColor = [UIColor blackColor];
+	self.clipsToBounds = YES;
+}
+
 - (instancetype)initWithFrame:(CGRect)frame
 {
 	self = [super initWithFrame:frame];
 	if (self)
 	{
-		_extraCommandLine = [@"" copy];
-		_autoTrimOnDetach = YES;
-		_renderingPaused = NO;
-		self.backgroundColor = [UIColor blackColor];
-		self.clipsToBounds = YES;
+		[self commonInit];
 	}
 	return self;
 }
 
-- (void)setOnMessage:(nullable UnrealEmbedMessageCallback)onMessage
+- (nullable instancetype)initWithCoder:(NSCoder *)coder
+{
+	self = [super initWithCoder:coder];
+	if (self)
+	{
+		[self commonInit];
+	}
+	return self;
+}
+
+- (void)registerListenersIfAttached
+{
+	if (self.window == nil)
+	{
+		return;
+	}
+	if (_onMessage != nil && self.messageToken == nil)
+	{
+		self.messageToken = [[UnrealEngineHost shared] addMessageListener:_onMessage];
+	}
+	if (_onReady != nil && self.readyToken == nil)
+	{
+		self.readyToken = [[UnrealEngineHost shared] addReadyListener:_onReady];
+	}
+}
+
+- (void)unregisterListeners
 {
 	if (self.messageToken != nil)
 	{
 		[[UnrealEngineHost shared] removeMessageListener:self.messageToken];
 		self.messageToken = nil;
 	}
+	if (self.readyToken != nil)
+	{
+		[[UnrealEngineHost shared] removeReadyListener:self.readyToken];
+		self.readyToken = nil;
+	}
+}
+
+- (void)setOnMessage:(nullable UnrealEmbedMessageCallback)onMessage
+{
+	UnrealEmbedMessageCallback NewBlock = [onMessage copy];
+	if (self.messageToken != nil)
+	{
+		[[UnrealEngineHost shared] removeMessageListener:self.messageToken];
+		self.messageToken = nil;
+	}
 	[_onMessage release];
-	_onMessage = [onMessage copy];
-	if (_onMessage != nil)
+	_onMessage = NewBlock;
+	if (_onMessage != nil && self.window != nil)
 	{
 		self.messageToken = [[UnrealEngineHost shared] addMessageListener:_onMessage];
 	}
@@ -507,14 +947,15 @@
 
 - (void)setOnReady:(nullable UnrealEmbedReadyCallback)onReady
 {
+	UnrealEmbedReadyCallback NewBlock = [onReady copy];
 	if (self.readyToken != nil)
 	{
 		[[UnrealEngineHost shared] removeReadyListener:self.readyToken];
 		self.readyToken = nil;
 	}
 	[_onReady release];
-	_onReady = [onReady copy];
-	if (_onReady != nil)
+	_onReady = NewBlock;
+	if (_onReady != nil && self.window != nil)
 	{
 		self.readyToken = [[UnrealEngineHost shared] addReadyListener:_onReady];
 	}
@@ -536,10 +977,12 @@
 	[super didMoveToWindow];
 	if (self.window != nil)
 	{
+		[self registerListenersIfAttached];
 		[[UnrealEngineHost shared] attachHostView:self];
 	}
 	else
 	{
+		[self unregisterListeners];
 		[[UnrealEngineHost shared] detachHostView:self autoTrim:self.autoTrimOnDetach];
 	}
 }
@@ -555,16 +998,7 @@
 
 - (void)dealloc
 {
-	if (self.messageToken != nil)
-	{
-		[[UnrealEngineHost shared] removeMessageListener:self.messageToken];
-		self.messageToken = nil;
-	}
-	if (self.readyToken != nil)
-	{
-		[[UnrealEngineHost shared] removeReadyListener:self.readyToken];
-		self.readyToken = nil;
-	}
+	[self unregisterListeners];
 	[[UnrealEngineHost shared] detachHostView:self autoTrim:self.autoTrimOnDetach];
 	[_extraCommandLine release];
 	[_onReady release];
@@ -576,4 +1010,4 @@
 
 @end
 
-#endif // PLATFORM_IOS
+#endif // PLATFORM_IOS && !PLATFORM_TVOS && !PLATFORM_VISIONOS

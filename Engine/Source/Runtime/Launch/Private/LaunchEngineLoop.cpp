@@ -4780,6 +4780,7 @@ bool FEngineLoop::LoadStartupCoreModules()
 	}
 
 	FModuleManager::Get().LoadModule(TEXT("MediaAssets"));
+	FModuleManager::Get().LoadModule(TEXT("UnrealEmbed"));
 #endif
 
 	FModuleManager::Get().LoadModule(TEXT("ClothingSystemRuntimeNv"));

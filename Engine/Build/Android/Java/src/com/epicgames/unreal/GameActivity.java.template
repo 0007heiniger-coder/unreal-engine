@@ -371,6 +371,8 @@ public class GameActivity extends $${gameActivitySuperClass}$$ implements Surfac
 	public static final boolean bSamsungDevice = android.os.Build.MANUFACTURER.equals("samsung");
 	
 	protected boolean isStandalone = false;
+	protected boolean isEmbedded = false;
+	private boolean bNativeGlobalActivitySet = false;
 	protected static GameActivity _activity = null;
 	protected ContextWrapper activityContext = null;
 	protected static Bundle _bundle;
@@ -695,6 +697,16 @@ public class GameActivity extends $${gameActivitySuperClass}$$ implements Surfac
 		return _activity.isStandalone;
 	}
 
+	public static Boolean isEmbeddedMode()
+	{
+		return _activity != null && _activity.isEmbedded;
+	}
+
+	private boolean isHostedWithoutOwnActivity()
+	{
+		return isStandalone || isEmbedded;
+	}
+
 	
 	public static Boolean isValidGameActivity()
 	{
@@ -717,7 +729,7 @@ public class GameActivity extends $${gameActivitySuperClass}$$ implements Surfac
 
 	private Activity getThisActivity()
 	{
-		if (embeddedHostActivity != null)
+		if (isEmbedded && embeddedHostActivity != null)
 		{
 			Activity host = embeddedHostActivity.get();
 			if (host != null)
@@ -731,7 +743,7 @@ public class GameActivity extends $${gameActivitySuperClass}$$ implements Surfac
 	@Override
 	public Window getWindow()
 	{
-		if (embeddedHostActivity != null)
+		if (isEmbedded && embeddedHostActivity != null)
 		{
 			Activity host = embeddedHostActivity.get();
 			if (host != null)
@@ -740,6 +752,16 @@ public class GameActivity extends $${gameActivitySuperClass}$$ implements Surfac
 			}
 		}
 		return super.getWindow();
+	}
+
+	private static ContextWrapper asContextWrapper(Context context)
+	{
+		Context appCtx = context.getApplicationContext();
+		if (appCtx == null)
+		{
+			appCtx = context;
+		}
+		return (appCtx instanceof ContextWrapper) ? (ContextWrapper) appCtx : new ContextWrapper(appCtx);
 	}
 
 	/**
@@ -760,9 +782,9 @@ public class GameActivity extends $${gameActivitySuperClass}$$ implements Surfac
 		}
 
 		GameActivity ga = new GameActivity();
-		ga.isStandalone = true;
+		ga.isEmbedded = true;
 		ga.embeddedHostActivity = new java.lang.ref.WeakReference<>(hostActivity);
-		ga.activityContext = hostActivity;
+		ga.activityContext = asContextWrapper(hostActivity);
 		ga.attachBaseContext(hostActivity.getApplicationContext());
 
 		ga.AssetManagerReference = hostActivity.getAssets();
@@ -807,6 +829,12 @@ public class GameActivity extends $${gameActivitySuperClass}$$ implements Surfac
 		Logger.RegisterCallback(ga);
 
 		ga.onCreateBody(null);
+		if (!ga.bNativeGlobalActivitySet)
+		{
+			Log.error("initForEmbedded: onCreateBody failed before nativeSetGlobalActivity (ConfigRulesRunResult=" + ga.ConfigRulesRunResult + ")");
+			_activity = null;
+			return null;
+		}
 		if (!ga.bConfigRulesApplied)
 		{
 			ga.SetNativeConfigRuleVariables(new HashMap<String, String>());
@@ -821,12 +849,20 @@ public class GameActivity extends $${gameActivitySuperClass}$$ implements Surfac
 			return;
 		}
 		this.embeddedHostActivity = new java.lang.ref.WeakReference<>(hostActivity);
-		this.activityContext = hostActivity;
+		this.activityContext = asContextWrapper(hostActivity);
+	}
+
+	public void clearHostActivity(Activity hostActivity)
+	{
+		if (embeddedHostActivity != null && (hostActivity == null || embeddedHostActivity.get() == hostActivity))
+		{
+			embeddedHostActivity = null;
+		}
 	}
 
 	public final WindowManager getWindowManager()
 	{
-		if (isStandalone) 
+		if (isHostedWithoutOwnActivity())
 		{
 			return (WindowManager) getThisActivity().getSystemService(Context.WINDOW_SERVICE);
 		}
@@ -4174,7 +4210,7 @@ Trace.endSection();
 			Log.debug( "Failed to load meta-data: NullPointer: " + e.getMessage());
 		}
 
-		if (!isStandalone && _extrasBundle != null)
+		if (!isHostedWithoutOwnActivity() && _extrasBundle != null)
 		{
 			ShouldHideUI = _extrasBundle.getString("ShouldHideUI") != null;
 			UseDisplayCutout = _extrasBundle.getString("UseDisplayCutout") != null;
@@ -4186,7 +4222,7 @@ Trace.endSection();
 			}
 		}
 
-		if (isStandalone)
+		if (isHostedWithoutOwnActivity())
 		{
 			ParseCommandline(ProjectName, UseExternalFilesDir);
 		}
@@ -4194,7 +4230,7 @@ Trace.endSection();
 
 	protected void onCreateBody(Bundle savedInstanceState)
 	{
-		if (isStandalone)
+		if (isHostedWithoutOwnActivity())
 		{
 			if (super.getBaseContext() == null)
 			{
@@ -4202,7 +4238,8 @@ Trace.endSection();
 				attachBaseContext(activityContext);
 			}
 		
-			Log.debug("LIFECYCLE: onCreateBody(): isStandalone=" + isStandalone 
+			Log.debug("LIFECYCLE: onCreateBody(): isStandalone=" + isStandalone
+				+ ", isEmbedded=" + isEmbedded
 				+ ", getBaseContext() = " + getBaseContext() 
 				+ ", activityContext = "+ activityContext);
 		
@@ -4221,7 +4258,7 @@ Trace.endSection();
 			}
 		}
 
-		if (isStandalone)
+		if (isHostedWithoutOwnActivity())
 		{
 			Log.debug("LIFECYCLE: onCreateBody(): getBaseContext() = " + getBaseContext());
 			Log.debug("LIFECYCLE: onCreateBody(): GameApplication.getAppContext() = " + GameApplication.getAppContext());
@@ -4245,7 +4282,7 @@ Trace.endSection();
 			deviceVibrator = (Vibrator) getSystemService(Context.VIBRATOR_SERVICE);
 		}
 
-		if (!isStandalone && PermissionHelper.checkPermission("android.permission.CHANGE_WIFI_MULTICAST_STATE"))
+		if (!isHostedWithoutOwnActivity() && PermissionHelper.checkPermission("android.permission.CHANGE_WIFI_MULTICAST_STATE"))
 		{
 			WifiManager wifiManager = (WifiManager)getSystemService(Context.WIFI_SERVICE);
 			MultiCastLock = wifiManager.createMulticastLock("UE");
@@ -4256,7 +4293,7 @@ Trace.endSection();
 				
 
 		// disable autofill to avoid possible Android 10 crash (android.view.autofill.AutofillManager.ensureServiceClientAddedIfNeededLocked() SyncResultReceiver$TimeoutException)
-		if (!isStandalone && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
+		if (!isHostedWithoutOwnActivity() && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
 		{
 			try
 			{
@@ -4271,7 +4308,7 @@ Trace.endSection();
 		boolean bIsShipping = IS_SHIPPING_CONFIG;
 
 		// create splashscreen dialog (if launched by SplashActivity)
-		if (!isStandalone && _extrasBundle != null)
+		if (!isHostedWithoutOwnActivity() && _extrasBundle != null)
 		{
 			if (_extrasBundle.getString("UseSplashScreen") != null)
 			{
@@ -4328,7 +4365,7 @@ Trace.endSection();
 
 
 		// Check for target sdk.  If 23 or higher then warn that permission handling may mean features don't work if user denies them.
-		if (!isStandalone && ANDROID_BUILD_VERSION >= 23 && targetSdkVersion >= 23) //23 is the API level (Marshmallow) where runtime permission handling is available
+		if (!isHostedWithoutOwnActivity() && ANDROID_BUILD_VERSION >= 23 && targetSdkVersion >= 23) //23 is the API level (Marshmallow) where runtime permission handling is available
 		{
 			Log.debug("Target SDK is " + targetSdkVersion + ".  This may cause issues if permissions are denied by the user." );	
 			if (!bIsShipping)
@@ -4460,7 +4497,7 @@ Trace.endSection();
 		memoryHandler.postDelayed(memoryRunnable, 1);
 
 		// layout required by popups, e.g ads, native controls
-		if (!isStandalone)
+		if (!isHostedWithoutOwnActivity())
 		{
 			MarginLayoutParams params = new MarginLayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.WRAP_CONTENT);
 			params.setMargins(0, 0, 0, 0);
@@ -4515,7 +4552,7 @@ Trace.endSection();
 			}
 		}
 */
-		if (!isStandalone)
+		if (!isHostedWithoutOwnActivity())
 		{
 			// tell Android that we want volume controls to change the media volume, aka music
 			setVolumeControlStream(AudioManager.STREAM_MUSIC);
@@ -4570,7 +4607,7 @@ Trace.endSection();
 		}
 
 		// is this a native landscape device (tablet, tv)?
-		if (!isStandalone && getDeviceDefaultOrientation() == Configuration.ORIENTATION_LANDSCAPE )
+		if (!isHostedWithoutOwnActivity() && getDeviceDefaultOrientation() == Configuration.ORIENTATION_LANDSCAPE )
 		{
 			boolean bForceLandscape = false;
 
@@ -4762,6 +4799,7 @@ Trace.endSection();
 		File extFilesDir = getExternalFilesDir(null);
 		String extFilesPath = (extFilesDir != null) ? extFilesDir.getPath() : getFilesDir().getPath();
 		nativeSetGlobalActivity(UseExternalFilesDir, PublicLogFiles, getFilesDir().getPath(), extFilesPath, PackageDataInsideApkValue==1, APKPath);
+		bNativeGlobalActivitySet = true;
 
 		// tell the engine if this is a portrait app
 		nativeSetWindowInfo(getResources().getConfiguration().orientation == Configuration.ORIENTATION_PORTRAIT, DepthBufferPreference, PropagateAlpha);
@@ -4795,13 +4833,13 @@ Trace.endSection();
 		}
 		
 		// enable the physical volume controls to the game
-		if (!isStandalone)
+		if (!isHostedWithoutOwnActivity())
 		{
 			this.setVolumeControlStream(AudioManager.STREAM_MUSIC);
 		}
 
 Trace.beginSection("UI Building");
-		if (!isStandalone)
+		if (!isEmbedded)
 		{
 		AlertDialog.Builder builder;
 
@@ -4922,7 +4960,7 @@ Trace.beginSection("UI Building");
 		virtualKeyboardAlert = builder.create();
 		}
 
-		if (!isStandalone) // TODO: maybe this is okay for ASIS
+		if (!isHostedWithoutOwnActivity()) // TODO: maybe this is okay for ASIS
 		{
 			GooglePlayLicensing.GoogleLicensing = new GooglePlayLicensing();
 			GooglePlayLicensing.GoogleLicensing.Init(this, Log);
@@ -4942,7 +4980,7 @@ Trace.beginSection("UI Building");
 		}
 
 		// check for OBB file present if we don't have all the files and don't need to verify
-		if (!isStandalone && !HasAllFiles && !VerifyOBBOnStartUp)
+		if (!isHostedWithoutOwnActivity() && !HasAllFiles && !VerifyOBBOnStartUp)
 		{
 			HasAllFiles = DownloadShim.expansionFilesDelivered(getThisActivity(), VersionCode);
 		}
@@ -4950,7 +4988,7 @@ Trace.beginSection("UI Building");
 		containerFrameLayout = new FrameLayout(activityContext);
 		virtualKeyboardLayout = new LinearLayout(activityContext);
 
-		if (!isStandalone)
+		if (!isHostedWithoutOwnActivity())
 		{
 			//TODO: ASIS need to refactor how MySurfaceView is used since the surface can be external and also can be a TextureView
 
@@ -5223,7 +5261,7 @@ Trace.endSection();
 	public void RequestAndTrackAudioFocus()
 	{
 		// Request audio focus and bind nativeOnAudioFocusChanged to audio focus changes
-		if (!isStandalone && Build.VERSION.SDK_INT >= 26)
+		if (!isHostedWithoutOwnActivity() && Build.VERSION.SDK_INT >= 26)
 		{
 			AudioAttributes audioAttributes = new AudioAttributes.Builder()
 				.setUsage(AudioAttributes.USAGE_GAME)
@@ -5254,7 +5292,7 @@ Trace.endSection();
 
 	public void AbandonAudioFocusRequest()
 	{
-		if (!isStandalone && Build.VERSION.SDK_INT >= 26 && bIsAudioFocusTracked && audioFocusRequest != null)
+		if (!isHostedWithoutOwnActivity() && Build.VERSION.SDK_INT >= 26 && bIsAudioFocusTracked && audioFocusRequest != null)
 		{
 			AudioManager audioManager = (AudioManager)getThisActivity().getSystemService(Context.AUDIO_SERVICE);
 			audioManager.abandonAudioFocusRequest(audioFocusRequest);
@@ -5286,7 +5324,7 @@ Trace.endSection();
 
 	public void restoreTransparentBars()
 	{
-		if(!isStandalone && android.os.Build.VERSION.SDK_INT >= 19) {
+		if(!isHostedWithoutOwnActivity() && android.os.Build.VERSION.SDK_INT >= 19) {
 			try {
 				View decorView = getWindow().getDecorView(); 
 
@@ -5939,7 +5977,7 @@ Trace.endSection();
 
 	public void AndroidThunkJava_KeepScreenOn(boolean Enable)
 	{
-		if (isStandalone)
+		if (isHostedWithoutOwnActivity())
 		{
 			return;
 		}
@@ -5978,7 +6016,7 @@ Trace.endSection();
 
 	private void SetDisableScreenCaptureInternal(boolean bDisable)
 	{
-		if (isStandalone)
+		if (isHostedWithoutOwnActivity())
 		{
 			return;
 		}
@@ -6053,6 +6091,10 @@ Trace.endSection();
 	// Called from event thread in NativeActivity	
 	public void AndroidThunkJava_ShowConsoleWindow(String Formats)
 	{
+		if (consoleAlert == null || consoleInputBox == null)
+		{
+			return;
+		}
 		if (consoleAlert.isShowing() == true)
 		{
 			Log.debug("Console already showing.");
@@ -6067,7 +6109,7 @@ Trace.endSection();
 		{
 			public void run()
 			{
-				if (consoleAlert.isShowing() == false)
+				if (consoleAlert != null && consoleAlert.isShowing() == false)
 				{
 					Log.debug("Console not showing yet");
 					consoleAlert.show(); 
@@ -6080,6 +6122,10 @@ Trace.endSection();
 	// old virtual keyboard show/hide functions input dialog
 	public void AndroidThunkJava_HideVirtualKeyboardInputDialog()
 	{
+		if (virtualKeyboardAlert == null || virtualKeyboardInputBox == null)
+		{
+			return;
+		}
 		if (virtualKeyboardAlert.isShowing() == false)
 		{
 			Log.debug("Virtual keyboard already hidden.");
@@ -6090,7 +6136,7 @@ Trace.endSection();
 		{
 			public void run()
 			{
-				if (virtualKeyboardAlert.isShowing() == true)
+				if (virtualKeyboardAlert != null && virtualKeyboardInputBox != null && virtualKeyboardAlert.isShowing() == true)
 				{
 					Log.debug("Virtual keyboard hiding");
 					virtualKeyboardInputBox.setText(" ");
@@ -6103,6 +6149,10 @@ Trace.endSection();
 
 	public void AndroidThunkJava_ShowVirtualKeyboardInputDialog(int inInputType, String inLabel, String inContents)
 	{
+		if (virtualKeyboardAlert == null || virtualKeyboardInputBox == null)
+		{
+			return;
+		}
 		if (virtualKeyboardAlert.isShowing() == true)
 		{
 			Log.debug("Virtual keyboard already showing.");
@@ -6118,6 +6168,10 @@ Trace.endSection();
 		{
 			public void run()
 			{
+				if (virtualKeyboardAlert == null || virtualKeyboardInputBox == null)
+				{
+					return;
+				}
 				// Set label and starting contents
 				virtualKeyboardAlert.setTitle(uiLabel);
 
@@ -6143,6 +6197,10 @@ Trace.endSection();
 	// new functions to show/hide virtual keyboard
 	public synchronized void AndroidThunkJava_HideVirtualKeyboardInput()
 	{
+		if (virtualKeyboardHandler == null)
+		{
+			return;
+		}
 		//Log.debug("VK: AndroidThunkJava_HideVirtualKeyboardInput");
 
 		//#jira UE-49143 Inconsistent virtual keyboard behavior tapping between controls
@@ -6165,6 +6223,10 @@ Trace.endSection();
 	int virtualKeyboardInputType;
 	public synchronized void AndroidThunkJava_ShowVirtualKeyboardInput(int inInputType, String Label, String Contents)
 	{
+		if (virtualKeyboardHandler == null)
+		{
+			return;
+		}
 		//Log.debug("VK: AndroidThunkJava_ShowVirtualKeyboardInput");
 		virtualKeyboardInputContent = Contents;
 		virtualKeyboardInputType = inInputType;
@@ -6194,6 +6256,10 @@ Trace.endSection();
 	//#jira UE-49139 Tapping in the same text box doesn't make the virtual keyboard disappear
 	public synchronized void processLastVirtualKeyboardCommand()
 	{
+		if (virtualKeyboardLayout == null || newVirtualKeyboardInput == null)
+		{
+			return;
+		}
 		Log.debug("VK: process last command " + lastVirtualKeyboardCommand);
 		switch(lastVirtualKeyboardCommand)	
 		{
@@ -6565,7 +6631,7 @@ Trace.endSection();
 
 	public void AndroidThunkJava_ForceQuit()
 	{
-		if (isStandalone)
+		if (isEmbedded)
 		{
 			return;
 		}
@@ -6576,7 +6642,7 @@ Trace.endSection();
 
 	public void AndroidThunkJava_SetOrientation(int value)
 	{
-		if (isStandalone)
+		if (isEmbedded)
 		{
 			return;
 		}
@@ -6950,7 +7016,7 @@ Trace.endSection();
 
 	public void AndroidThunkJava_ShowProgressDialog(boolean bShow, String message, boolean bHorizontal, int maxValue)
 	{
-		if (isStandalone)
+		if (isHostedWithoutOwnActivity())
 		{
 			return;
 		}
@@ -7717,7 +7783,7 @@ Trace.endSection();
 					final int modeid = modes[i].getModeId();
 					if(currentmodeid != modeid)
 					{
-						if (!isStandalone)
+						if (!isHostedWithoutOwnActivity())
 						{
 							_activity.runOnUiThread(new Runnable()
 							{
@@ -8239,7 +8305,7 @@ Trace.endSection();
 					Log.warn("SustainedPerformanceMode is unsupported on this device.");
 				}
 			}
-			if (!isStandalone)
+			if (!isHostedWithoutOwnActivity())
 			{
 				_activity.runOnUiThread(new Runnable()
 				{
@@ -8516,7 +8582,7 @@ Trace.endSection();
 	//create the virtual keyboard input 
 	private void createVirtualKeyboardInput()
 	{
-		if (isStandalone)
+		if (isHostedWithoutOwnActivity())
 		{
 			return;
 		}

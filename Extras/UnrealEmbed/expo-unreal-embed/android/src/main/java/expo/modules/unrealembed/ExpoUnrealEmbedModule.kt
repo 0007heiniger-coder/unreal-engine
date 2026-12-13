@@ -34,16 +34,16 @@ class ExpoUnrealEmbedModule : Module() {
         view.setExtraCommandLine(cmdLine)
       }
 
-      Prop("paused") { view: ExpoUnrealView, paused: Boolean ->
-        view.setPaused(paused)
+      Prop("paused") { view: ExpoUnrealView, paused: Boolean? ->
+        view.setPaused(paused ?: false)
       }
 
-      Prop("autoTrimOnDetach") { view: ExpoUnrealView, enabled: Boolean ->
-        view.setAutoTrimOnDetach(enabled)
+      Prop("autoTrimOnDetach") { view: ExpoUnrealView, enabled: Boolean? ->
+        view.setAutoTrimOnDetach(enabled ?: true)
       }
 
-      Prop("forwardTouchEvents") { view: ExpoUnrealView, enabled: Boolean ->
-        view.setForwardTouchEvents(enabled)
+      Prop("forwardTouchEvents") { view: ExpoUnrealView, enabled: Boolean? ->
+        view.setForwardTouchEvents(enabled ?: true)
       }
     }
   }

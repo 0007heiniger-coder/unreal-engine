@@ -680,19 +680,29 @@ namespace AndroidVulkan
 						Context.FlushCommands(EVulkanFlushFlags::WaitForSubmission);
 
 						bool bFound = false;
-						TArray<FVulkanViewport*> Viewports = GVulkanRHI->GetViewports();
-						for (FVulkanViewport* Viewport : Viewports)
+						if (GVulkanRHI != nullptr)
 						{
-							if (Viewport->GetWindowHandle() == WindowContext.GetWindowHandle())
+							TArray<FVulkanViewport*> Viewports = GVulkanRHI->GetViewports();
+							for (FVulkanViewport* Viewport : Viewports)
 							{
-								UE_LOGF(LogVulkanRHI, Log, "OnLostWindow: Destroying viewport swapchain (window %p -> null)", WindowContext.GetANativeWindow() );
-								Viewport->DestroySwapchain(nullptr);
-								UE_LOGF(LogVulkanRHI, Log, "OnLostWindow: Destroying viewport swapchain done.");
-								bFound = true;
-								break;
+								if (Viewport->GetWindowHandle() == WindowContext.GetWindowHandle())
+								{
+									UE_LOGF(LogVulkanRHI, Log, "OnLostWindow: Destroying viewport swapchain (window %p -> null)", WindowContext.GetANativeWindow() );
+									Viewport->DestroySwapchain(nullptr);
+									UE_LOGF(LogVulkanRHI, Log, "OnLostWindow: Destroying viewport swapchain done.");
+									bFound = true;
+									break;
+								}
 							}
 						}
-						check(bFound);
+						if (!bFound && FAndroidMisc::IsEmbeddedMode())
+						{
+							UE_LOGF(LogVulkanRHI, Log, "OnLostWindow: Embedded mode - no Vulkan viewport registered yet for window %p, skipping swapchain destroy.", WindowContext.GetANativeWindow());
+						}
+						else
+						{
+							check(bFound);
+						}
 						UE_LOGF(LogVulkanRHI, Log, "OnLostWindow: RHI done");
 					});
 
@@ -738,19 +748,30 @@ namespace AndroidVulkan
 						Context.FlushCommands(EVulkanFlushFlags::WaitForSubmission);
 
 						bool bFound = false;
-						TArray<FVulkanViewport*> Viewports = GVulkanRHI->GetViewports();
-						for (FVulkanViewport* Viewport : Viewports)
+						if (GVulkanRHI != nullptr)
 						{
-							if (Viewport->GetWindowHandle() == WindowContext.GetWindowHandle())
+							TArray<FVulkanViewport*> Viewports = GVulkanRHI->GetViewports();
+							for (FVulkanViewport* Viewport : Viewports)
 							{
-								UE_LOGF(LogVulkanRHI, Log, "OnFoundWindow: RHI RecreateSwapchain (window %p)", WindowContext.GetANativeWindow());
-								Viewport->RecreateSwapchain(Context, WindowContext);
-								UE_LOGF(LogVulkanRHI, Log, "OnFoundWindow: RHI RecreateSwapchain done (window %p)", WindowContext.GetANativeWindow());
-								bFound = true;
-								break;
+								if (Viewport->GetWindowHandle() == WindowContext.GetWindowHandle())
+								{
+									UE_LOGF(LogVulkanRHI, Log, "OnFoundWindow: RHI RecreateSwapchain (window %p)", WindowContext.GetANativeWindow());
+									Viewport->RecreateSwapchain(Context, WindowContext);
+									UE_LOGF(LogVulkanRHI, Log, "OnFoundWindow: RHI RecreateSwapchain done (window %p)", WindowContext.GetANativeWindow());
+									bFound = true;
+									break;
+								}
 							}
 						}
-						check(bFound);
+						if (!bFound && FAndroidMisc::IsEmbeddedMode())
+						{
+							UE_LOGF(LogVulkanRHI, Log, "OnFoundWindow: Embedded mode - no Vulkan viewport registered yet for window %p, clearing wait flag.", WindowContext.GetANativeWindow());
+							AndroidVulkan::bWaitingForWindowCreated.store(false);
+						}
+						else
+						{
+							check(bFound);
+						}
 						UE_LOGF(LogVulkanRHI, Log, "OnFoundWindow: RHI done");
 					});
 				// Swapchain creation pushes some commands - flush the command buffers now to begin with a fresh state
@@ -2126,7 +2147,7 @@ VkPipelineCache FVulkanAndroidPlatform::PrecompilePSO(
 void FAndroidVulkanFramePacer::Init()
 {
 #if USE_ANDROID_VULKAN_SWAPPY
-	if (FAndroidPlatformRHIFramePacer::CVarUseSwappyForFramePacing.GetValueOnAnyThread() != 0)
+	if (FAndroidPlatformRHIFramePacer::CVarUseSwappyForFramePacing.GetValueOnAnyThread() != 0 && !FAndroidMisc::IsEmbeddedMode())
 	{
 		FVulkanAndroidPlatform::bSwappyEnabledAtRHIInit = true;
 		extern void LoadSwappy();

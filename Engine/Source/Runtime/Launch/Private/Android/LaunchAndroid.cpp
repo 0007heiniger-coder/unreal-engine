@@ -18,9 +18,13 @@
 #include <android/asset_manager_jni.h>
 #include <android/native_window_jni.h>
 #include <android/log.h>
+#include <errno.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include <atomic>
+#if WITH_ENGINE
 #include "UnrealEmbedModule.h"
+#endif
 #include <cpu-features.h>
 #include <android_native_app_glue.h>
 #include <cstdio>
@@ -218,6 +222,14 @@ extern int GSurfaceViewWidth;
 extern int GSurfaceViewHeight;
 
 static FString GEmbedCommandLineAppend;
+
+namespace UnrealEmbedAndroid
+{
+	static void NotifyEventLooperReady(bool bReady);
+	static void OnEngineExiting();
+	static int32 GetLogicalViewWidth();
+	static int32 GetLogicalViewHeight();
+}
 
 static bool bDidCompleteEngineInit = false;
 
@@ -835,6 +847,11 @@ int32 AndroidMain(struct android_app* state)
 
 	UE_LOGF(LogAndroid, Log, "Exiting");
 
+	if (FAndroidMisc::IsEmbeddedMode())
+	{
+		UnrealEmbedAndroid::OnEngineExiting();
+	}
+
 	if (GAndroidTerminateOnExit && !FParse::Param(FCommandLine::Get(), TEXT("ProperShutdown")))
 	{
 		UE_LOGF(LogAndroid, Log, "Terminating process (skip shutdown)");
@@ -989,9 +1006,14 @@ static void* AndroidEventThreadWorker( void* param )
 	STANDALONE_DEBUG_LOGf(LogAndroid, TEXT("AndroidEventThreadWorker(started), EventThreadID=%d"), EventThreadID);
 
 	ALooper* looper = ALooper_prepare(ALOOPER_PREPARE_ALLOW_NON_CALLBACKS);
-	ALooper_addFd(looper, state->msgread, LOOPER_ID_MAIN, ALOOPER_EVENT_INPUT, NULL,
-		&state->cmdPollSource);
+	const int AddFdResult = (looper != nullptr)
+		? ALooper_addFd(looper, state->msgread, LOOPER_ID_MAIN, ALOOPER_EVENT_INPUT, NULL, &state->cmdPollSource)
+		: -1;
 	state->looper = looper;
+	if (FAndroidMisc::IsEmbeddedMode())
+	{
+		UnrealEmbedAndroid::NotifyEventLooperReady(looper != nullptr && AddFdResult == 1);
+	}
 
 	FPlatformMisc::LowLevelOutputDebugString(TEXT("Prepared looper for event thread"));
 
@@ -1028,6 +1050,11 @@ static void* AndroidEventThreadWorker( void* param )
 
 	UE_LOGF(LogAndroid, Log, "AndroidEventThreadWorker->Exiting");
 	STANDALONE_DEBUG_LOGf(LogAndroid, TEXT("Exiting AndroidEventThreadWorker"));
+
+	if (FAndroidMisc::IsEmbeddedMode())
+	{
+		UnrealEmbedAndroid::OnEngineExiting();
+	}
 
 	return NULL;
 }
@@ -1486,7 +1513,23 @@ FAppEventData::FAppEventData(ANativeWindow* WindowIn)
 	}
 
 	//check(WindowIn);
-	if (GAndroidWindowOverride != nullptr )
+	if (FAndroidMisc::IsEmbeddedMode())
+	{
+		// Keep logical host view dimensions separate from scaled GLES buffer dimensions set via ANativeWindow_setBuffersGeometry().
+		const int32 LogicalW = UnrealEmbedAndroid::GetLogicalViewWidth();
+		const int32 LogicalH = UnrealEmbedAndroid::GetLogicalViewHeight();
+		if (LogicalW > 0 && LogicalH > 0)
+		{
+			GSurfaceViewWidth = WindowWidth = LogicalW;
+			GSurfaceViewHeight = WindowHeight = LogicalH;
+		}
+		else
+		{
+			WindowWidth = ANativeWindow_getWidth(WindowIn);
+			WindowHeight = ANativeWindow_getHeight(WindowIn);
+		}
+	}
+	else if (GAndroidWindowOverride != nullptr )
 	{
 		GSurfaceViewWidth = WindowWidth = ANativeWindow_getWidth((ANativeWindow*)GAndroidWindowOverride);
 		GSurfaceViewHeight = WindowHeight = ANativeWindow_getHeight((ANativeWindow*)GAndroidWindowOverride);
@@ -2408,118 +2451,402 @@ void JNICALL UE::Jni::Asis::FAsisGameActivity::nativeAppCommand(JNIEnv* jenv, jc
 // -----------------------------------------------------------------------------
 namespace UnrealEmbedAndroid
 {
+	static constexpr int32_t EMBED_CMD_TOUCH = 1001;
+	static constexpr int32 MaxUnrealTouchSlots = 10; // EKeys::NUM_TOUCH_KEYS (Touch1..Touch10)
+
 	struct FEmbedEventCommand
 	{
-		int32_t Cmd;
-		ANativeWindow* Window;
-		int32_t Width;
-		int32_t Height;
-		FEvent* CompletionEvent;
+		int32_t Cmd = -1;
+		ANativeWindow* Window = nullptr;
+		int32_t Width = 0;
+		int32_t Height = 0;
+		int32_t PointerId = 0;
+		int32_t TouchAction = 0;
+		float NormX = 0.0f;
+		float NormY = 0.0f;
+		TSharedPtr<FEvent, ESPMode::ThreadSafe> CompletionEvent;
 	};
 
 	static struct android_app GEmbedAndroidApp = {};
 	static pthread_t GEmbedMainThread = 0;
+	static FCriticalSection GEmbedStartLock;
+	static FCriticalSection GEmbedCmdQueueLock;
+	static TArray<FEmbedEventCommand> GEmbedCmdQueue;
 	static std::atomic<bool> GEmbedStarted{ false };
 	static std::atomic<bool> GEmbedPipeReady{ false };
+	static std::atomic<bool> GEmbedEventLooperReady{ false };
+	static std::atomic<bool> GEmbedEventLooperFailed{ false };
+	static std::atomic<int32> GEmbedViewWidth{ 0 };
+	static std::atomic<int32> GEmbedViewHeight{ 0 };
+	static std::atomic<bool> GEmbedHasSurface{ false };
+	static std::atomic<bool> GEmbedHostResumed{ false };
+	static std::atomic<bool> GEmbedExplicitPaused{ false };
 	static jclass GEmbedHostClass = nullptr;
 	static jmethodID GEmbedOnMessageMethod = nullptr;
 	static jmethodID GEmbedOnReadyMethod = nullptr;
+	static jmethodID GEmbedOnNativePauseRequestedMethod = nullptr;
+	static jmethodID GEmbedOnExitedMethod = nullptr;
 
-	static bool WriteCommandToPipe(const FEmbedEventCommand& Cmd)
+	// EventWorker-only Android pointer ID -> Unreal touch slot table (0..9)
+	static int32 GEmbedTouchSlotPointerIds[MaxUnrealTouchSlots] = { -1, -1, -1, -1, -1, -1, -1, -1, -1, -1 };
+	static FVector2D GEmbedTouchSlotLastPos[MaxUnrealTouchSlots];
+
+	static void NotifyEventLooperReady(bool bReady)
 	{
-		if (!GEmbedPipeReady.load(std::memory_order_acquire) || GEmbedAndroidApp.msgwrite <= 0)
+		if (bReady)
+		{
+			GEmbedEventLooperReady.store(true, std::memory_order_release);
+		}
+		else
+		{
+			GEmbedEventLooperFailed.store(true, std::memory_order_release);
+		}
+	}
+
+	static int32 GetLogicalViewWidth()
+	{
+		return GEmbedViewWidth.load(std::memory_order_acquire);
+	}
+
+	static int32 GetLogicalViewHeight()
+	{
+		return GEmbedViewHeight.load(std::memory_order_acquire);
+	}
+
+	static void WriteWakeupByte(int Fd)
+	{
+		if (Fd < 0)
+		{
+			return;
+		}
+		const uint8 WakeByte = 1;
+		for (;;)
+		{
+			const ssize_t Written = write(Fd, &WakeByte, sizeof(WakeByte));
+			if (Written >= 0)
+			{
+				break;
+			}
+			if (errno == EINTR)
+			{
+				continue;
+			}
+			// EAGAIN/EWOULDBLOCK means the non-blocking pipe already has unread wakeup bytes queued.
+			break;
+		}
+	}
+
+	static void DrainWakeupPipe(int Fd)
+	{
+		if (Fd < 0)
+		{
+			return;
+		}
+		uint8 Buffer[64];
+		for (;;)
+		{
+			const ssize_t ReadBytes = read(Fd, Buffer, sizeof(Buffer));
+			if (ReadBytes > 0)
+			{
+				continue;
+			}
+			if (ReadBytes < 0 && errno == EINTR)
+			{
+				continue;
+			}
+			break;
+		}
+	}
+
+	static bool EnqueueCommand(FEmbedEventCommand&& Cmd)
+	{
+		FScopeLock Lock(&GEmbedCmdQueueLock);
+		if (!GEmbedPipeReady.load(std::memory_order_acquire) || GEmbedAndroidApp.msgwrite < 0)
 		{
 			return false;
 		}
-		const ssize_t Written = write(GEmbedAndroidApp.msgwrite, &Cmd, sizeof(Cmd));
-		return Written == static_cast<ssize_t>(sizeof(Cmd));
+		if (Cmd.Cmd == EMBED_CMD_TOUCH && Cmd.TouchAction == 1)
+		{
+			// Bound queued TouchMoved samples so rapid move bursts cannot grow the queue unboundedly.
+			int32 PendingMoves = 0;
+			for (const FEmbedEventCommand& Existing : GEmbedCmdQueue)
+			{
+				if (Existing.Cmd == EMBED_CMD_TOUCH && Existing.TouchAction == 1)
+				{
+					++PendingMoves;
+				}
+			}
+			if (PendingMoves >= 64)
+			{
+				return true;
+			}
+		}
+		GEmbedCmdQueue.Add(MoveTemp(Cmd));
+		WriteWakeupByte(GEmbedAndroidApp.msgwrite);
+		return true;
+	}
+
+	static int32 AcquireOrFindTouchSlot_EventThread(int32 PointerId, TouchType Type)
+	{
+		for (int32 Slot = 0; Slot < MaxUnrealTouchSlots; ++Slot)
+		{
+			if (GEmbedTouchSlotPointerIds[Slot] == PointerId)
+			{
+				return Slot;
+			}
+		}
+		if (Type == TouchBegan)
+		{
+			for (int32 Slot = 0; Slot < MaxUnrealTouchSlots; ++Slot)
+			{
+				if (GEmbedTouchSlotPointerIds[Slot] == -1)
+				{
+					GEmbedTouchSlotPointerIds[Slot] = PointerId;
+					return Slot;
+				}
+			}
+		}
+		return INDEX_NONE;
+	}
+
+	static void ReleaseTouchSlot_EventThread(int32 Slot)
+	{
+		if (Slot >= 0 && Slot < MaxUnrealTouchSlots)
+		{
+			GEmbedTouchSlotPointerIds[Slot] = -1;
+		}
+	}
+
+	static void CancelAllActiveTouches_EventThread()
+	{
+		TArray<TouchInput> CancelTouches;
+		for (int32 Slot = 0; Slot < MaxUnrealTouchSlots; ++Slot)
+		{
+			if (GEmbedTouchSlotPointerIds[Slot] != -1)
+			{
+				TouchInput TouchMessage;
+				TouchMessage.DeviceId = 0;
+				TouchMessage.Handle = Slot;
+				TouchMessage.Type = TouchEnded;
+				TouchMessage.Position = GEmbedTouchSlotLastPos[Slot];
+				TouchMessage.LastPosition = GEmbedTouchSlotLastPos[Slot];
+				CancelTouches.Add(TouchMessage);
+				GEmbedTouchSlotPointerIds[Slot] = -1;
+			}
+		}
+		if (CancelTouches.Num() > 0)
+		{
+			FAndroidInputInterface::QueueTouchInput(CancelTouches);
+		}
+	}
+
+	static void OnEngineExiting()
+	{
+		const bool bWasPipeReady = GEmbedPipeReady.exchange(false, std::memory_order_acq_rel);
+		TArray<FEmbedEventCommand> Leftover;
+		int WakeFd = -1;
+		{
+			FScopeLock Lock(&GEmbedCmdQueueLock);
+			Leftover = MoveTemp(GEmbedCmdQueue);
+			GEmbedCmdQueue.Reset();
+			WakeFd = GEmbedAndroidApp.msgwrite;
+		}
+		if (WakeFd >= 0)
+		{
+			WriteWakeupByte(WakeFd);
+		}
+		for (FEmbedEventCommand& Msg : Leftover)
+		{
+			if (Msg.Window != nullptr)
+			{
+				ANativeWindow_release(Msg.Window);
+				Msg.Window = nullptr;
+			}
+			if (Msg.CompletionEvent.IsValid())
+			{
+				Msg.CompletionEvent->Trigger();
+			}
+		}
+		GEmbedHasSurface.store(false, std::memory_order_release);
+		GEmbedHostResumed.store(false, std::memory_order_release);
+		if (bWasPipeReady && GEmbedHostClass != nullptr && GEmbedOnExitedMethod != nullptr)
+		{
+			if (JNIEnv* Env = AndroidJavaEnv::GetJavaEnv())
+			{
+				Env->CallStaticVoidMethod(GEmbedHostClass, GEmbedOnExitedMethod);
+				if (Env->ExceptionCheck())
+				{
+					Env->ExceptionClear();
+				}
+			}
+		}
 	}
 
 	static void EmbedProcessCmd(struct android_app* App, struct android_poll_source* Source)
 	{
-		FEmbedEventCommand Msg = {};
-		uint8* Dst = reinterpret_cast<uint8*>(&Msg);
-		size_t Remaining = sizeof(Msg);
-		while (Remaining > 0)
+		DrainWakeupPipe(App->msgread);
+
+		TArray<FEmbedEventCommand> Pending;
 		{
-			const ssize_t ReadBytes = read(App->msgread, Dst, Remaining);
-			if (ReadBytes <= 0)
+			FScopeLock Lock(&GEmbedCmdQueueLock);
+			if (GEmbedCmdQueue.IsEmpty())
 			{
 				return;
 			}
-			Dst += ReadBytes;
-			Remaining -= static_cast<size_t>(ReadBytes);
+			Pending = MoveTemp(GEmbedCmdQueue);
+			GEmbedCmdQueue.Reset();
 		}
 
-		switch (Msg.Cmd)
+		for (FEmbedEventCommand& Msg : Pending)
 		{
-		case APP_CMD_INIT_WINDOW:
-		{
-			if (App->window != nullptr && App->window != Msg.Window)
+			switch (Msg.Cmd)
 			{
-				OnAppCommandCB(App, APP_CMD_TERM_WINDOW);
-				ANativeWindow_release(App->window);
-				App->window = nullptr;
-				App->pendingWindow = nullptr;
-			}
-			App->window = Msg.Window;
-			App->pendingWindow = Msg.Window;
-			if (Msg.Width > 0 && Msg.Height > 0)
+			case APP_CMD_INIT_WINDOW:
 			{
-				GSurfaceViewWidth = Msg.Width;
-				GSurfaceViewHeight = Msg.Height;
-			}
-			if (App->window != nullptr)
-			{
-				OnAppCommandCB(App, APP_CMD_INIT_WINDOW);
-				if (bIsResumed)
+				if (App->window != nullptr && App->window == Msg.Window)
 				{
-					bHasFocus = true;
-					OnAppCommandCB(App, APP_CMD_GAINED_FOCUS);
+					// Duplicate INIT_WINDOW for the same ANativeWindow*: release the extra reference
+					// acquired by ANativeWindow_fromSurface() and treat dimension updates as a resize.
+					if (Msg.Window != nullptr)
+					{
+						ANativeWindow_release(Msg.Window);
+						Msg.Window = nullptr;
+					}
+					if (Msg.Width > 0 && Msg.Height > 0 &&
+						(Msg.Width != GEmbedViewWidth.load(std::memory_order_relaxed) || Msg.Height != GEmbedViewHeight.load(std::memory_order_relaxed)))
+					{
+						GEmbedViewWidth.store(Msg.Width, std::memory_order_release);
+						GEmbedViewHeight.store(Msg.Height, std::memory_order_release);
+						GSurfaceViewWidth = Msg.Width;
+						GSurfaceViewHeight = Msg.Height;
+						FAndroidWindow::InvalidateCachedScreenRect();
+						OnAppCommandCB(App, APP_CMD_WINDOW_RESIZED);
+					}
+					break;
 				}
-			}
-			break;
-		}
-		case APP_CMD_WINDOW_RESIZED:
-		{
-			if (App->window != nullptr)
-			{
+				if (App->window != nullptr && App->window != Msg.Window)
+				{
+					CancelAllActiveTouches_EventThread();
+					OnAppCommandCB(App, APP_CMD_TERM_WINDOW);
+					ANativeWindow_release(App->window);
+					App->window = nullptr;
+					App->pendingWindow = nullptr;
+				}
+				App->window = Msg.Window;
+				App->pendingWindow = Msg.Window;
+				GEmbedHasSurface.store(App->window != nullptr, std::memory_order_release);
 				if (Msg.Width > 0 && Msg.Height > 0)
 				{
+					GEmbedViewWidth.store(Msg.Width, std::memory_order_release);
+					GEmbedViewHeight.store(Msg.Height, std::memory_order_release);
 					GSurfaceViewWidth = Msg.Width;
 					GSurfaceViewHeight = Msg.Height;
+					FAndroidWindow::InvalidateCachedScreenRect();
 				}
-				OnAppCommandCB(App, APP_CMD_WINDOW_RESIZED);
+				if (App->window != nullptr)
+				{
+					OnAppCommandCB(App, APP_CMD_INIT_WINDOW);
+					if (bIsResumed)
+					{
+						bHasFocus = true;
+						OnAppCommandCB(App, APP_CMD_GAINED_FOCUS);
+					}
+				}
+				break;
 			}
-			break;
-		}
-		case APP_CMD_TERM_WINDOW:
-		{
-			if (App->window != nullptr)
+			case APP_CMD_WINDOW_RESIZED:
 			{
-				OnAppCommandCB(App, APP_CMD_TERM_WINDOW);
-				ANativeWindow_release(App->window);
-				App->window = nullptr;
-				App->pendingWindow = nullptr;
+				if (App->window != nullptr)
+				{
+					if (Msg.Width > 0 && Msg.Height > 0)
+					{
+						GEmbedViewWidth.store(Msg.Width, std::memory_order_release);
+						GEmbedViewHeight.store(Msg.Height, std::memory_order_release);
+						GSurfaceViewWidth = Msg.Width;
+						GSurfaceViewHeight = Msg.Height;
+						FAndroidWindow::InvalidateCachedScreenRect();
+					}
+					OnAppCommandCB(App, APP_CMD_WINDOW_RESIZED);
+				}
+				break;
 			}
-			break;
-		}
-		case APP_CMD_GAINED_FOCUS:
-			bHasFocus = true;
-			OnAppCommandCB(App, APP_CMD_GAINED_FOCUS);
-			break;
-		case APP_CMD_LOST_FOCUS:
-			bHasFocus = false;
-			OnAppCommandCB(App, APP_CMD_LOST_FOCUS);
-			break;
-		default:
-			OnAppCommandCB(App, Msg.Cmd);
-			break;
-		}
+			case APP_CMD_TERM_WINDOW:
+			{
+				CancelAllActiveTouches_EventThread();
+				GEmbedHasSurface.store(false, std::memory_order_release);
+				if (App->window != nullptr)
+				{
+					OnAppCommandCB(App, APP_CMD_TERM_WINDOW);
+					ANativeWindow_release(App->window);
+					App->window = nullptr;
+					App->pendingWindow = nullptr;
+				}
+				break;
+			}
+			case APP_CMD_PAUSE:
+				CancelAllActiveTouches_EventThread();
+				OnAppCommandCB(App, APP_CMD_PAUSE);
+				break;
+			case APP_CMD_GAINED_FOCUS:
+				bHasFocus = true;
+				OnAppCommandCB(App, APP_CMD_GAINED_FOCUS);
+				break;
+			case APP_CMD_LOST_FOCUS:
+				bHasFocus = false;
+				OnAppCommandCB(App, APP_CMD_LOST_FOCUS);
+				break;
+			case EMBED_CMD_TOUCH:
+			{
+				if (!GAndroidGPUInfoReady || App->window == nullptr || FAndroidWindow::GetHardwareWindow_EventThread() == nullptr)
+				{
+					break;
+				}
+				TouchType Type = TouchMoved;
+				switch (Msg.TouchAction)
+				{
+				case 0: Type = TouchBegan; break;
+				case 1: Type = TouchMoved; break;
+				case 2: Type = TouchEnded; break;
+				case 3: Type = TouchEnded; break;
+				default: Type = TouchMoved; break;
+				}
+				const int32 Slot = AcquireOrFindTouchSlot_EventThread(Msg.PointerId, Type);
+				if (Slot == INDEX_NONE)
+				{
+					break;
+				}
+				// Safe: we are on AndroidEventThreadWorker and GAndroidGPUInfoReady + event-thread window are valid.
+				const FPlatformRect ScreenRect = FAndroidWindow::GetScreenRect(true);
+				const float ScaledX = Msg.NormX * FMath::Max(1.0f, static_cast<float>(ScreenRect.Right - 1));
+				const float ScaledY = Msg.NormY * FMath::Max(1.0f, static_cast<float>(ScreenRect.Bottom - 1));
+				const FVector2D Pos(ScaledX, ScaledY);
+				GEmbedTouchSlotLastPos[Slot] = Pos;
 
-		if (Msg.CompletionEvent != nullptr)
-		{
-			Msg.CompletionEvent->Trigger();
+				TArray<TouchInput> TouchesArray;
+				TouchInput TouchMessage;
+				TouchMessage.DeviceId = 0;
+				TouchMessage.Handle = Slot;
+				TouchMessage.Type = Type;
+				TouchMessage.Position = Pos;
+				TouchMessage.LastPosition = Pos;
+				TouchesArray.Add(TouchMessage);
+				FAndroidInputInterface::QueueTouchInput(TouchesArray);
+
+				if (Type == TouchEnded)
+				{
+					ReleaseTouchSlot_EventThread(Slot);
+				}
+				break;
+			}
+			default:
+				OnAppCommandCB(App, Msg.Cmd);
+				break;
+			}
+
+			if (Msg.CompletionEvent.IsValid())
+			{
+				Msg.CompletionEvent->Trigger();
+			}
 		}
 	}
 
@@ -2564,25 +2891,69 @@ namespace UnrealEmbedAndroid
 		}
 	}
 
-	static void JNICALL NativeStartEngine(JNIEnv* Env, jclass Clazz, jobject HostActivity, jstring ExtraCommandLine)
+	static bool NotifyJavaNativePauseRequested(bool bPaused)
 	{
+		if (GEmbedHostClass == nullptr || GEmbedOnNativePauseRequestedMethod == nullptr)
+		{
+			return false;
+		}
+		JNIEnv* Env = AndroidJavaEnv::GetJavaEnv();
+		if (!Env)
+		{
+			return false;
+		}
+		Env->CallStaticVoidMethod(GEmbedHostClass, GEmbedOnNativePauseRequestedMethod, bPaused ? JNI_TRUE : JNI_FALSE);
+		if (Env->ExceptionCheck())
+		{
+			Env->ExceptionDescribe();
+			Env->ExceptionClear();
+			return false;
+		}
+		return true;
+	}
+
+	static jboolean JNICALL NativeStartEngine(JNIEnv* Env, jclass Clazz, jobject HostActivity, jstring ExtraCommandLine)
+	{
+		FScopeLock StartLock(&GEmbedStartLock);
 		if (HostActivity != nullptr)
 		{
 			AndroidJavaEnv::SetHostActivityThis(HostActivity);
 		}
 
-		if (GEmbedStarted.exchange(true, std::memory_order_acq_rel))
+		if (GEmbedStarted.load(std::memory_order_acquire))
 		{
-			return;
+			return JNI_TRUE;
 		}
-
-		FAndroidMisc::SetEmbeddedMode(true);
-		FUnrealEmbedBridge::SetEmbeddedMode(true);
 
 		if (ExtraCommandLine != nullptr)
 		{
 			GEmbedCommandLineAppend = FJavaHelper::FStringFromParam(Env, ExtraCommandLine);
 		}
+
+		int PipeFds[2] = { -1, -1 };
+		if (pipe(PipeFds) != 0)
+		{
+			__android_log_print(ANDROID_LOG_ERROR, "UE_EMBED", "Failed to create embedded EventWorker pipe (errno=%d)", errno);
+			return JNI_FALSE;
+		}
+
+		for (int i = 0; i < 2; ++i)
+		{
+			const int Flags = fcntl(PipeFds[i], F_GETFL, 0);
+			if (Flags >= 0)
+			{
+				fcntl(PipeFds[i], F_SETFL, Flags | O_NONBLOCK);
+			}
+			const int FdFlags = fcntl(PipeFds[i], F_GETFD, 0);
+			if (FdFlags >= 0)
+			{
+				fcntl(PipeFds[i], F_SETFD, FdFlags | FD_CLOEXEC);
+			}
+		}
+
+		FAndroidMisc::SetEmbeddedMode(true);
+#if WITH_ENGINE
+		FUnrealEmbedBridge::SetEmbeddedMode(true);
 
 		FUnrealEmbedBridge::RegisterHostMessageSender([](const FString& Target, const FString& Method, const FString& Payload)
 		{
@@ -2594,16 +2965,26 @@ namespace UnrealEmbedAndroid
 		});
 		FUnrealEmbedBridge::RegisterPlatformPauseHandler([](bool bPaused)
 		{
-			FEmbedEventCommand Cmd = { bPaused ? APP_CMD_PAUSE : APP_CMD_RESUME, nullptr, 0, 0, nullptr };
-			WriteCommandToPipe(Cmd);
+			GEmbedExplicitPaused.store(bPaused, std::memory_order_release);
+			// Route through Java UnrealEmbedHost so hostResumed + activeView + explicitPaused remain the single source of truth.
+			if (NotifyJavaNativePauseRequested(bPaused))
+			{
+				return;
+			}
+			if (bPaused)
+			{
+				FEmbedEventCommand Cmd;
+				Cmd.Cmd = APP_CMD_PAUSE;
+				EnqueueCommand(MoveTemp(Cmd));
+			}
+			else if (GEmbedHostResumed.load(std::memory_order_acquire) && GEmbedHasSurface.load(std::memory_order_acquire))
+			{
+				FEmbedEventCommand Cmd;
+				Cmd.Cmd = APP_CMD_RESUME;
+				EnqueueCommand(MoveTemp(Cmd));
+			}
 		});
-
-		int PipeFds[2] = { -1, -1 };
-		if (pipe(PipeFds) != 0)
-		{
-			__android_log_print(ANDROID_LOG_ERROR, "UE_EMBED", "Failed to create embedded EventWorker pipe");
-			return;
-		}
+#endif
 
 		FMemory::Memzero(&GEmbedAndroidApp, sizeof(GEmbedAndroidApp));
 		GEmbedAndroidApp.activity = nullptr;
@@ -2613,6 +2994,8 @@ namespace UnrealEmbedAndroid
 		GEmbedAndroidApp.cmdPollSource.app = &GEmbedAndroidApp;
 		GEmbedAndroidApp.cmdPollSource.process = &EmbedProcessCmd;
 
+		GEmbedEventLooperReady.store(false, std::memory_order_release);
+		GEmbedEventLooperFailed.store(false, std::memory_order_release);
 		GNativeAndroidApp = &GEmbedAndroidApp;
 		GResumeMainInit = true;
 		GEmbedPipeReady.store(true, std::memory_order_release);
@@ -2620,22 +3003,61 @@ namespace UnrealEmbedAndroid
 		pthread_attr_t EventAttr;
 		pthread_attr_init(&EventAttr);
 		pthread_attr_setdetachstate(&EventAttr, PTHREAD_CREATE_DETACHED);
-		pthread_create(&G_AndroidEventThread, &EventAttr, AndroidEventThreadWorker, &GEmbedAndroidApp);
+		const int EventThreadRc = pthread_create(&G_AndroidEventThread, &EventAttr, AndroidEventThreadWorker, &GEmbedAndroidApp);
 		pthread_attr_destroy(&EventAttr);
+		if (EventThreadRc != 0)
+		{
+			__android_log_print(ANDROID_LOG_ERROR, "UE_EMBED", "Failed to spawn EventWorker thread (rc=%d)", EventThreadRc);
+			GEmbedPipeReady.store(false, std::memory_order_release);
+			GNativeAndroidApp = nullptr;
+			GEmbedAndroidApp.msgread = -1;
+			GEmbedAndroidApp.msgwrite = -1;
+			close(PipeFds[0]);
+			close(PipeFds[1]);
+			FAndroidMisc::SetEmbeddedMode(false);
+#if WITH_ENGINE
+			FUnrealEmbedBridge::SetEmbeddedMode(false);
+#endif
+			return JNI_FALSE;
+		}
 
-		// Wait briefly for EventWorker to initialize EventThreadID and ALooper
-		for (int32 WaitIter = 0; WaitIter < 200 && EventThreadID == 0; ++WaitIter)
+		// Wait briefly for EventWorker to initialize EventThreadID and register msgread with ALooper.
+		for (int32 WaitIter = 0; WaitIter < 200 && !GEmbedEventLooperReady.load(std::memory_order_acquire) && !GEmbedEventLooperFailed.load(std::memory_order_acquire); ++WaitIter)
 		{
 			FPlatformProcess::Sleep(0.005f);
+		}
+		if (GEmbedEventLooperFailed.load(std::memory_order_acquire))
+		{
+			__android_log_print(ANDROID_LOG_ERROR, "UE_EMBED", "EventWorker failed to initialize ALooper");
+			RequestEngineExit(TEXT("UnrealEmbed EventWorker ALooper init failed"));
+			OnEngineExiting();
+			FAndroidMisc::SetEmbeddedMode(false);
+#if WITH_ENGINE
+			FUnrealEmbedBridge::SetEmbeddedMode(false);
+#endif
+			return JNI_FALSE;
 		}
 
 		pthread_attr_t MainAttr;
 		pthread_attr_init(&MainAttr);
 		pthread_attr_setdetachstate(&MainAttr, PTHREAD_CREATE_DETACHED);
-		pthread_create(&GEmbedMainThread, &MainAttr, AndroidMain, &GEmbedAndroidApp);
+		const int MainThreadRc = pthread_create(&GEmbedMainThread, &MainAttr, AndroidMain, &GEmbedAndroidApp);
 		pthread_attr_destroy(&MainAttr);
+		if (MainThreadRc != 0)
+		{
+			__android_log_print(ANDROID_LOG_ERROR, "UE_EMBED", "Failed to spawn AndroidMain thread (rc=%d)", MainThreadRc);
+			RequestEngineExit(TEXT("UnrealEmbed AndroidMain pthread_create failed"));
+			OnEngineExiting();
+			FAndroidMisc::SetEmbeddedMode(false);
+#if WITH_ENGINE
+			FUnrealEmbedBridge::SetEmbeddedMode(false);
+#endif
+			return JNI_FALSE;
+		}
 
+		GEmbedStarted.store(true, std::memory_order_release);
 		__android_log_print(ANDROID_LOG_INFO, "UE_EMBED", "UnrealEmbedHost started EventWorker (tid=%u) and AndroidMain", EventThreadID);
+		return JNI_TRUE;
 	}
 
 	static void JNICALL NativeUpdateHostActivity(JNIEnv* Env, jclass Clazz, jobject HostActivity)
@@ -2654,8 +3076,12 @@ namespace UnrealEmbedAndroid
 		{
 			return;
 		}
-		FEmbedEventCommand Cmd = { APP_CMD_INIT_WINDOW, NativeWindow, Width, Height, nullptr };
-		if (!WriteCommandToPipe(Cmd))
+		FEmbedEventCommand Cmd;
+		Cmd.Cmd = APP_CMD_INIT_WINDOW;
+		Cmd.Window = NativeWindow;
+		Cmd.Width = Width;
+		Cmd.Height = Height;
+		if (!EnqueueCommand(MoveTemp(Cmd)))
 		{
 			ANativeWindow_release(NativeWindow);
 		}
@@ -2663,8 +3089,11 @@ namespace UnrealEmbedAndroid
 
 	static void JNICALL NativeOnSurfaceChanged(JNIEnv* Env, jclass Clazz, jint Width, jint Height)
 	{
-		FEmbedEventCommand Cmd = { APP_CMD_WINDOW_RESIZED, nullptr, Width, Height, nullptr };
-		WriteCommandToPipe(Cmd);
+		FEmbedEventCommand Cmd;
+		Cmd.Cmd = APP_CMD_WINDOW_RESIZED;
+		Cmd.Width = Width;
+		Cmd.Height = Height;
+		EnqueueCommand(MoveTemp(Cmd));
 	}
 
 	static void JNICALL NativeOnSurfaceDestroyed(JNIEnv* Env, jclass Clazz)
@@ -2673,13 +3102,25 @@ namespace UnrealEmbedAndroid
 		{
 			return;
 		}
-		FEvent* DoneEvent = FPlatformProcess::GetSynchEventFromPool(true);
-		FEmbedEventCommand Cmd = { APP_CMD_TERM_WINDOW, nullptr, 0, 0, DoneEvent };
-		if (WriteCommandToPipe(Cmd))
+		TSharedPtr<FEvent, ESPMode::ThreadSafe> DoneEvent = MakeShareable(
+			FPlatformProcess::GetSynchEventFromPool(true),
+			[](FEvent* EventToReturn)
+			{
+				if (EventToReturn != nullptr)
+				{
+					FPlatformProcess::ReturnSynchEventToPool(EventToReturn);
+				}
+			});
+		FEmbedEventCommand Cmd;
+		Cmd.Cmd = APP_CMD_TERM_WINDOW;
+		Cmd.CompletionEvent = DoneEvent;
+		if (EnqueueCommand(MoveTemp(Cmd)))
 		{
-			DoneEvent->Wait(3000);
+			if (!DoneEvent->Wait(3000))
+			{
+				__android_log_print(ANDROID_LOG_WARN, "UE_EMBED", "NativeOnSurfaceDestroyed timed out waiting for EventWorker");
+			}
 		}
-		FPlatformProcess::ReturnSynchEventToPool(DoneEvent);
 	}
 
 	static void JNICALL NativeOnHostLifecycle(JNIEnv* Env, jclass Clazz, jint LifecycleCmd)
@@ -2688,9 +3129,18 @@ namespace UnrealEmbedAndroid
 		switch (LifecycleCmd)
 		{
 		case 0: AppCmd = APP_CMD_START; break;
-		case 1: AppCmd = APP_CMD_RESUME; break;
-		case 2: AppCmd = APP_CMD_PAUSE; break;
-		case 3: AppCmd = APP_CMD_STOP; break;
+		case 1:
+			GEmbedHostResumed.store(true, std::memory_order_release);
+			AppCmd = APP_CMD_RESUME;
+			break;
+		case 2:
+			GEmbedHostResumed.store(false, std::memory_order_release);
+			AppCmd = APP_CMD_PAUSE;
+			break;
+		case 3:
+			GEmbedHostResumed.store(false, std::memory_order_release);
+			AppCmd = APP_CMD_STOP;
+			break;
 		case 4: AppCmd = APP_CMD_GAINED_FOCUS; break;
 		case 5: AppCmd = APP_CMD_LOST_FOCUS; break;
 		case 6: AppCmd = APP_CMD_LOW_MEMORY; break;
@@ -2698,60 +3148,79 @@ namespace UnrealEmbedAndroid
 		}
 		if (AppCmd >= 0)
 		{
-			FEmbedEventCommand Cmd = { AppCmd, nullptr, 0, 0, nullptr };
-			WriteCommandToPipe(Cmd);
+			FEmbedEventCommand Cmd;
+			Cmd.Cmd = AppCmd;
+			EnqueueCommand(MoveTemp(Cmd));
 		}
 	}
 
 	static void JNICALL NativeOnTouchEvent(JNIEnv* Env, jclass Clazz, jint PointerId, jint Action, jfloat X, jfloat Y, jint ViewWidth, jint ViewHeight)
 	{
-		if (ViewWidth <= 0 || ViewHeight <= 0)
+		if (!GAndroidGPUInfoReady || !GEmbedPipeReady.load(std::memory_order_acquire) || ViewWidth <= 0 || ViewHeight <= 0)
 		{
 			return;
 		}
-		TouchType Type = TouchMoved;
-		switch (Action)
+		if (Action < 0 || Action > 3)
 		{
-		case 0: Type = TouchBegan; break;
-		case 1: Type = TouchMoved; break;
-		case 2: Type = TouchEnded; break;
-		case 3: Type = TouchEnded; break;
-		default: return;
+			return;
 		}
 
-		const FPlatformRect ScreenRect = FAndroidWindow::GetScreenRect(true);
-		const float NormX = FMath::Clamp(X / static_cast<float>(ViewWidth), 0.0f, 1.0f);
-		const float NormY = FMath::Clamp(Y / static_cast<float>(ViewHeight), 0.0f, 1.0f);
-		const float ScaledX = NormX * FMath::Max(1.0f, static_cast<float>(ScreenRect.Right - 1));
-		const float ScaledY = NormY * FMath::Max(1.0f, static_cast<float>(ScreenRect.Bottom - 1));
-
-		TArray<TouchInput> TouchesArray;
-		TouchInput TouchMessage;
-		TouchMessage.DeviceId = 0;
-		TouchMessage.Handle = PointerId;
-		TouchMessage.Type = Type;
-		TouchMessage.Position = FVector2D(ScaledX, ScaledY);
-		TouchMessage.LastPosition = FVector2D(ScaledX, ScaledY);
-		TouchesArray.Add(TouchMessage);
-		FAndroidInputInterface::QueueTouchInput(TouchesArray);
+		// Queue normalized coordinates to AndroidEventThreadWorker so FAndroidWindow::GetScreenRect(true)
+		// is always invoked strictly on the event thread (matching HandleInputCB).
+		FEmbedEventCommand Cmd;
+		Cmd.Cmd = EMBED_CMD_TOUCH;
+		Cmd.PointerId = PointerId;
+		Cmd.TouchAction = Action;
+		Cmd.NormX = FMath::Clamp(X / static_cast<float>(ViewWidth), 0.0f, 1.0f);
+		Cmd.NormY = FMath::Clamp(Y / static_cast<float>(ViewHeight), 0.0f, 1.0f);
+		EnqueueCommand(MoveTemp(Cmd));
 	}
 
 	static void JNICALL NativeSendMessageToUnreal(JNIEnv* Env, jclass Clazz, jstring Target, jstring Method, jstring Payload)
 	{
+#if WITH_ENGINE
 		const FString TargetStr = FJavaHelper::FStringFromParam(Env, Target);
 		const FString MethodStr = FJavaHelper::FStringFromParam(Env, Method);
 		const FString PayloadStr = FJavaHelper::FStringFromParam(Env, Payload);
+		const bool bIsSetPause = TargetStr.Equals(TEXT("__embed"), ESearchCase::IgnoreCase) && MethodStr.Equals(TEXT("setPause"), ESearchCase::IgnoreCase);
+		if (!bIsSetPause && bDidCompleteEngineInit && EventHandlerEvent != nullptr && FAppEventManager::GetInstance()->IsGamePaused())
+		{
+			// Pump host messages while the Android GameThread is parked in FAppEventManager::Tick().
+			FAppEventManager::GetInstance()->EnqueueAppEvent(APP_EVENT_RUN_CALLBACK, FAppEventData([TargetStr, MethodStr, PayloadStr]()
+			{
+				FUnrealEmbedBridge::DispatchHostMessage(TargetStr, MethodStr, PayloadStr);
+			}));
+			EventHandlerEvent->Trigger();
+			return;
+		}
 		FUnrealEmbedBridge::DispatchHostMessage(TargetStr, MethodStr, PayloadStr);
+#endif
 	}
 
 	static void JNICALL NativeTrimMemory(JNIEnv* Env, jclass Clazz)
 	{
+#if WITH_ENGINE
+		if (bDidCompleteEngineInit && EventHandlerEvent != nullptr && FAppEventManager::GetInstance()->IsGamePaused())
+		{
+			// Execute trim immediately via APP_EVENT_RUN_CALLBACK while Android GameThread is suspended.
+			FAppEventManager::GetInstance()->EnqueueAppEvent(APP_EVENT_RUN_CALLBACK, FAppEventData([]()
+			{
+				FUnrealEmbedBridge::TrimMemoryForBackground();
+			}));
+			EventHandlerEvent->Trigger();
+			return;
+		}
 		FUnrealEmbedBridge::TrimMemoryForBackground();
+#endif
 	}
 
 	static void JNICALL NativeSetRenderingPaused(JNIEnv* Env, jclass Clazz, jboolean bPaused)
 	{
-		FUnrealEmbedBridge::SetRenderingPaused(bPaused != JNI_FALSE);
+		const bool bNewPaused = (bPaused != JNI_FALSE);
+		GEmbedExplicitPaused.store(bNewPaused, std::memory_order_release);
+#if WITH_ENGINE
+		FUnrealEmbedBridge::SyncPlatformPauseState(bNewPaused);
+#endif
 	}
 }
 
@@ -2790,8 +3259,28 @@ void RegisterUnrealEmbedHostNatives(JNIEnv* Env)
 		Env->ExceptionClear();
 	}
 
+	UnrealEmbedAndroid::GEmbedOnNativePauseRequestedMethod = Env->GetStaticMethodID(
+		UnrealEmbedAndroid::GEmbedHostClass,
+		"onNativePauseRequested",
+		"(Z)V");
+	if (Env->ExceptionCheck())
+	{
+		UnrealEmbedAndroid::GEmbedOnNativePauseRequestedMethod = nullptr;
+		Env->ExceptionClear();
+	}
+
+	UnrealEmbedAndroid::GEmbedOnExitedMethod = Env->GetStaticMethodID(
+		UnrealEmbedAndroid::GEmbedHostClass,
+		"onUnrealExited",
+		"()V");
+	if (Env->ExceptionCheck())
+	{
+		UnrealEmbedAndroid::GEmbedOnExitedMethod = nullptr;
+		Env->ExceptionClear();
+	}
+
 	static const JNINativeMethod Methods[] = {
-		{ "nativeStartEngine", "(Landroid/app/Activity;Ljava/lang/String;)V", reinterpret_cast<void*>(&UnrealEmbedAndroid::NativeStartEngine) },
+		{ "nativeStartEngine", "(Landroid/app/Activity;Ljava/lang/String;)Z", reinterpret_cast<void*>(&UnrealEmbedAndroid::NativeStartEngine) },
 		{ "nativeUpdateHostActivity", "(Landroid/app/Activity;)V", reinterpret_cast<void*>(&UnrealEmbedAndroid::NativeUpdateHostActivity) },
 		{ "nativeOnSurfaceCreated", "(Landroid/view/Surface;II)V", reinterpret_cast<void*>(&UnrealEmbedAndroid::NativeOnSurfaceCreated) },
 		{ "nativeOnSurfaceChanged", "(II)V", reinterpret_cast<void*>(&UnrealEmbedAndroid::NativeOnSurfaceChanged) },

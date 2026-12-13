@@ -12,6 +12,8 @@ public class ExpoUnrealView: ExpoView {
   let onReady = EventDispatcher()
   let onMessage = EventDispatcher()
 
+  private var forwardTouchEvents: Bool = true
+
   #if canImport(UnrealEngine)
   private let embedView: UnrealEmbedView
   #endif
@@ -25,17 +27,6 @@ public class ExpoUnrealView: ExpoView {
     #if canImport(UnrealEngine)
     embedView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
     embedView.frame = bounds
-    embedView.onReady = { [weak self] in
-      self?.onReady([:])
-    }
-    embedView.onMessage = { [weak self] target, method, payload in
-      self?.onMessage([
-        "messageTarget": target,
-        "target": target,
-        "method": method,
-        "payload": payload
-      ])
-    }
     addSubview(embedView)
     #else
     backgroundColor = UIColor(red: 0.08, green: 0.1, blue: 0.14, alpha: 1.0)
@@ -48,6 +39,39 @@ public class ExpoUnrealView: ExpoView {
     label.frame = bounds
     addSubview(label)
     #endif
+  }
+
+  public override func didMoveToWindow() {
+    super.didMoveToWindow()
+    #if canImport(UnrealEngine)
+    if window != nil {
+      // Wire listeners after attachment so Expo's EventDispatcher.handler is installed,
+      // ensuring warm-remount onReady events are never dropped.
+      embedView.onReady = { [weak self] in
+        guard let self = self, self.window != nil else { return }
+        self.onReady([:])
+      }
+      embedView.onMessage = { [weak self] target, method, payload in
+        guard let self = self, self.window != nil else { return }
+        self.onMessage([
+          "messageTarget": target,
+          "target": target,
+          "method": method,
+          "payload": payload
+        ])
+      }
+    } else {
+      embedView.onReady = nil
+      embedView.onMessage = nil
+    }
+    #endif
+  }
+
+  public override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+    if !forwardTouchEvents {
+      return nil
+    }
+    return super.hitTest(point, with: event)
   }
 
   public override func layoutSubviews() {
@@ -76,6 +100,8 @@ public class ExpoUnrealView: ExpoView {
   }
 
   func setForwardTouchEvents(_ enabled: Bool) {
+    forwardTouchEvents = enabled
+    isUserInteractionEnabled = enabled
     #if canImport(UnrealEngine)
     embedView.isUserInteractionEnabled = enabled
     #endif

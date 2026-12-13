@@ -72,6 +72,9 @@ struct FAndroidCachedWindowRectParams
 	int32 SceneMinDPI = -1;
 	int32 SceneMaxDesiredPixelCount = -1;
 
+	int32 LogicalSurfaceWidth = -1;
+	int32 LogicalSurfaceHeight = -1;
+
 	ANativeWindow* Window_EventThread = nullptr;
 
 	bool operator ==(const FAndroidCachedWindowRectParams& Rhs) const { return FMemory::Memcmp(this, &Rhs, sizeof(Rhs)) == 0; }
@@ -80,6 +83,7 @@ struct FAndroidCachedWindowRectParams
 
 
 // Cached calculated screen resolution
+static FCriticalSection CachedWindowRectLock;
 static FAndroidCachedWindowRectParams CachedWindowRect;
 static FAndroidCachedWindowRectParams CachedWindowRect_EventThread;
 
@@ -90,6 +94,7 @@ const FAndroidCachedWindowRectParams& GetCachedRect(bool bUseEventThreadWindow)
 
 static void ClearCachedWindowRects()
 {
+	FScopeLock Lock(&CachedWindowRectLock);
 	CachedWindowRect = FAndroidCachedWindowRectParams();
 	CachedWindowRect_EventThread = FAndroidCachedWindowRectParams();
 }
@@ -434,8 +439,16 @@ void FAndroidWindow::SetWindowDimensions_EventThread(ANativeWindow* DimensionWin
 	if (bAreCachedNativeDimensionsValid == false)
 	{
 #if USE_ANDROID_JNI
-		CachedNativeWindowWidth = ANativeWindow_getWidth(DimensionWindow);
-		CachedNativeWindowHeight = ANativeWindow_getHeight(DimensionWindow);
+		if (FAndroidMisc::IsEmbeddedMode() && GSurfaceViewWidth > 0 && GSurfaceViewHeight > 0)
+		{
+			CachedNativeWindowWidth = GSurfaceViewWidth;
+			CachedNativeWindowHeight = GSurfaceViewHeight;
+		}
+		else
+		{
+			CachedNativeWindowWidth = ANativeWindow_getWidth(DimensionWindow);
+			CachedNativeWindowHeight = ANativeWindow_getHeight(DimensionWindow);
+		}
 #else
 		int32 ResWidth, ResHeight;
 		if (FPlatformMisc::GetOverrideResolution(ResWidth, ResHeight))
@@ -588,6 +601,12 @@ static bool IsCachedRectValid(bool bUseEventThreadWindow, const FAndroidCachedWi
 		bValidCache = false;
 	}
 
+	if (CachedRect.LogicalSurfaceWidth != TestRect.LogicalSurfaceWidth || CachedRect.LogicalSurfaceHeight != TestRect.LogicalSurfaceHeight)
+	{
+		FPlatformMisc::LowLevelOutputDebugStringf(TEXT("***** LogicalSurfaceSize different %dx%d != %dx%d, not using res cache (%d)"), TestRect.LogicalSurfaceWidth, TestRect.LogicalSurfaceHeight, CachedRect.LogicalSurfaceWidth, CachedRect.LogicalSurfaceHeight, (int32)bUseEventThreadWindow);
+		bValidCache = false;
+	}
+
 	if (CachedRect.WindowWidth <= 8)
 	{
 		FPlatformMisc::LowLevelOutputDebugStringf(TEXT("***** WindowWidth is %d, not using res cache (%d)"), CachedRect.WindowWidth, (int32)bUseEventThreadWindow);
@@ -673,8 +692,27 @@ FPlatformRect FAndroidWindow::GetScreenRect(bool bUseEventThreadWindow)
 	CurrentParams.WindowDPI = GAndroidWindowDPI;
 	CurrentParams.SceneMinDPI = FMath::Min(GAndroid3DSceneMinDPI, GAndroidWindowDPI);
 	CurrentParams.SceneMaxDesiredPixelCount = GAndroid3DSceneMaxDesiredPixelCount;
+	if (FAndroidMisc::IsEmbeddedMode())
+	{
+		CurrentParams.LogicalSurfaceWidth = (GSurfaceViewWidth > 0) ? GSurfaceViewWidth : CachedNativeWindowWidth;
+		CurrentParams.LogicalSurfaceHeight = (GSurfaceViewHeight > 0) ? GSurfaceViewHeight : CachedNativeWindowHeight;
+	}
 
-	bool bComputeRect = !IsCachedRectValid(bUseEventThreadWindow, CurrentParams);
+	FPlatformRect ScreenRect;
+	ScreenRect.Left = 0;
+	ScreenRect.Top = 0;
+
+	bool bComputeRect = false;
+	{
+		FScopeLock Lock(&CachedWindowRectLock);
+		bComputeRect = !IsCachedRectValid(bUseEventThreadWindow, CurrentParams);
+		if (!bComputeRect)
+		{
+			const FAndroidCachedWindowRectParams& CachedRect = GetCachedRect(bUseEventThreadWindow);
+			ScreenRect.Right = CachedRect.WindowWidth;
+			ScreenRect.Bottom = CachedRect.WindowHeight;
+		}
+	}
 	if (bComputeRect)
 	{
 		// currently hardcoding resolution
@@ -709,17 +747,13 @@ FPlatformRect FAndroidWindow::GetScreenRect(bool bUseEventThreadWindow)
 		// save for future calls
 		CurrentParams.WindowWidth = ScreenWidth;
 		CurrentParams.WindowHeight = ScreenHeight;
-		CacheRect(bUseEventThreadWindow, CurrentParams);
+		{
+			FScopeLock Lock(&CachedWindowRectLock);
+			CacheRect(bUseEventThreadWindow, CurrentParams);
+		}
+		ScreenRect.Right = ScreenWidth;
+		ScreenRect.Bottom = ScreenHeight;
 	}
-
-	const FAndroidCachedWindowRectParams& CachedRect = GetCachedRect(bUseEventThreadWindow);
-
-	// create rect and return
-	FPlatformRect ScreenRect;
-	ScreenRect.Left = 0;
-	ScreenRect.Top = 0;
-	ScreenRect.Right = CachedRect.WindowWidth;
-	ScreenRect.Bottom = CachedRect.WindowHeight;
 
 	return ScreenRect;
 #endif
@@ -760,8 +794,11 @@ void FAndroidWindow::CalculateSurfaceSize(int32_t& SurfaceWidth, int32_t& Surfac
 #endif
 		SurfaceWidth = (GSurfaceViewWidth > 0) ? GSurfaceViewWidth : CachedNativeWindowWidth;
 		SurfaceHeight = (GSurfaceViewHeight > 0) ? GSurfaceViewHeight : CachedNativeWindowHeight;
-		if (SurfaceWidth <= 0) { SurfaceWidth = 8; }
-		if (SurfaceHeight <= 0) { SurfaceHeight = 8; }
+		if (FAndroidMisc::IsEmbeddedMode())
+		{
+			if (SurfaceWidth <= 0) { SurfaceWidth = 8; }
+			if (SurfaceHeight <= 0) { SurfaceHeight = 8; }
+		}
 	}
 
 #if !USE_ANDROID_STANDALONE

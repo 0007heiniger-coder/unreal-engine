@@ -4,6 +4,16 @@
 const fs = require('fs');
 const path = require('path');
 
+const FRAMEWORK_NAME_REGEX = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const SUPPORTED_IOS_FRAMEWORK_NAME = 'UnrealEngine';
+
+const GRADLE_START_MARKER = '// [expo-unreal-embed:start]';
+const GRADLE_END_MARKER = '// [expo-unreal-embed:end]';
+const GRADLE_LEGACY_MARKER = '// [expo-unreal-embed]';
+
+const PODFILE_START_MARKER = '# [expo-unreal-embed:start]';
+const PODFILE_END_MARKER = '# [expo-unreal-embed:end]';
+
 function loadConfigPlugins() {
   try {
     return require('@expo/config-plugins');
@@ -19,8 +29,292 @@ const {
   withAppBuildGradle,
   withGradleProperties,
   withXcodeProject,
+  withPodfile,
+  withPodfileProperties,
   withDangerousMod,
 } = loadConfigPlugins();
+
+function validateIosFrameworkName(frameworkName) {
+  if (typeof frameworkName !== 'string' || !FRAMEWORK_NAME_REGEX.test(frameworkName)) {
+    throw new Error(
+      `[expo-unreal-embed] Invalid iosFrameworkName "${String(frameworkName)}". ` +
+        `Expected a valid Apple/Swift module identifier matching ${FRAMEWORK_NAME_REGEX}.`
+    );
+  }
+  if (frameworkName !== SUPPORTED_IOS_FRAMEWORK_NAME) {
+    throw new Error(
+      `[expo-unreal-embed] Unsupported iosFrameworkName "${frameworkName}". ` +
+        `ExpoUnrealEmbed links Swift directly via "import ${SUPPORTED_IOS_FRAMEWORK_NAME}", ` +
+        `so iosFrameworkName must be "${SUPPORTED_IOS_FRAMEWORK_NAME}".`
+    );
+  }
+}
+
+function resolveCanonicalPath(targetPath) {
+  const abs = path.resolve(targetPath);
+  if (fs.existsSync(abs)) {
+    return fs.realpathSync(abs);
+  }
+  const trailingSegments = [];
+  let cursor = abs;
+  while (!fs.existsSync(cursor)) {
+    const parent = path.dirname(cursor);
+    if (parent === cursor) {
+      break;
+    }
+    trailingSegments.unshift(path.basename(cursor));
+    cursor = parent;
+  }
+  const canonicalBase = fs.existsSync(cursor) ? fs.realpathSync(cursor) : cursor;
+  return path.join(canonicalBase, ...trailingSegments);
+}
+
+function isSameOrNestedPath(pathA, pathB) {
+  const relAB = path.relative(pathA, pathB);
+  const relBA = path.relative(pathB, pathA);
+  const aContainsB = relAB === '' || (!relAB.startsWith('..') && !path.isAbsolute(relAB));
+  const bContainsA = relBA === '' || (!relBA.startsWith('..') && !path.isAbsolute(relBA));
+  return aContainsB || bContainsA;
+}
+
+function isStrictChildPath(childPath, parentDir) {
+  const rel = path.relative(parentDir, childPath);
+  return rel !== '' && !rel.startsWith('..') && !path.isAbsolute(rel);
+}
+
+function compareVersions(versionA, versionB) {
+  const cleanA = String(versionA).trim().replace(/^['"]|['"]$/g, '');
+  const cleanB = String(versionB).trim().replace(/^['"]|['"]$/g, '');
+  const partsA = cleanA.split('.').map((part) => parseInt(part, 10) || 0);
+  const partsB = cleanB.split('.').map((part) => parseInt(part, 10) || 0);
+  const len = Math.max(partsA.length, partsB.length);
+  for (let i = 0; i < len; i++) {
+    const a = partsA[i] || 0;
+    const b = partsB[i] || 0;
+    if (a !== b) {
+      return a > b ? 1 : -1;
+    }
+  }
+  return 0;
+}
+
+function maxVersion(existing, required) {
+  if (existing == null || String(existing).trim() === '') {
+    return String(required);
+  }
+  return compareVersions(existing, required) >= 0 ? String(existing).trim() : String(required);
+}
+
+function escapeRegExp(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function replaceManagedGradleBlock(contents, block) {
+  const delimitedRegex = new RegExp(
+    `${escapeRegExp(GRADLE_START_MARKER)}[\\s\\S]*?${escapeRegExp(GRADLE_END_MARKER)}`,
+    'm'
+  );
+  if (delimitedRegex.test(contents)) {
+    return contents.replace(delimitedRegex, block);
+  }
+
+  // Cleanly upgrade an older un-delimited block injected by a previous prebuild
+  const legacyIdx = contents.indexOf(GRADLE_LEGACY_MARKER);
+  if (legacyIdx !== -1) {
+    const prefix = contents.slice(0, legacyIdx).replace(/\s+$/, '');
+    return `${prefix}\n\n${block}\n`;
+  }
+
+  return `${contents.replace(/\s+$/, '')}\n\n${block}\n`;
+}
+
+function buildGroovyGradleBlock() {
+  return `${GRADLE_START_MARKER}
+android {
+    compileOptions {
+        coreLibraryDesugaringEnabled true
+    }
+    androidResources {
+        // Keep Unreal cooked asset containers (including main.obb.png) uncompressed for direct AAssetManager access.
+        noCompress += ["obb", "obb.png", "pak", "ucas", "utoc"]
+    }
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
+    }
+}
+
+dependencies {
+    implementation files("libs/unrealLibrary.aar")
+    coreLibraryDesugaring "com.android.tools:desugar_jdk_libs:2.1.5"
+    if (!file("libs/unrealLibrary.dependencies.gradle").exists()) {
+        // Minimal fallback when no UE-generated .dependencies.gradle sidecar is present.
+        implementation "androidx.appcompat:appcompat:1.6.1"
+    }
+}
+
+if (file("libs/unrealLibrary.dependencies.gradle").exists()) {
+    apply from: "libs/unrealLibrary.dependencies.gradle"
+}
+${GRADLE_END_MARKER}`;
+}
+
+function buildKotlinGradleBlock() {
+  return `${GRADLE_START_MARKER}
+android {
+    compileOptions {
+        isCoreLibraryDesugaringEnabled = true
+    }
+    androidResources {
+        // Keep Unreal cooked asset containers (including main.obb.png) uncompressed for direct AAssetManager access.
+        noCompress += listOf("obb", "obb.png", "pak", "ucas", "utoc")
+    }
+    packaging {
+        jniLibs {
+            useLegacyPackaging = true
+        }
+    }
+}
+
+dependencies {
+    implementation(files("libs/unrealLibrary.aar"))
+    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")
+    if (!file("libs/unrealLibrary.dependencies.gradle").exists()) {
+        // Minimal fallback when no UE-generated .dependencies.gradle sidecar is present.
+        implementation("androidx.appcompat:appcompat:1.6.1")
+    }
+}
+
+if (file("libs/unrealLibrary.dependencies.gradle").exists()) {
+    apply(from = "libs/unrealLibrary.dependencies.gradle")
+}
+${GRADLE_END_MARKER}`;
+}
+
+function updatePodfileContents(podfile, iosFrameworkName) {
+  const buildBlock = (indent) =>
+    `${indent}${PODFILE_START_MARKER}\n` +
+    `${indent}pod '${iosFrameworkName}', :path => './UnrealEngine'\n` +
+    `${indent}${PODFILE_END_MARKER}`;
+
+  const delimitedRegex = new RegExp(
+    `^([ \\t]*)${escapeRegExp(PODFILE_START_MARKER)}[\\s\\S]*?${escapeRegExp(PODFILE_END_MARKER)}[ \\t]*$`,
+    'm'
+  );
+  if (delimitedRegex.test(podfile)) {
+    return podfile.replace(delimitedRegex, (_match, indent) => buildBlock(indent));
+  }
+
+  // Strip legacy un-delimited pod line if upgrading an existing Podfile without --clean
+  const legacyPodLineRegex = new RegExp(
+    `^[ \\t]*pod\\s+['"]${escapeRegExp(iosFrameworkName)}['"],\\s*:path\\s*=>\\s*['"]\\.\\/UnrealEngine['"][ \\t]*\\r?\\n?`,
+    'gm'
+  );
+  const cleaned = podfile.replace(legacyPodLineRegex, '');
+
+  const anchorRegex = /^([ \t]*)(use_expo_modules!.*)$/m;
+  const match = cleaned.match(anchorRegex);
+  if (!match) {
+    throw new Error(
+      '[expo-unreal-embed] Could not find "use_expo_modules!" in ios/Podfile to inject the UnrealEngine CocoaPod.'
+    );
+  }
+
+  const indent = match[1];
+  return cleaned.replace(anchorRegex, (_full, lineIndent, anchorCall) => {
+    return `${lineIndent}${anchorCall}\n${buildBlock(indent)}`;
+  });
+}
+
+function validateAndResolveIosArtifacts(projectRoot, iosRoot, { iosXcframeworkPath, iosPodspecPath, iosFrameworkName }) {
+  const srcXcf = path.resolve(projectRoot, iosXcframeworkPath);
+  if (!fs.existsSync(srcXcf) || !fs.statSync(srcXcf).isDirectory()) {
+    throw new Error(`[expo-unreal-embed] iOS XCFramework not found at: ${srcXcf}`);
+  }
+
+  const srcPodspec = iosPodspecPath
+    ? path.resolve(projectRoot, iosPodspecPath)
+    : path.join(path.dirname(srcXcf), `${iosFrameworkName}.podspec`);
+  if (!fs.existsSync(srcPodspec) || !fs.statSync(srcPodspec).isFile()) {
+    throw new Error(`[expo-unreal-embed] iOS podspec not found at: ${srcPodspec}`);
+  }
+
+  const destDir = path.join(iosRoot, 'UnrealEngine');
+  const destXcf = path.join(destDir, `${iosFrameworkName}.xcframework`);
+  const destPodspec = path.join(destDir, `${iosFrameworkName}.podspec`);
+
+  const canonDestDir = resolveCanonicalPath(destDir);
+  const canonSrcXcf = resolveCanonicalPath(srcXcf);
+  const canonDestXcf = resolveCanonicalPath(destXcf);
+  const canonSrcPodspec = resolveCanonicalPath(srcPodspec);
+  const canonDestPodspec = resolveCanonicalPath(destPodspec);
+
+  if (!isStrictChildPath(canonDestXcf, canonDestDir) || !isStrictChildPath(canonDestPodspec, canonDestDir)) {
+    throw new Error(
+      `[expo-unreal-embed] Resolved iOS destination escaped managed directory "${canonDestDir}".`
+    );
+  }
+
+  if (isSameOrNestedPath(canonSrcXcf, canonDestXcf) || isSameOrNestedPath(canonSrcXcf, canonDestDir)) {
+    throw new Error(
+      `[expo-unreal-embed] iosXcframeworkPath (${canonSrcXcf}) must not point to or overlap ` +
+        `the managed prebuild directory (${canonDestDir}). Store the source XCFramework outside ios/UnrealEngine/.`
+    );
+  }
+
+  if (canonSrcPodspec !== canonDestPodspec && isSameOrNestedPath(canonSrcPodspec, canonDestPodspec)) {
+    throw new Error(
+      `[expo-unreal-embed] iosPodspecPath (${canonSrcPodspec}) must not overlap destination (${canonDestPodspec}).`
+    );
+  }
+
+  return {
+    srcXcf,
+    srcPodspec,
+    destDir,
+    destXcf,
+    destPodspec,
+    samePodspec: canonSrcPodspec === canonDestPodspec,
+  };
+}
+
+function copyDirectoryAtomically(srcDir, destDir, baseName) {
+  const parentDir = path.dirname(destDir);
+  const stamp = `${process.pid}-${Date.now()}`;
+  const tmpDir = path.join(parentDir, `.${baseName}.tmp-${stamp}`);
+  const backupDir = path.join(parentDir, `.${baseName}.bak-${stamp}`);
+
+  try {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+    fs.cpSync(srcDir, tmpDir, { recursive: true });
+
+    if (fs.existsSync(destDir)) {
+      fs.rmSync(backupDir, { recursive: true, force: true });
+      fs.renameSync(destDir, backupDir);
+    }
+
+    fs.renameSync(tmpDir, destDir);
+
+    if (fs.existsSync(backupDir)) {
+      fs.rmSync(backupDir, { recursive: true, force: true });
+    }
+  } catch (err) {
+    if (!fs.existsSync(destDir) && fs.existsSync(backupDir)) {
+      try {
+        fs.renameSync(backupDir, destDir);
+      } catch {
+        // Ignore rollback failure and rethrow original error
+      }
+    }
+    try {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    } catch {
+      // Ignore temp cleanup failure
+    }
+    throw err;
+  }
+}
 
 /**
  * Expo Config Plugin wiring Unreal-as-a-Library (.aar on Android, .xcframework + .podspec on iOS)
@@ -42,12 +336,21 @@ function withUnrealEngine(config, props = {}) {
     androidMinSdkVersion = 28,
     iosXcframeworkPath,
     iosPodspecPath,
-    iosFrameworkName = 'UnrealEngine',
+    iosFrameworkName = SUPPORTED_IOS_FRAMEWORK_NAME,
     iosDeploymentTarget = '17.0',
   } = props;
 
+  if (iosXcframeworkPath || props.iosFrameworkName !== undefined) {
+    validateIosFrameworkName(iosFrameworkName);
+  }
+
   // 1. Copy Android AAR + dependencies sidecar into android/app/libs/ during prebuild
   if (androidAarPath) {
+    const parsedMinSdk = Number.parseInt(String(androidMinSdkVersion), 10);
+    if (!Number.isFinite(parsedMinSdk) || parsedMinSdk <= 0) {
+      throw new Error(`[expo-unreal-embed] Invalid androidMinSdkVersion: ${String(androidMinSdkVersion)}`);
+    }
+
     config = withDangerousMod(config, [
       'android',
       async (modConfig) => {
@@ -57,25 +360,51 @@ function withUnrealEngine(config, props = {}) {
         if (!fs.existsSync(srcAar)) {
           throw new Error(`[expo-unreal-embed] Android AAR not found at: ${srcAar}`);
         }
+
         const libsDir = path.join(androidRoot, 'app', 'libs');
         fs.mkdirSync(libsDir, { recursive: true });
         const destAar = path.join(libsDir, 'unrealLibrary.aar');
-        fs.copyFileSync(srcAar, destAar);
-
-        const inferredDeps = androidDependenciesPath
-          ? path.resolve(projectRoot, androidDependenciesPath)
-          : srcAar.replace(/\.aar$/i, '.dependencies.gradle');
-        if (fs.existsSync(inferredDeps)) {
-          fs.copyFileSync(inferredDeps, path.join(libsDir, 'unrealLibrary.dependencies.gradle'));
+        if (resolveCanonicalPath(srcAar) !== resolveCanonicalPath(destAar)) {
+          fs.copyFileSync(srcAar, destAar);
         }
+
+        const destDeps = path.join(libsDir, 'unrealLibrary.dependencies.gradle');
+        if (androidDependenciesPath) {
+          const explicitDeps = path.resolve(projectRoot, androidDependenciesPath);
+          if (!fs.existsSync(explicitDeps)) {
+            throw new Error(`[expo-unreal-embed] Android dependencies sidecar not found at: ${explicitDeps}`);
+          }
+          if (resolveCanonicalPath(explicitDeps) !== resolveCanonicalPath(destDeps)) {
+            fs.copyFileSync(explicitDeps, destDeps);
+          }
+        } else {
+          const inferredDeps = srcAar.replace(/\.aar$/i, '.dependencies.gradle');
+          if (fs.existsSync(inferredDeps)) {
+            if (resolveCanonicalPath(inferredDeps) !== resolveCanonicalPath(destDeps)) {
+              fs.copyFileSync(inferredDeps, destDeps);
+            }
+          } else if (fs.existsSync(destDeps)) {
+            // Remove stale sidecar copied from an earlier AAR build
+            fs.rmSync(destDeps, { force: true });
+          }
+        }
+
         return modConfig;
       },
     ]);
 
     config = withGradleProperties(config, (modConfig) => {
+      const existingMinSdkProp = modConfig.modResults.find(
+        (item) => item.type === 'property' && item.key === 'android.minSdkVersion'
+      );
+      const existingMinSdk = existingMinSdkProp ? Number.parseInt(String(existingMinSdkProp.value), 10) : NaN;
+      const effectiveMinSdk = Number.isFinite(existingMinSdk)
+        ? Math.max(existingMinSdk, parsedMinSdk)
+        : parsedMinSdk;
+
       const updates = [
         { key: 'unrealEmbed.aarPath', value: 'app/libs/unrealLibrary.aar' },
-        { key: 'android.minSdkVersion', value: String(androidMinSdkVersion) },
+        { key: 'android.minSdkVersion', value: String(effectiveMinSdk) },
       ];
       for (const { key, value } of updates) {
         modConfig.modResults = modConfig.modResults.filter((item) => item.key !== key);
@@ -85,38 +414,9 @@ function withUnrealEngine(config, props = {}) {
     });
 
     config = withAppBuildGradle(config, (modConfig) => {
-      let contents = modConfig.modResults.contents;
-      const marker = '// [expo-unreal-embed]';
-      if (!contents.includes(marker)) {
-        const unrealBlock = `
-${marker}
-android {
-    compileOptions {
-        coreLibraryDesugaringEnabled true
-    }
-    androidResources {
-        noCompress += ["obb", "png", "pak", "ucas", "utoc"]
-    }
-    packagingOptions {
-        jniLibs {
-            useLegacyPackaging = true
-        }
-    }
-}
-
-dependencies {
-    implementation files("libs/unrealLibrary.aar")
-    coreLibraryDesugaring "com.android.tools:desugar_jdk_libs:2.1.5"
-    implementation "androidx.appcompat:appcompat:1.6.1"
-    implementation "androidx.lifecycle:lifecycle-extensions:2.2.0"
-    implementation "androidx.webkit:webkit:1.14.0"
-    implementation "com.google.android.gms:play-services-auth:20.7.0"
-    implementation "com.google.android.gms:play-services-games-v2:19.0.0"
-}
-`;
-        contents = `${contents}\n${unrealBlock}`;
-        modConfig.modResults.contents = contents;
-      }
+      const isKotlinDsl = modConfig.modResults.language === 'kt';
+      const unrealBlock = isKotlinDsl ? buildKotlinGradleBlock() : buildGroovyGradleBlock();
+      modConfig.modResults.contents = replaceManagedGradleBlock(modConfig.modResults.contents, unrealBlock);
       return modConfig;
     });
   }
@@ -124,57 +424,61 @@ dependencies {
   // 2. Wire iOS XCFramework + CocoaPod into ios/UnrealEngine/ and Podfile during prebuild
   if (iosXcframeworkPath) {
     config = withXcodeProject(config, (modConfig) => {
+      validateAndResolveIosArtifacts(modConfig.modRequest.projectRoot, modConfig.modRequest.platformProjectRoot, {
+        iosXcframeworkPath,
+        iosPodspecPath,
+        iosFrameworkName,
+      });
+
       const xcodeProject = modConfig.modResults;
       const configurations = xcodeProject.pbxXCBuildConfigurationSection();
       for (const key of Object.keys(configurations)) {
         const entry = configurations[key];
         if (entry && typeof entry === 'object' && entry.buildSettings && entry.buildSettings.IPHONEOS_DEPLOYMENT_TARGET) {
-          entry.buildSettings.IPHONEOS_DEPLOYMENT_TARGET = String(iosDeploymentTarget);
+          const currentTarget = String(entry.buildSettings.IPHONEOS_DEPLOYMENT_TARGET);
+          if (compareVersions(currentTarget, iosDeploymentTarget) < 0) {
+            const isQuoted = /^".*"$/.test(currentTarget.trim());
+            entry.buildSettings.IPHONEOS_DEPLOYMENT_TARGET = isQuoted
+              ? `"${String(iosDeploymentTarget)}"`
+              : String(iosDeploymentTarget);
+          }
         }
       }
+      return modConfig;
+    });
+
+    config = withPodfileProperties(config, (modConfig) => {
+      modConfig.modResults['ios.deploymentTarget'] = maxVersion(
+        modConfig.modResults['ios.deploymentTarget'],
+        iosDeploymentTarget
+      );
+      return modConfig;
+    });
+
+    config = withPodfile(config, (modConfig) => {
+      modConfig.modResults.contents = updatePodfileContents(modConfig.modResults.contents, iosFrameworkName);
       return modConfig;
     });
 
     config = withDangerousMod(config, [
       'ios',
       async (modConfig) => {
-        const projectRoot = modConfig.modRequest.projectRoot;
-        const iosRoot = modConfig.modRequest.platformProjectRoot;
-        const srcXcf = path.resolve(projectRoot, iosXcframeworkPath);
-        if (fs.existsSync(srcXcf)) {
-          const destDir = path.join(iosRoot, 'UnrealEngine');
-          fs.mkdirSync(destDir, { recursive: true });
-          const destXcf = path.join(destDir, `${iosFrameworkName}.xcframework`);
-          fs.rmSync(destXcf, { recursive: true, force: true });
-          fs.cpSync(srcXcf, destXcf, { recursive: true });
-
-          const srcPodspec = iosPodspecPath
-            ? path.resolve(projectRoot, iosPodspecPath)
-            : path.join(path.dirname(srcXcf), `${iosFrameworkName}.podspec`);
-          if (fs.existsSync(srcPodspec)) {
-            fs.copyFileSync(srcPodspec, path.join(destDir, `${iosFrameworkName}.podspec`));
+        const resolved = validateAndResolveIosArtifacts(
+          modConfig.modRequest.projectRoot,
+          modConfig.modRequest.platformProjectRoot,
+          {
+            iosXcframeworkPath,
+            iosPodspecPath,
+            iosFrameworkName,
           }
+        );
 
-          const podfilePropsPath = path.join(iosRoot, 'Podfile.properties.json');
-          if (fs.existsSync(podfilePropsPath)) {
-            const podfileProps = JSON.parse(fs.readFileSync(podfilePropsPath, 'utf8'));
-            podfileProps['ios.deploymentTarget'] = String(iosDeploymentTarget);
-            fs.writeFileSync(podfilePropsPath, JSON.stringify(podfileProps, null, 2) + '\n');
-          }
-
-          const podfilePath = path.join(iosRoot, 'Podfile');
-          if (fs.existsSync(podfilePath)) {
-            let podfile = fs.readFileSync(podfilePath, 'utf8');
-            const podLine = `  pod '${iosFrameworkName}', :path => './UnrealEngine'`;
-            if (!podfile.includes(podLine)) {
-              podfile = podfile.replace(
-                /use_expo_modules!/,
-                `use_expo_modules!\n${podLine}`
-              );
-              fs.writeFileSync(podfilePath, podfile);
-            }
-          }
+        fs.mkdirSync(resolved.destDir, { recursive: true });
+        copyDirectoryAtomically(resolved.srcXcf, resolved.destXcf, `${iosFrameworkName}.xcframework`);
+        if (!resolved.samePodspec) {
+          fs.copyFileSync(resolved.srcPodspec, resolved.destPodspec);
         }
+
         return modConfig;
       },
     ]);

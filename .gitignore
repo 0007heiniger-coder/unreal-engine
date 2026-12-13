@@ -283,12 +283,14 @@ Engine/Extras/ThirdPartyNotUE/SDKs/HostLinux/**
 /LowSpecBench/Saved/
 /Engine/Extras/AgentTools/Skills/unreal-trim/content/
 
-# Unreal-as-a-Library Expo module, runnable sample, Android Gradle library switch, and docs images
-!/Engine/Build/Android/Java/gradle/app/build.gradle
+# Unreal-as-a-Library Expo module, runnable sample, and docs images
 !/Extras/UnrealEmbed/**/*.kt
+!/Extras/UnrealEmbed/**/*.kts
 !/Extras/UnrealEmbed/**/*.swift
 !/Extras/UnrealEmbed/**/*.podspec
 !/Extras/UnrealEmbed/**/*.gradle
+!/Extras/UnrealEmbed/**/*.pro
+!/Extras/UnrealEmbed/**/*.xcprivacy
 !/docs/images/*.png
 /Extras/UnrealEmbed/expo-unreal-embed/android/build/
 **/node_modules/

@@ -529,13 +529,15 @@ void EnableJavaEventReceivers(bool bEnableReceivers)
 	{
 		extern struct android_app* GNativeAndroidApp;
 		jobject ActivityObj = nullptr;
+		bool bDeleteLocalRef = false;
 		if (!FAndroidMisc::IsEmbeddedMode() && GNativeAndroidApp != nullptr && GNativeAndroidApp->activity != nullptr)
 		{
 			ActivityObj = GNativeAndroidApp->activity->clazz;
 		}
 		else
 		{
-			ActivityObj = AndroidJavaEnv::GetHostActivityThis();
+			ActivityObj = AndroidJavaEnv::GetHostActivityLocalRef(JEnv);
+			bDeleteLocalRef = (ActivityObj != nullptr);
 		}
 		if (ActivityObj == nullptr)
 		{
@@ -547,7 +549,15 @@ void EnableJavaEventReceivers(bool bEnableReceivers)
 			if (methodId != 0)
 			{
 				JEnv->CallStaticVoidMethod(JavaEventReceiver.Clazz, methodId, ActivityObj);
+				if (JEnv->ExceptionCheck())
+				{
+					JEnv->ExceptionClear();
+				}
 			}
+		}
+		if (bDeleteLocalRef)
+		{
+			JEnv->DeleteLocalRef(ActivityObj);
 		}
 	}
 }

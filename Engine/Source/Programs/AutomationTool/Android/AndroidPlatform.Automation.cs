@@ -1485,6 +1485,11 @@ public class AndroidPlatform : Platform
 				Logger.LogInformation("{Text}", "OBB exceeds " + LimitString + " limit: " + ObbFileLength + " bytes");
 				throw new AutomationException(ExitCode.Error_AndroidOBBError, "Stage Failed. OBB {0} exceeds {1} limit)", LocalObbName, LimitString);
 			}
+
+			if (Deploy.GetBuildAsLibrary() && (File.Exists(LocalPatchName) || File.Exists(string.Format(LocalOverflowNameTemplate, 1))))
+			{
+				throw new AutomationException(ExitCode.Error_AndroidOBBError, "Stage Failed. -BuildAsLibrary (bBuildAsLibrary=true) embeds cooked data into a single assets/main.obb.png inside the .aar and does not support split patch or overflow OBB files. Reduce staged content size or disable bAllowPatchOBBFile/bAllowOverflowOBBFiles.");
+			}
 		}
 
 		// collect plugin extra data paths from target receipts
@@ -3981,6 +3986,12 @@ public class AndroidPlatform : Platform
 
 	public override void Deploy(ProjectParams Params, DeploymentContext SC)
 	{
+		IAndroidDeploy DeployHandler = UnrealBuildTool.AndroidExports.CreateDeploymentHandler(Params.RawProjectPath, Params.ForcePackageData);
+		if (DeployHandler.GetBuildAsLibrary())
+		{
+			throw new AutomationException(ExitCode.Error_Arguments, "Cannot run -deploy when building an Android Library (-BuildAsLibrary / bBuildAsLibrary=true). Integrate the archived .aar into a host Android application instead.");
+		}
+
 		bool bAFSEnablePlugin;
 		string AFSToken;
 		bool bIsShipping;
@@ -4491,6 +4502,12 @@ public class AndroidPlatform : Platform
 
 	public override IProcessResult RunClient(ERunOptions ClientRunFlags, string ClientApp, string ClientCmdLine, ProjectParams Params)
 	{
+		IAndroidDeploy DeployHandler = UnrealBuildTool.AndroidExports.CreateDeploymentHandler(Params.RawProjectPath, Params.ForcePackageData);
+		if (DeployHandler.GetBuildAsLibrary())
+		{
+			throw new AutomationException(ExitCode.Error_Arguments, "Cannot run -run when building an Android Library (-BuildAsLibrary / bBuildAsLibrary=true). Launch a host Android application that embeds the archived .aar instead.");
+		}
+
 		IProcessResult Result = null;
 
 		string LogPath = Path.Combine(Params.BaseStageDirectory, "Android\\logs");

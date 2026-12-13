@@ -27,6 +27,40 @@ interface TelemetryState {
   resY: number;
 }
 
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+function parseTelemetryPayload(raw: string): TelemetryState | null {
+  const parsed: unknown = JSON.parse(raw);
+  if (!parsed || typeof parsed !== 'object') {
+    return null;
+  }
+  const rec = parsed as Record<string, unknown>;
+  if (
+    !isFiniteNumber(rec.fps) ||
+    !isFiniteNumber(rec.avgMs) ||
+    !isFiniteNumber(rec.usedMB) ||
+    !isFiniteNumber(rec.freeMB) ||
+    !isFiniteNumber(rec.totalMB) ||
+    !isFiniteNumber(rec.resX) ||
+    !isFiniteNumber(rec.resY)
+  ) {
+    return null;
+  }
+  return {
+    fps: rec.fps,
+    avgMs: rec.avgMs,
+    usedMB: rec.usedMB,
+    freeMB: rec.freeMB,
+    totalMB: rec.totalMB,
+    rhi: typeof rec.rhi === 'string' ? rec.rhi : 'Unknown',
+    gpu: typeof rec.gpu === 'string' ? rec.gpu : 'Unknown',
+    resX: rec.resX,
+    resY: rec.resY,
+  };
+}
+
 export default function App() {
   const [mounted3D, setMounted3D] = useState(true);
   const [ready, setReady] = useState(false);
@@ -38,22 +72,31 @@ export default function App() {
   const [lastPongMs, setLastPongMs] = useState<number | null>(null);
   const [lastMessage, setLastMessage] = useState<string>('Waiting for UE 5.9 engine boot...');
   const [telemetry, setTelemetry] = useState<TelemetryState | null>(null);
-  const pingSentAtRef = useRef<number>(0);
+  const pingSentAtQueueRef = useRef<number[]>([]);
+
+  const controlsEnabled = mounted3D && !paused;
+
+  const enqueuePing = useCallback(() => {
+    pingSentAtQueueRef.current.push(Date.now());
+    UnrealEmbed.ping();
+  }, []);
 
   const handleReady = useCallback(() => {
     setReady(true);
     setLastMessage('UE 5.9 ready! Sending initial ping...');
     console.log('[UE_EMBED_EXPO] READY');
-    pingSentAtRef.current = Date.now();
-    UnrealEmbed.ping();
-  }, []);
+    enqueuePing();
+  }, [enqueuePing]);
 
   const handleMessage = useCallback(
     ({ nativeEvent }: { nativeEvent: UnrealMessageEvent }) => {
       const { target, method, payload } = nativeEvent;
       if (target === 'LowSpecBench' && method === 'telemetry') {
         try {
-          const parsed = JSON.parse(payload) as TelemetryState;
+          const parsed = parseTelemetryPayload(payload);
+          if (!parsed) {
+            return;
+          }
           setTelemetry(parsed);
           console.log(
             `[UE_EMBED_EXPO] TELEMETRY fps=${parsed.fps} ms=${parsed.avgMs} ram=${parsed.usedMB}MB gpu=${parsed.gpu}`
@@ -65,7 +108,8 @@ export default function App() {
       }
 
       if (target === '__embed' && method === 'pong') {
-        const rtt = pingSentAtRef.current > 0 ? Date.now() - pingSentAtRef.current : 0;
+        const sentAt = pingSentAtQueueRef.current.shift();
+        const rtt = sentAt !== undefined ? Math.max(0, Date.now() - sentAt) : 0;
         setLastPongMs(rtt);
         setLastMessage(`Pong from UE 5.9 in ${rtt} ms`);
         console.log(`[UE_EMBED_EXPO] PONG rtt=${rtt}ms payload=${payload}`);
@@ -88,41 +132,85 @@ export default function App() {
   useEffect(() => {
     if (UnrealEmbed.isReady()) {
       setReady(true);
-      pingSentAtRef.current = Date.now();
-      UnrealEmbed.ping();
+      enqueuePing();
     }
-  }, []);
+  }, [enqueuePing]);
 
   const selectAnim = (next: 'attack' | 'jog' | 'idle') => {
+    if (!controlsEnabled) {
+      return;
+    }
     setAnim(next);
     UnrealEmbed.postMessage('LowSpecBench', 'setAnimation', next);
   };
 
   const selectZoom = (next: 'close' | 'normal' | 'far') => {
+    if (!controlsEnabled) {
+      return;
+    }
     setZoom(next);
     UnrealEmbed.postMessage('LowSpecBench', 'setCameraZoom', next);
   };
 
   const toggleShadows = () => {
+    if (!controlsEnabled) {
+      return;
+    }
     const next = !shadows;
     setShadows(next);
     UnrealEmbed.postMessage('LowSpecBench', 'setShadows', next ? 'true' : 'false');
   };
 
   const cycleOrbit = () => {
+    if (!controlsEnabled) {
+      return;
+    }
     const next = orbitSpeed === 1.0 ? 0.0 : orbitSpeed === 0.0 ? 2.0 : 1.0;
     setOrbitSpeed(next);
     UnrealEmbed.postMessage('LowSpecBench', 'setOrbitSpeed', String(next));
   };
 
   const sendPing = () => {
-    pingSentAtRef.current = Date.now();
-    UnrealEmbed.ping();
+    if (!controlsEnabled) {
+      return;
+    }
+    enqueuePing();
   };
 
   const triggerTrim = () => {
-    UnrealEmbed.postMessage('__embed', 'trimMemory', '');
+    if (!controlsEnabled) {
+      return;
+    }
+    UnrealEmbed.trimMemory();
+    setLastMessage('Requested UE 5.9 memory trim');
   };
+
+  const togglePaused = () => {
+    setPaused((prev) => {
+      const next = !prev;
+      if (next) {
+        pingSentAtQueueRef.current = [];
+      }
+      return next;
+    });
+  };
+
+  const toggleMounted = () => {
+    setMounted3D((prev) => {
+      const next = !prev;
+      if (!next) {
+        pingSentAtQueueRef.current = [];
+      }
+      return next;
+    });
+  };
+
+  const statusLabel = !mounted3D ? 'DETACHED' : paused ? 'PAUSED' : ready ? 'UE 5.9 LIVE' : 'BOOTING';
+  const statusBadgeStyle = !mounted3D
+    ? styles.badgeDetached
+    : paused || !ready
+    ? styles.badgePausedOrBoot
+    : styles.badgeReady;
 
   return (
     <View style={styles.root}>
@@ -142,7 +230,7 @@ export default function App() {
         <View style={[StyleSheet.absoluteFill, styles.unmountedBg]}>
           <Text style={styles.unmountedTitle}>3D Viewport Unmounted</Text>
           <Text style={styles.unmountedSub}>
-            Unreal Engine stays warm in memory with 0% GPU/CPU usage. Tap &quot;Mount 3D&quot; to re-attach instantly.
+            Unreal Engine rendering is suspended and memory is auto-trimmed while detached. Tap &quot;Mount 3D&quot; to re-attach instantly.
           </Text>
         </View>
       )}
@@ -152,10 +240,8 @@ export default function App() {
         {/* Top live telemetry pill */}
         <View style={styles.topCard} pointerEvents="box-none">
           <View style={styles.headerRow}>
-            <View style={[styles.badge, ready ? styles.badgeReady : styles.badgeBoot]}>
-              <Text style={styles.badgeText}>
-                {!mounted3D ? 'DETACHED' : paused ? 'PAUSED' : ready ? 'UE 5.9 LIVE' : 'BOOTING'}
-              </Text>
+            <View style={[styles.badge, statusBadgeStyle]}>
+              <Text style={styles.badgeText}>{statusLabel}</Text>
             </View>
             <Text style={styles.titleText}>Expo + Unreal-as-a-Library</Text>
           </View>
@@ -178,28 +264,35 @@ export default function App() {
             <Text style={styles.chatSender}>2D React Native Overlay ↔ 3D Unreal Bridge</Text>
             <Text style={styles.chatBody} numberOfLines={2}>
               {lastMessage}
-              {lastPongMs !== null ? `  (RTT ${lastPongMs}ms)` : ''}
+              {lastPongMs !== null && !lastMessage.startsWith('Pong from UE 5.9')
+                ? `  (Last RTT ${lastPongMs} ms)`
+                : ''}
             </Text>
           </View>
 
           <View style={styles.controlsCard}>
             <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.btnRow}>
-              <Chip label="Attack" active={anim === 'attack'} onPress={() => selectAnim('attack')} />
-              <Chip label="Jog" active={anim === 'jog'} onPress={() => selectAnim('jog')} />
-              <Chip label="Idle" active={anim === 'idle'} onPress={() => selectAnim('idle')} />
-              <Chip label={`Cam: ${zoom}`} active={zoom !== 'normal'} onPress={() => selectZoom(zoom === 'normal' ? 'close' : zoom === 'close' ? 'far' : 'normal')} />
-              <Chip label={`Orbit ${orbitSpeed}x`} active={orbitSpeed === 0} onPress={cycleOrbit} />
-              <Chip label={shadows ? 'Shadows ON' : 'Shadows OFF'} active={!shadows} onPress={toggleShadows} />
+              <Chip label="Attack" active={anim === 'attack'} disabled={!controlsEnabled} onPress={() => selectAnim('attack')} />
+              <Chip label="Jog" active={anim === 'jog'} disabled={!controlsEnabled} onPress={() => selectAnim('jog')} />
+              <Chip label="Idle" active={anim === 'idle'} disabled={!controlsEnabled} onPress={() => selectAnim('idle')} />
+              <Chip
+                label={`Cam: ${zoom}`}
+                active={zoom !== 'normal'}
+                disabled={!controlsEnabled}
+                onPress={() => selectZoom(zoom === 'normal' ? 'close' : zoom === 'close' ? 'far' : 'normal')}
+              />
+              <Chip label={`Orbit ${orbitSpeed}x`} active={orbitSpeed === 0} disabled={!controlsEnabled} onPress={cycleOrbit} />
+              <Chip label={shadows ? 'Shadows ON' : 'Shadows OFF'} active={!shadows} disabled={!controlsEnabled} onPress={toggleShadows} />
             </ScrollView>
 
             <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={styles.btnRow}>
-              <Chip label="Ping UE" onPress={sendPing} accent />
-              <Chip label="Trim RAM" onPress={triggerTrim} />
-              <Chip label={paused ? 'Resume 3D' : 'Pause 3D'} active={paused} onPress={() => setPaused((p) => !p)} />
+              <Chip label="Ping UE" onPress={sendPing} accent disabled={!controlsEnabled} />
+              <Chip label="Trim RAM" onPress={triggerTrim} disabled={!controlsEnabled} />
+              <Chip label={paused ? 'Resume 3D' : 'Pause 3D'} active={paused} onPress={togglePaused} />
               <Chip
                 label={mounted3D ? 'Unmount 3D' : 'Mount 3D'}
                 active={!mounted3D}
-                onPress={() => setMounted3D((m) => !m)}
+                onPress={toggleMounted}
               />
             </ScrollView>
           </View>
@@ -214,17 +307,25 @@ function Chip({
   onPress,
   active,
   accent,
+  disabled,
 }: {
   label: string;
   onPress: () => void;
   active?: boolean;
   accent?: boolean;
+  disabled?: boolean;
 }) {
   return (
     <TouchableOpacity
       onPress={onPress}
+      disabled={disabled}
       activeOpacity={0.75}
-      style={[styles.chip, active && styles.chipActive, accent && styles.chipAccent]}
+      style={[
+        styles.chip,
+        active && styles.chipActive,
+        accent && styles.chipAccent,
+        disabled && styles.chipDisabled,
+      ]}
     >
       <Text style={[styles.chipText, (active || accent) && styles.chipTextActive]}>{label}</Text>
     </TouchableOpacity>
@@ -283,8 +384,11 @@ const styles = StyleSheet.create({
   badgeReady: {
     backgroundColor: '#16A34A',
   },
-  badgeBoot: {
+  badgePausedOrBoot: {
     backgroundColor: '#D97706',
+  },
+  badgeDetached: {
+    backgroundColor: '#475569',
   },
   badgeText: {
     color: '#FFFFFF',
@@ -363,6 +467,9 @@ const styles = StyleSheet.create({
   chipAccent: {
     backgroundColor: '#7C3AED',
     borderColor: '#A78BFA',
+  },
+  chipDisabled: {
+    opacity: 0.45,
   },
   chipText: {
     color: '#E2E8F0',

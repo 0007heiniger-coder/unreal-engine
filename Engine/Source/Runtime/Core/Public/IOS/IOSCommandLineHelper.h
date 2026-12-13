@@ -127,10 +127,11 @@ class FIOSCommandLineHelper
 				FCommandLine::Append(*AppendCL);
 			}
 
-			if (!AdditionalCommandArgs.IsEmpty() && !FChar::IsWhitespace(AdditionalCommandArgs[0]))
+			FString TrimmedAdditionalArgs = AdditionalCommandArgs.TrimStartAndEnd();
+			if (!TrimmedAdditionalArgs.IsEmpty())
 			{
 				FCommandLine::Append(TEXT(" "));
-				FCommandLine::Append(*AdditionalCommandArgs);
+				FCommandLine::Append(*TrimmedAdditionalArgs);
 			}
 
 			// now merge the GSavedCommandLine with the rest

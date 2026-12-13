@@ -2501,12 +2501,29 @@ LD_HWASAN=1 exec $cmd";
 				string SourceSOName = AndroidToolChain.InlineArchName(OutputPath, Arch);
 				// if the source binary was UnrealGame, replace it with the new project name, when re-packaging a binary only build
 				string ApkFilename = Path.GetFileNameWithoutExtension(OutputPath).Replace("UnrealGame", ProjectName, StringComparison.Ordinal);
-				string DestApkName = Path.Combine(ProjectDirectory, "Binaries/Android/") + ApkFilename + ".apk";
+				string DestApkName = Path.Combine(ProjectDirectory, "Binaries/Android/") + ApkFilename + (bBuildAsLibrary ? ".aar" : ".apk");
 
-				// if we making multiple Apks, we need to put the architecture into the name
+				// if we making multiple Apks/AARs, we need to put the architecture into the name
 				if (bMakeSeparateApks)
 				{
 					DestApkName = AndroidToolChain.InlineArchName(DestApkName, Arch);
+				}
+
+				if (!File.Exists(DestApkName))
+				{
+					bAllInputsCurrent = false;
+					Logger.LogInformation("{DestApkName} does not exist yet, forcing repackage.", DestApkName);
+					continue;
+				}
+				if (bBuildAsLibrary)
+				{
+					string SidecarDepsPath = Path.ChangeExtension(DestApkName, ".dependencies.gradle");
+					if (!File.Exists(SidecarDepsPath))
+					{
+						bAllInputsCurrent = false;
+						Logger.LogInformation("{SidecarDepsPath} does not exist yet, forcing repackage.", SidecarDepsPath);
+						continue;
+					}
 				}
 
 				List<string> InputFiles = new List<string>();
@@ -4552,6 +4569,16 @@ dependencies.implementation('androidx.tracing:tracing:1.2.0')
 
 		public bool GetDontBundleLibrariesInAPK(UnrealTargetConfiguration Configuration, bool bIsArchive, bool bIsFromUAT)
 		{
+			if (bBuildAsLibrary)
+			{
+				if (ForceDontBundleLibrariesInAPK == true || bFastIterate)
+				{
+					throw new BuildException("bBuildAsLibrary (-BuildAsLibrary) produces a self-contained .aar and is incompatible with -FastIterate or -ForceDontBundleLibrariesInAPK=true.");
+				}
+				Logger?.LogInformation("bDontBundleLibrariesInAPK is set to false, due to bBuildAsLibrary.");
+				return false;
+			}
+
 			if (ForceDontBundleLibrariesInAPK.HasValue)
 			{
 				Logger?.LogInformation("bDontBundleLibrariesInAPK is force set to {ForceDontBundleLibrariesInAPK} via command line option.", ForceDontBundleLibrariesInAPK.Value);
@@ -5143,7 +5170,7 @@ dependencies.implementation('androidx.tracing:tracing:1.2.0')
 				return;
 			}
 
-			if (BypassGradlePackaging && !bEnableBundle && !bSkipGradleBuild && !bOnlyGradleGeneration && !bCreateFromScratch)
+			if (BypassGradlePackaging && !bEnableBundle && !bBuildAsLibrary && !bSkipGradleBuild && !bOnlyGradleGeneration && !bCreateFromScratch)
 			{
 				Logger.LogInformation("Attempting BypassGradlePackaging");
 				int BuildListComboRemaining = BuildListComboTotal;
@@ -5358,17 +5385,34 @@ dependencies.implementation('androidx.tracing:tracing:1.2.0')
 					Logger.LogInformation("bPackageDataInsideApk = {PackageDataInsideApk}", bPackageDataInsideApk);
 					if (bPackageDataInsideApk)
 					{
+						if (bBuildAsLibrary && !bOnlyGradleGeneration)
+						{
+							string Overflow1FileLocation = ProjectDirectory + "/Saved/StagedBuilds/Android" + CookFlavor + ".overflow1.obb";
+							if (File.Exists(PatchFileLocation) || File.Exists(Overflow1FileLocation))
+							{
+								throw new BuildException("bBuildAsLibrary (-BuildAsLibrary) bundles cooked assets into a single assets/main.obb.png inside the .aar and does not support split patch or overflow OBB files ({0}). Reduce staged content size or disable bAllowPatchOBBFile/bAllowOverflowOBBFiles.", PatchFileLocation);
+							}
+						}
+
 						Logger.LogInformation("Obb location {ObbFileLocation}", ObbFileLocation);
 						string ObbFileDestination = UnrealBuildPath + "/assets";
 						Logger.LogInformation("Obb destination location {ObbFileDestination}", ObbFileDestination);
+						string DestFileName = Path.Combine(ObbFileDestination, "main.obb.png"); // Need a rename to turn off compression
 						if (File.Exists(ObbFileLocation))
 						{
 							Directory.CreateDirectory(UnrealBuildPath);
 							Directory.CreateDirectory(ObbFileDestination);
 							Logger.LogInformation("Obb file exists...");
-							string DestFileName = Path.Combine(ObbFileDestination, "main.obb.png"); // Need a rename to turn off compression
 							string SrcFileName = ObbFileLocation;
 							bInApkAssetChange = CopyIfDifferent(SrcFileName, DestFileName, true, false);
+						}
+						else
+						{
+							bInApkAssetChange = SafeDeleteFile(DestFileName);
+							if (bBuildAsLibrary && bIsFromUAT && !bOnlyGradleGeneration)
+							{
+								throw new BuildException("bBuildAsLibrary (-BuildAsLibrary) requires staged main OBB at {0}, but it was not found. Package with -stage -pak so cooked assets are embedded in the .aar.", ObbFileLocation);
+							}
 						}
 					}
 					else // try to remove the file it we aren't packaging inside the APK
@@ -5382,10 +5426,15 @@ dependencies.implementation('androidx.tracing:tracing:1.2.0')
 				if (bInApkAssetChange)
 				{
 					// Workaround for Gradle bug whereby a change in the contents of assets triggers a patch build whereby main.obb.png is duplicated in the APK causing the APK to grow in size. 
-					// Workaround deletes existing Gradle output APK to rebuild when main.obb.png is modified or deleted.
+					// Workaround deletes existing Gradle output APK/AAR to rebuild when main.obb.png is modified or deleted.
 					string GradleConfig = bForDistribution ? "release" : "debug";
 					string GradeOutAPK = Path.Combine(UnrealBuildGradlePath, "app", "build", "outputs", "apk", GradleConfig, "app-" + GradleConfig + ".apk");
 					SafeDeleteFile(GradeOutAPK);
+					if (bBuildAsLibrary)
+					{
+						string GradleOutAAR = Path.Combine(UnrealBuildGradlePath, "app", "build", "outputs", "aar", "app-" + GradleConfig + ".aar");
+						SafeDeleteFile(GradleOutAAR);
+					}
 				}
 				
 				// See if we need to stage a UECommandLine.txt file in assets
@@ -5459,6 +5508,13 @@ dependencies.implementation('androidx.tracing:tracing:1.2.0')
 				// use Gradle for compile/package
 				string UnrealBuildGradleAppPath = Path.Combine(UnrealBuildGradlePath, "app");
 				string UnrealBuildGradleMainPath = Path.Combine(UnrealBuildGradleAppPath, "src", "main");
+
+				if (bBuildAsLibrary)
+				{
+					// Dynamically patch the staged app/build.gradle so library AAR builds work even when
+					// Engine/Build/Android/Java/gradle/app/build.gradle is the untouched GitDependencies stock template.
+					PatchGradleAppBuildFileForLibrary(Path.Combine(UnrealBuildGradleAppPath, "build.gradle"));
+				}
 
 				// Write the manifest to the correct locations (cache and real)
 				File.WriteAllText(Path.Combine(IntermediateAndroidPath, Arch + "_AndroidManifest.xml"), Manifest);
@@ -5805,27 +5861,202 @@ popd
 
 							if (bBuildAsLibrary && DestApkName != null)
 							{
-								// Emit sidecar .dependencies.gradle listing Maven dependencies for host apps (Android/Expo/RN).
+								// Emit sidecar .dependencies.gradle listing Maven repos and AndroidX-safe dependencies for host apps (Android/Expo/RN).
 								string SidecarDepsPath = Path.ChangeExtension(DestApkName, ".dependencies.gradle");
+								List<string> RepoLines = new List<string>();
+								HashSet<string> SeenRepos = new HashSet<string>(StringComparer.Ordinal);
+								List<string> OrderedDepKeys = new List<string>();
+								Dictionary<string, (string Config, string Group, string Artifact, string Version)> MavenDepsByKey =
+									new Dictionary<string, (string Config, string Group, string Artifact, string Version)>(StringComparer.Ordinal);
+								List<string> RawDepLines = new List<string>();
+								HashSet<string> SeenRawDeps = new HashSet<string>(StringComparer.Ordinal);
+
+								// UE's Gradle build enables Jetifier, whereas modern AndroidX host apps (Expo/RN/AGP 8+) typically do not.
+								// Translate legacy com.android.support:* coordinates to their standard AndroidX equivalents so host builds
+								// never hit duplicate-class errors (e.g. support-compat vs androidx.core).
+								Dictionary<string, string> LegacySupportToAndroidX = new Dictionary<string, string>(StringComparer.Ordinal)
+								{
+									{ "com.android.support:support-v13", "androidx.legacy:legacy-support-v13:1.0.0" },
+									{ "com.android.support:support-v4", "androidx.legacy:legacy-support-v4:1.0.0" },
+									{ "com.android.support:support-compat", "androidx.core:core:1.15.0" },
+									{ "com.android.support:support-annotations", "androidx.annotation:annotation:1.7.0" },
+									{ "com.android.support:support-media-compat", "androidx.media:media:1.0.0" },
+									{ "com.android.support:support-core-utils", "androidx.legacy:legacy-support-core-utils:1.0.0" },
+									{ "com.android.support:support-core-ui", "androidx.legacy:legacy-support-core-ui:1.0.0" },
+									{ "com.android.support:support-fragment", "androidx.fragment:fragment:1.3.6" },
+									{ "com.android.support:appcompat-v7", "androidx.appcompat:appcompat:1.2.0" },
+									{ "com.android.support:customtabs", "androidx.browser:browser:1.0.0" },
+									{ "com.android.support:recyclerview-v7", "androidx.recyclerview:recyclerview:1.2.1" },
+									{ "com.android.support:cardview-v7", "androidx.cardview:cardview:1.0.0" },
+									{ "com.android.support:design", "com.google.android.material:material:1.4.0" },
+									{ "com.android.support:exifinterface", "androidx.exifinterface:exifinterface:1.0.0" },
+									{ "com.android.support:localbroadcastmanager", "androidx.localbroadcastmanager:localbroadcastmanager:1.0.0" },
+									{ "com.android.support:multidex", "androidx.multidex:multidex:2.0.1" },
+								};
+
+								Regex SimpleMavenDepRegex = new Regex(
+									@"^(?<cfg>implementation|api|coreLibraryDesugaring)(?:\s*\(\s*|\s+)['""](?<group>[^:'""]+):(?<artifact>[^:'""]+):(?<version>[^'""]+)['""]\s*\)?\s*$",
+									RegexOptions.Compiled);
+
+								int CompareMavenVersions(string VersionA, string VersionB)
+								{
+									string[] PartsA = VersionA.Split('.', '-', '+');
+									string[] PartsB = VersionB.Split('.', '-', '+');
+									int MaxLen = Math.Max(PartsA.Length, PartsB.Length);
+									for (int i = 0; i < MaxLen; ++i)
+									{
+										string SegA = i < PartsA.Length ? PartsA[i] : "0";
+										string SegB = i < PartsB.Length ? PartsB[i] : "0";
+										bool bNumA = Int32.TryParse(SegA, NumberStyles.Integer, CultureInfo.InvariantCulture, out int NumA);
+										bool bNumB = Int32.TryParse(SegB, NumberStyles.Integer, CultureInfo.InvariantCulture, out int NumB);
+										int Cmp = (bNumA && bNumB) ? NumA.CompareTo(NumB) : String.Compare(SegA, SegB, StringComparison.Ordinal);
+										if (Cmp != 0)
+										{
+											return Cmp;
+										}
+									}
+									return 0;
+								}
+
+								void AddDepIfNew(string DepLine)
+								{
+									string Trimmed = DepLine.Trim();
+									if (String.IsNullOrEmpty(Trimmed))
+									{
+										return;
+									}
+
+									Match DepMatch = SimpleMavenDepRegex.Match(Trimmed);
+									if (DepMatch.Success)
+									{
+										string Config = DepMatch.Groups["cfg"].Value;
+										string Group = DepMatch.Groups["group"].Value;
+										string Artifact = DepMatch.Groups["artifact"].Value;
+										string Version = DepMatch.Groups["version"].Value;
+										string GroupArtifact = Group + ":" + Artifact;
+
+										if (Group.Equals("com.android.support", StringComparison.Ordinal))
+										{
+											if (LegacySupportToAndroidX.TryGetValue(GroupArtifact, out string? AndroidXCoord))
+											{
+												string[] Parts = AndroidXCoord.Split(':');
+												Logger.LogInformation("bBuildAsLibrary: Mapped legacy support dependency {Legacy} to AndroidX {AndroidX}", GroupArtifact + ":" + Version, AndroidXCoord);
+												Group = Parts[0];
+												Artifact = Parts[1];
+												Version = Parts[2];
+												GroupArtifact = Group + ":" + Artifact;
+											}
+											else
+											{
+												Logger.LogWarning("bBuildAsLibrary: Skipping unmapped legacy support dependency '{Dep}' in .dependencies.gradle to avoid AndroidX duplicate-class conflicts.", Trimmed);
+												return;
+											}
+										}
+
+										string DedupKey = Config.Equals("coreLibraryDesugaring", StringComparison.Ordinal)
+											? "coreLibraryDesugaring:" + GroupArtifact
+											: GroupArtifact;
+										if (MavenDepsByKey.TryGetValue(DedupKey, out var Existing))
+										{
+											string BestConfig = (Existing.Config == "api" || Config == "api") ? "api" : Existing.Config;
+											string BestVersion = CompareMavenVersions(Version, Existing.Version) > 0 ? Version : Existing.Version;
+											MavenDepsByKey[DedupKey] = (BestConfig, Group, Artifact, BestVersion);
+										}
+										else
+										{
+											OrderedDepKeys.Add(DedupKey);
+											MavenDepsByKey[DedupKey] = (Config, Group, Artifact, Version);
+										}
+										return;
+									}
+
+									if (Trimmed.Contains("com.android.support:", StringComparison.Ordinal))
+									{
+										Logger.LogWarning("bBuildAsLibrary: Skipping unmapped legacy support dependency '{Dep}' in .dependencies.gradle to avoid AndroidX duplicate-class conflicts.", Trimmed);
+										return;
+									}
+
+									if (SeenRawDeps.Add(Trimmed))
+									{
+										RawDepLines.Add(Trimmed);
+									}
+								}
+
+								void CollectDepsFromGradleFile(string GradleFilePath, bool bCollectRepos)
+								{
+									if (!File.Exists(GradleFilePath))
+									{
+										return;
+									}
+									foreach (string RawLine in File.ReadAllLines(GradleFilePath))
+									{
+										string Trimmed = RawLine.Trim();
+										if (Trimmed.StartsWith("//", StringComparison.Ordinal))
+										{
+											continue;
+										}
+										if (bCollectRepos && (Trimmed.StartsWith("maven ", StringComparison.Ordinal) || Trimmed.StartsWith("maven{", StringComparison.Ordinal)))
+										{
+											if (SeenRepos.Add(Trimmed))
+											{
+												RepoLines.Add(Trimmed);
+											}
+											continue;
+										}
+
+										string? NormalizedDep = null;
+										if (Trimmed.StartsWith("dependencies.implementation(", StringComparison.Ordinal) || Trimmed.StartsWith("dependencies.implementation ", StringComparison.Ordinal))
+										{
+											NormalizedDep = Trimmed.Substring("dependencies.".Length);
+										}
+										else if (Trimmed.StartsWith("dependencies.api(", StringComparison.Ordinal) || Trimmed.StartsWith("dependencies.api ", StringComparison.Ordinal))
+										{
+											NormalizedDep = Trimmed.Substring("dependencies.".Length);
+										}
+										else if (Trimmed.StartsWith("implementation ", StringComparison.Ordinal) || Trimmed.StartsWith("implementation(", StringComparison.Ordinal) ||
+											Trimmed.StartsWith("api ", StringComparison.Ordinal) || Trimmed.StartsWith("api(", StringComparison.Ordinal))
+										{
+											NormalizedDep = Trimmed;
+										}
+
+										if (NormalizedDep != null &&
+											!NormalizedDep.Contains("project(", StringComparison.Ordinal) &&
+											!NormalizedDep.Contains("fileTree(", StringComparison.Ordinal))
+										{
+											AddDepIfNew(NormalizedDep);
+										}
+									}
+								}
+
+								AddDepIfNew("coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.5'");
+								AddDepIfNew("implementation 'androidx.appcompat:appcompat:1.2.0'");
+								AddDepIfNew("implementation 'androidx.lifecycle:lifecycle-extensions:2.2.0'");
+								AddDepIfNew("implementation 'androidx.webkit:webkit:1.14.0'");
+
+								CollectDepsFromGradleFile(Path.Combine(UnrealBuildGradleAppPath, "aar-imports.gradle"), true);
+								CollectDepsFromGradleFile(Path.Combine(UnrealBuildGradleAppPath, "buildAdditions.gradle"), false);
+
 								StringBuilder SidecarDeps = new StringBuilder();
 								SidecarDeps.AppendLine("// Auto-generated by Unreal Engine (bBuildAsLibrary=true)");
 								SidecarDeps.AppendLine("// Apply this file from your host Android app's build.gradle alongside the .aar.");
-								SidecarDeps.AppendLine("dependencies {");
-								SidecarDeps.AppendLine("\tcoreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.5'");
-								SidecarDeps.AppendLine("\timplementation 'androidx.appcompat:appcompat:1.2.0'");
-								SidecarDeps.AppendLine("\timplementation 'androidx.lifecycle:lifecycle-extensions:2.2.0'");
-								SidecarDeps.AppendLine("\timplementation 'androidx.webkit:webkit:1.14.0'");
-								string AarImportsPath = Path.Combine(UnrealBuildGradleAppPath, "aar-imports.gradle");
-								if (File.Exists(AarImportsPath))
+								if (RepoLines.Count > 0)
 								{
-									foreach (string DepLine in File.ReadAllLines(AarImportsPath))
+									SidecarDeps.AppendLine("repositories {");
+									foreach (string RepoLine in RepoLines)
 									{
-										string Trimmed = DepLine.Trim();
-										if (Trimmed.StartsWith("implementation ", StringComparison.Ordinal) || Trimmed.StartsWith("implementation(", StringComparison.Ordinal) || Trimmed.StartsWith("api ", StringComparison.Ordinal))
-										{
-											SidecarDeps.AppendLine("\t" + Trimmed);
-										}
+										SidecarDeps.AppendLine("\t" + RepoLine);
 									}
+									SidecarDeps.AppendLine("}");
+								}
+								SidecarDeps.AppendLine("dependencies {");
+								foreach (string Key in OrderedDepKeys)
+								{
+									var Entry = MavenDepsByKey[Key];
+									SidecarDeps.AppendLine($"\t{Entry.Config} '{Entry.Group}:{Entry.Artifact}:{Entry.Version}'");
+								}
+								foreach (string RawDep in RawDepLines)
+								{
+									SidecarDeps.AppendLine("\t" + RawDep);
 								}
 								SidecarDeps.AppendLine("}");
 								File.WriteAllText(SidecarDepsPath, SidecarDeps.ToString());
@@ -7020,6 +7251,10 @@ import java.util.Collection;
 				}
 				else
 				{
+					if (bBuildAsLibrary)
+					{
+						Logger.LogWarning("bBuildAsLibrary: JavaLibs subproject ':{Subproject}' remains an implementation project dependency; flat AARs do not bundle sibling Gradle subprojects.", RelativePath);
+					}
 					ProjectDependencyContent.AppendLine(String.Format("\timplementation project(':{0}')", RelativePath));
 				}
 
@@ -7203,6 +7438,85 @@ import java.util.Collection;
 
 			string AARImportsFilename = Path.Combine(UnrealBuildPath, "gradle", "app", "aar-imports.gradle");
 			File.WriteAllText(AARImportsFilename, AARImportsContent.ToString());
+		}
+
+		/// <summary>
+		/// Idempotently patches the staged Intermediate gradle/app/build.gradle to support BUILD_AS_LIBRARY (.aar)
+		/// even when the engine template Engine/Build/Android/Java/gradle/app/build.gradle is the untouched GitDependencies file.
+		/// </summary>
+		private void PatchGradleAppBuildFileForLibrary(string AppBuildGradlePath)
+		{
+			if (!File.Exists(AppBuildGradlePath))
+			{
+				throw new BuildException("bBuildAsLibrary=true expected staged app/build.gradle at {0}, but it was not found.", AppBuildGradlePath);
+			}
+
+			string Content = File.ReadAllText(AppBuildGradlePath);
+			if (Content.Contains("def isLibraryBuild", StringComparison.Ordinal))
+			{
+				return;
+			}
+
+			string Patched = Regex.Replace(
+				Content,
+				@"apply\s+plugin\s*:\s*['""]com\.android\.application['""]",
+				"def isLibraryBuild = project.hasProperty('BUILD_AS_LIBRARY') && BUILD_AS_LIBRARY.toBoolean()\napply plugin: isLibraryBuild ? 'com.android.library' : 'com.android.application'");
+
+			Patched = Regex.Replace(
+				Patched,
+				@"(?s)(defaultConfig\s*\{)(.*?)(\r?\n[ \t]*\})",
+				Match =>
+				{
+					string Open = Match.Groups[1].Value;
+					string Body = Match.Groups[2].Value;
+					string Close = Match.Groups[3].Value;
+					Body = Regex.Replace(
+						Body,
+						@"(?m)^([ \t]*)((?:applicationId|targetSdkVersion|versionCode|versionName)\b[^\r\n]*)$",
+						"$1if (!isLibraryBuild) { $2 }");
+					if (!Body.Contains("consumerProguardFiles", StringComparison.Ordinal))
+					{
+						Body += "\n\t\tif (isLibraryBuild) { consumerProguardFiles 'proguard-rules.pro' }";
+					}
+					return Open + Body + Close;
+				});
+
+			Patched = Regex.Replace(
+				Patched,
+				@"description\s+['""]Copy final release APK['""]",
+				"description isLibraryBuild ? \"Copy final release AAR\" : \"Copy final release APK\"");
+			Patched = Regex.Replace(
+				Patched,
+				@"from\s+['""]build/outputs/apk/release/app-release\.apk['""]",
+				"from isLibraryBuild ? 'build/outputs/aar/app-release.aar' : 'build/outputs/apk/release/app-release.apk'");
+			Patched = Regex.Replace(
+				Patched,
+				@"rename\s*\(\s*['""]app-release\.apk['""]\s*,\s*OUTPUT_FILENAME\s*\)",
+				"rename (isLibraryBuild ? \"app-release.aar\" : \"app-release.apk\", OUTPUT_FILENAME)");
+
+			Patched = Regex.Replace(
+				Patched,
+				@"description\s+['""]Copy final debug APK['""]",
+				"description isLibraryBuild ? \"Copy final debug AAR\" : \"Copy final debug APK\"");
+			Patched = Regex.Replace(
+				Patched,
+				@"from\s+['""]build/outputs/apk/debug/app-debug\.apk['""]",
+				"from isLibraryBuild ? 'build/outputs/aar/app-debug.aar' : 'build/outputs/apk/debug/app-debug.apk'");
+			Patched = Regex.Replace(
+				Patched,
+				@"rename\s*\(\s*['""]app-debug\.apk['""]\s*,\s*OUTPUT_FILENAME\s*\)",
+				"rename (isLibraryBuild ? \"app-debug.aar\" : \"app-debug.apk\", OUTPUT_FILENAME)");
+
+			if (!Patched.Contains("com.android.library", StringComparison.Ordinal) ||
+				!Patched.Contains("consumerProguardFiles", StringComparison.Ordinal) ||
+				!Patched.Contains("app-release.aar", StringComparison.Ordinal) ||
+				!Patched.Contains("app-debug.aar", StringComparison.Ordinal))
+			{
+				throw new BuildException("Failed to dynamically patch staged {0} for bBuildAsLibrary=true; template format did not match expected com.android.application structure.", AppBuildGradlePath);
+			}
+
+			File.WriteAllText(AppBuildGradlePath, Patched);
+			Logger.LogInformation("Dynamically patched staged {AppBuildGradlePath} for BUILD_AS_LIBRARY (.aar) mode.", AppBuildGradlePath);
 		}
 	}
 }

@@ -686,7 +686,7 @@ void AndroidEGL::InitRenderSurface(bool bUseSmallSurface, bool bCreateWndSurface
 	{
 		FPlatformRect WindowSize = FAndroidWindow::GetScreenRect();
 
-		if (Surface->CachedWindowRect.Right > 0 && Surface->CachedWindowRect.Bottom > 0)
+		if (!FAndroidMisc::IsEmbeddedMode() && Surface->CachedWindowRect.Right > 0 && Surface->CachedWindowRect.Bottom > 0)
 		{
 			// If we resumed from a lost window reuse the window size, the game thread will update the window dimensions.
 			FPlatformMisc::LowLevelOutputDebugStringf(TEXT("AndroidEGL::InitRenderSurface, Using CachedWindowRect, left: %d, top: %d, right: %d, bottom: %d "), Surface->CachedWindowRect.Left, Surface->CachedWindowRect.Top, Surface->CachedWindowRect.Right, Surface->CachedWindowRect.Bottom);

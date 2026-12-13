@@ -5,13 +5,14 @@ package expo.modules.unrealembed
 
 import android.content.Context
 import android.view.ViewGroup
-import com.epicgames.unreal.UnrealEmbedHost
 import com.epicgames.unreal.UnrealEmbedView
 import expo.modules.kotlin.AppContext
 import expo.modules.kotlin.viewevent.EventDispatcher
 import expo.modules.kotlin.views.ExpoView
 
 class ExpoUnrealView(context: Context, appContext: AppContext) : ExpoView(context, appContext) {
+  override val shouldUseAndroidLayout: Boolean = true
+
   val onReady by EventDispatcher()
   val onMessage by EventDispatcher()
 
@@ -19,20 +20,6 @@ class ExpoUnrealView(context: Context, appContext: AppContext) : ExpoView(contex
 
   init {
     appContext.currentActivity?.let { embedView.setHostActivity(it) }
-
-    embedView.setReadyListener {
-      onReady(mapOf<String, Any>())
-    }
-    embedView.setMessageListener { target, method, payload ->
-      onMessage(
-        mapOf(
-          "messageTarget" to target,
-          "target" to target,
-          "method" to method,
-          "payload" to payload
-        )
-      )
-    }
 
     addView(
       embedView,
@@ -42,7 +29,30 @@ class ExpoUnrealView(context: Context, appContext: AppContext) : ExpoView(contex
 
   override fun onAttachedToWindow() {
     appContext.currentActivity?.let { embedView.setHostActivity(it) }
+    embedView.setReadyListener {
+      if (isAttachedToWindow) {
+        onReady(mapOf<String, Any>())
+      }
+    }
+    embedView.setMessageListener { target, method, payload ->
+      if (isAttachedToWindow) {
+        onMessage(
+          mapOf(
+            "messageTarget" to target,
+            "target" to target,
+            "method" to method,
+            "payload" to payload
+          )
+        )
+      }
+    }
     super.onAttachedToWindow()
+  }
+
+  override fun onDetachedFromWindow() {
+    embedView.setReadyListener(null)
+    embedView.setMessageListener(null)
+    super.onDetachedFromWindow()
   }
 
   fun setExtraCommandLine(cmdLine: String?) {

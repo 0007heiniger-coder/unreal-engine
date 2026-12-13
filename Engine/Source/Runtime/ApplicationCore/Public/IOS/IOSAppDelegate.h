@@ -350,6 +350,7 @@ APPLICATIONCORE_API
 @property (atomic) bool bHasSuspended;
 @property (atomic) bool bHasStarted;
 @property (atomic) bool bHostAppIsActive;
+@property (atomic) bool bEmbedViewAttached;
 - (void)InitializeForLibraryHost;
 - (void)ToggleSuspend:(bool)bSuspend;
 
@@ -361,6 +362,8 @@ APPLICATIONCORE_API
 - (void)handleDidEnterBackground;
 - (void)handleWillEnterForeground;
 - (void)handleDidBecomeActive;
+- (void)handleDidBecomeActiveKeepSuspended:(bool)bKeepSuspended;
+- (void)reactivateAudioAfterDeferredBecomeActive;
 - (BOOL)handleOpenURL:(NSURL *)url sourceApplication:(NSString *)sourceApplication annotation:(id)annotation;
 #if WITH_IOS_UNIVERSAL_LINKS
 - (BOOL)handleContinueUserActivity:(NSUserActivity *)userActivity;

@@ -23,6 +23,8 @@ __attribute__((visibility("default")))
 @interface UnrealEngineHost : NSObject
 
 + (instancetype)shared;
+- (instancetype)init NS_UNAVAILABLE;
++ (instancetype)new NS_UNAVAILABLE;
 
 /**
  * Lazily boots the Unreal Engine runtime once per process.
@@ -55,7 +57,7 @@ __attribute__((visibility("default")))
 - (id)addReadyListener:(UnrealEmbedReadyCallback)callback;
 - (void)removeReadyListener:(id)token;
 
-/** Optional explicit lifecycle forwarding hooks (in addition to automatic NSNotificationCenter observers). */
+/** Optional idempotent lifecycle forwarding hooks (normally handled automatically via NSNotificationCenter). */
 - (void)onWillResignActive;
 - (void)onDidEnterBackground;
 - (void)onWillEnterForeground;

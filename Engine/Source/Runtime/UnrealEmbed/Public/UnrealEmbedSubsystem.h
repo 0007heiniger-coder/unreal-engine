@@ -47,7 +47,7 @@ public:
 	void TrimMemoryForBackground();
 
 	/** Returns live runtime metrics (FPS, frame time, RAM usage, RHI) as a JSON string. */
-	UFUNCTION(BlueprintPure, Category = "UnrealEmbed")
+	UFUNCTION(BlueprintCallable, Category = "UnrealEmbed")
 	FString GetRuntimeMetricsJson() const;
 
 	/** Flush any host messages that arrived before game actors bound to OnHostMessage. */

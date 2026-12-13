@@ -85,7 +85,35 @@ public class GameApplication extends Application implements LifecycleObserver //
 		}
 		if (GameApplication.context == null) {
 			GameApplication.context = appContext.getApplicationContext();
-			isForeground = true;
+			try {
+				final Lifecycle processLifecycle = ProcessLifecycleOwner.get().getLifecycle();
+				isForeground = processLifecycle.getCurrentState().isAtLeast(Lifecycle.State.STARTED);
+				final LifecycleObserver embeddedObserver = new LifecycleObserver() {
+					@OnLifecycleEvent(Lifecycle.Event.ON_START)
+					void onEmbeddedEnterForeground() {
+						isForeground = true;
+					}
+
+					@OnLifecycleEvent(Lifecycle.Event.ON_STOP)
+					void onEmbeddedEnterBackground() {
+						isForeground = false;
+					}
+				};
+				if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+					processLifecycle.addObserver(embeddedObserver);
+				} else {
+					new android.os.Handler(android.os.Looper.getMainLooper()).post(new Runnable() {
+						@Override
+						public void run() {
+							isForeground = processLifecycle.getCurrentState().isAtLeast(Lifecycle.State.STARTED);
+							processLifecycle.addObserver(embeddedObserver);
+						}
+					});
+				}
+			} catch (Throwable t) {
+				Log.debug("GameApplication.ensureInitialized: ProcessLifecycleOwner unavailable, defaulting foreground=true: " + t.getMessage());
+				isForeground = true;
+			}
 			try {
 				NetworkChangedManager.getInstance().initNetworkCallback(GameApplication.context);
 			} catch (Exception e) {

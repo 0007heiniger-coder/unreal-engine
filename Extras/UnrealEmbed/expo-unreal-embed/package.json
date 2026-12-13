@@ -14,10 +14,17 @@
     "android",
     "ios"
   ],
-  "license": "SEE LICENSE IN LICENSE.txt",
+  "license": "UNLICENSED",
   "peerDependencies": {
+    "@expo/config-plugins": ">=8.0.0",
     "expo": ">=51.0.0",
+    "expo-modules-core": ">=1.12.0",
     "react": ">=18.0.0",
     "react-native": ">=0.74.0"
+  },
+  "peerDependenciesMeta": {
+    "@expo/config-plugins": {
+      "optional": true
+    }
   }
 }

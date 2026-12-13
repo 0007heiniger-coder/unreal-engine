@@ -169,7 +169,7 @@ void FEmbeddedCommunication::KeepAwake(FName Requester, bool bNeedsRendering)
 	if (WakeCount == nullptr)
 	{
 		// make sure it's not in the other map since we only support it in only one
-		checkf((bNeedsRendering ? GRenderingWakeMap : GTickWakeMap).Find(Requester) == nullptr, TEXT("Called KeepAwake with existing Requester (%s) that was previously had different bNeedsRendering (%d)"), *Requester.ToString(), bNeedsRendering);
+		checkf((bNeedsRendering ? GTickWakeMap : GRenderingWakeMap).Find(Requester) == nullptr, TEXT("Called KeepAwake with existing Requester (%s) that was previously had different bNeedsRendering (%d)"), *Requester.ToString(), bNeedsRendering);
 		
 		// start at 1
 		WakeMap.Add(Requester, 1);
@@ -381,14 +381,23 @@ bool FEmbeddedCommunication::TickGameThread(float DeltaTime)
 	while (bEnableTickMultipleFunctors
 		&& FPlatformTime::Seconds() < TimeSliceEnd);
 
+	bool bHasWakeRequests = false;
+	if (!bLambdaWasCalled && GTickWithoutSleepCount <= 0)
+	{
+		FScopeLock Lock(&GEmbeddedLock);
+		bHasWakeRequests = (GRenderingWakeMap.Num() > 0 || GTickWakeMap.Num() > 0);
+	}
+
 	// sleep if nothing is going on
 	if (!bLambdaWasCalled
-		&& GRenderingWakeMap.Num() == 0
-		&& GTickWakeMap.Num() == 0
+		&& !bHasWakeRequests
 		&& GTickWithoutSleepCount <= 0)
  	{
 		double IdleSleepTimeSeconds = 5.0;
 		GConfig->GetDouble(TEXT("EmbeddedCommunication"), TEXT("IdleSleepTimeSeconds"), IdleSleepTimeSeconds, GEngineIni);
+		IdleSleepTimeSeconds = FMath::IsFinite(IdleSleepTimeSeconds)
+			? FMath::Clamp(IdleSleepTimeSeconds, 0.0, static_cast<double>(MAX_uint32) / 1000.0)
+			: 0.0;
 
 		if (FEmbeddedDelegates::SleepTickDelegate.IsBound())
 		{
@@ -426,7 +435,7 @@ bool FEmbeddedCommunication::TickGameThread(float DeltaTime)
 		{
 			// Sleep for 5 seconds or until triggered
 			UE_LOGF(LogInit, VeryVerbose, "FEmbeddedCommunication Sleeping GameThread for %ls seconds...", *FString::SanitizeFloat(IdleSleepTimeSeconds));
-			const uint32 IdleSleepTimeMilliseconds = static_cast<uint32>(1000.0 * IdleSleepTimeSeconds);
+			const uint32 IdleSleepTimeMilliseconds = static_cast<uint32>(1000.0 * FMath::Max(0.0, IdleSleepTimeSeconds));
 			bool bWasTriggered = GSleepEvent->Wait(IdleSleepTimeMilliseconds);
 			UE_LOGF(LogInit, VeryVerbose, "FEmbeddedCommunication Woke up. Reason=[%ls]", bWasTriggered ? TEXT("Triggered") : TEXT("TimedOut"));
 		}

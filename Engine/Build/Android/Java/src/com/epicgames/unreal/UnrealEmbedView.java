@@ -7,12 +7,17 @@ import android.app.Activity;
 import android.content.Context;
 import android.content.ContextWrapper;
 import android.graphics.PixelFormat;
+import android.graphics.Rect;
 import android.util.AttributeSet;
 import android.view.MotionEvent;
+import android.view.Surface;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
+
+import java.util.HashSet;
+import java.util.Set;
 
 /**
  * Drop-in Android View hosting an embedded Unreal Engine 3D viewport inside any host
@@ -28,6 +33,8 @@ public class UnrealEmbedView extends FrameLayout implements SurfaceHolder.Callba
 	private boolean autoTrimOnDetach = true;
 	private boolean forwardTouchEvents = true;
 	private boolean surfaceAttached = false;
+	private SurfaceHolder pendingSurfaceHolder = null;
+	private final Set<Integer> activeTouchPointerIds = new HashSet<>();
 	private UnrealEmbedHost.MessageListener viewMessageListener = null;
 	private UnrealEmbedHost.ReadyListener viewReadyListener = null;
 
@@ -60,6 +67,9 @@ public class UnrealEmbedView extends FrameLayout implements SurfaceHolder.Callba
 		this.explicitHostActivity = new java.lang.ref.WeakReference<>(activity);
 		if (activity != null && isAttachedToWindow()) {
 			UnrealEmbedHost.ensureStarted(activity, extraCommandLine);
+			if (!surfaceAttached && pendingSurfaceHolder != null) {
+				tryAttachSurface(pendingSurfaceHolder, 0, 0);
+			}
 		}
 	}
 
@@ -72,6 +82,9 @@ public class UnrealEmbedView extends FrameLayout implements SurfaceHolder.Callba
 	}
 
 	public void setForwardTouchEvents(boolean enabled) {
+		if (this.forwardTouchEvents && !enabled) {
+			cancelActiveTouches();
+		}
 		this.forwardTouchEvents = enabled;
 	}
 
@@ -80,7 +93,7 @@ public class UnrealEmbedView extends FrameLayout implements SurfaceHolder.Callba
 			UnrealEmbedHost.removeMessageListener(viewMessageListener);
 		}
 		viewMessageListener = listener;
-		if (viewMessageListener != null) {
+		if (viewMessageListener != null && isAttachedToWindow()) {
 			UnrealEmbedHost.addMessageListener(viewMessageListener);
 		}
 	}
@@ -90,7 +103,7 @@ public class UnrealEmbedView extends FrameLayout implements SurfaceHolder.Callba
 			UnrealEmbedHost.removeReadyListener(viewReadyListener);
 		}
 		viewReadyListener = listener;
-		if (viewReadyListener != null) {
+		if (viewReadyListener != null && isAttachedToWindow()) {
 			UnrealEmbedHost.addReadyListener(viewReadyListener);
 		}
 	}
@@ -120,10 +133,14 @@ public class UnrealEmbedView extends FrameLayout implements SurfaceHolder.Callba
 		if (hostActivity != null) {
 			UnrealEmbedHost.ensureStarted(hostActivity, extraCommandLine);
 		}
+		if (!surfaceAttached && pendingSurfaceHolder != null) {
+			tryAttachSurface(pendingSurfaceHolder, 0, 0);
+		}
 	}
 
 	@Override
 	protected void onDetachedFromWindow() {
+		cancelActiveTouches();
 		if (surfaceAttached) {
 			surfaceAttached = false;
 			UnrealEmbedHost.detachSurface(this, autoTrimOnDetach);
@@ -137,24 +154,66 @@ public class UnrealEmbedView extends FrameLayout implements SurfaceHolder.Callba
 		super.onDetachedFromWindow();
 	}
 
-	@Override
-	public void surfaceCreated(SurfaceHolder holder) {
+	private void tryAttachSurface(SurfaceHolder holder, int explicitWidth, int explicitHeight) {
+		if (surfaceAttached || holder == null) {
+			return;
+		}
+		Surface surface = holder.getSurface();
+		if (surface == null || !surface.isValid()) {
+			return;
+		}
 		Activity hostActivity = resolveActivity(getContext());
 		if (hostActivity != null) {
 			UnrealEmbedHost.ensureStarted(hostActivity, extraCommandLine);
 		}
-		int w = Math.max(1, surfaceView.getWidth() > 0 ? surfaceView.getWidth() : getWidth());
-		int h = Math.max(1, surfaceView.getHeight() > 0 ? surfaceView.getHeight() : getHeight());
-		surfaceAttached = true;
-		UnrealEmbedHost.attachSurface(this, holder.getSurface(), w, h);
+		if (!UnrealEmbedHost.isStarted()) {
+			return;
+		}
+		int w = explicitWidth;
+		int h = explicitHeight;
+		if (w <= 1 || h <= 1) {
+			Rect frame = holder.getSurfaceFrame();
+			if (frame != null && frame.width() > 1 && frame.height() > 1) {
+				w = frame.width();
+				h = frame.height();
+			}
+		}
+		if (w <= 1 || h <= 1) {
+			int sw = surfaceView.getWidth() > 0 ? surfaceView.getWidth() : getWidth();
+			int sh = surfaceView.getHeight() > 0 ? surfaceView.getHeight() : getHeight();
+			if (sw > 0 && sh > 0) {
+				w = sw;
+				h = sh;
+			}
+		}
+		w = Math.max(1, w);
+		h = Math.max(1, h);
+		if (UnrealEmbedHost.attachSurface(this, surface, w, h)) {
+			surfaceAttached = true;
+		}
+	}
+
+	private void cancelActiveTouches() {
+		if (!activeTouchPointerIds.isEmpty()) {
+			int contentW = Math.max(1, getWidth() - getPaddingLeft() - getPaddingRight());
+			int contentH = Math.max(1, getHeight() - getPaddingTop() - getPaddingBottom());
+			UnrealEmbedHost.cancelActiveTouches(activeTouchPointerIds, contentW, contentH);
+			activeTouchPointerIds.clear();
+		}
+	}
+
+	@Override
+	public void surfaceCreated(SurfaceHolder holder) {
+		pendingSurfaceHolder = holder;
+		tryAttachSurface(holder, 0, 0);
 	}
 
 	@Override
 	public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
+		pendingSurfaceHolder = holder;
 		if (width > 0 && height > 0) {
 			if (!surfaceAttached) {
-				surfaceAttached = true;
-				UnrealEmbedHost.attachSurface(this, holder.getSurface(), width, height);
+				tryAttachSurface(holder, width, height);
 			} else {
 				UnrealEmbedHost.resizeSurface(this, width, height);
 			}
@@ -163,6 +222,8 @@ public class UnrealEmbedView extends FrameLayout implements SurfaceHolder.Callba
 
 	@Override
 	public void surfaceDestroyed(SurfaceHolder holder) {
+		pendingSurfaceHolder = null;
+		cancelActiveTouches();
 		if (surfaceAttached) {
 			surfaceAttached = false;
 			UnrealEmbedHost.detachSurface(this, autoTrimOnDetach);
@@ -171,8 +232,34 @@ public class UnrealEmbedView extends FrameLayout implements SurfaceHolder.Callba
 
 	@Override
 	public boolean onTouchEvent(MotionEvent event) {
-		if (forwardTouchEvents && surfaceAttached) {
-			UnrealEmbedHost.dispatchTouchEvent(event, getWidth(), getHeight());
+		if (forwardTouchEvents && surfaceAttached && event != null) {
+			final int actionMasked = event.getActionMasked();
+			switch (actionMasked) {
+				case MotionEvent.ACTION_DOWN:
+				case MotionEvent.ACTION_POINTER_DOWN:
+					activeTouchPointerIds.add(event.getPointerId(event.getActionIndex()));
+					break;
+				case MotionEvent.ACTION_UP:
+				case MotionEvent.ACTION_POINTER_UP:
+					activeTouchPointerIds.remove(event.getPointerId(event.getActionIndex()));
+					break;
+				case MotionEvent.ACTION_CANCEL:
+					activeTouchPointerIds.clear();
+					break;
+				default:
+					break;
+			}
+			int padLeft = getPaddingLeft();
+			int padTop = getPaddingTop();
+			int contentW = getWidth() - padLeft - getPaddingRight();
+			int contentH = getHeight() - padTop - getPaddingBottom();
+			if (contentW <= 0 || contentH <= 0) {
+				contentW = getWidth();
+				contentH = getHeight();
+				padLeft = 0;
+				padTop = 0;
+			}
+			UnrealEmbedHost.dispatchTouchEvent(event, contentW, contentH, padLeft, padTop);
 			return true;
 		}
 		return super.onTouchEvent(event);

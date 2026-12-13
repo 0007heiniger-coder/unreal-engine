@@ -32,6 +32,7 @@
 #include "Containers/Ticker.h"
 #include "UObject/GarbageCollection.h"
 #include "Templates/Function.h"
+#include <atomic>
 #if USE_MUTE_SWITCH_DETECTION
 #include "SharkfoodMuteSwitchDetector.h"
 #include "SharkfoodMuteSwitchDetector.m"
@@ -312,15 +313,40 @@ bool FIOSCoreDelegates::PassesPushNotificationFilters(NSDictionary* Payload)
 
 
 static IOSAppDelegate* CachedDelegate = nil;
+static std::atomic<bool> GEmbedViewAttached{false};
+
+- (bool)bEmbedViewAttached
+{
+	return GEmbedViewAttached.load(std::memory_order_acquire);
+}
+
+- (void)setBEmbedViewAttached:(bool)bAttached
+{
+	GEmbedViewAttached.store(bAttached, std::memory_order_release);
+}
 
 + (IOSAppDelegate*)GetDelegate
 {
 #if defined(UE_BUILD_IOS_LIBRARY) && UE_BUILD_IOS_LIBRARY
-	if (CachedDelegate == nil)
-	{
-		CachedDelegate = [[IOSAppDelegate alloc] init];
-		[CachedDelegate InitializeForLibraryHost];
-	}
+	static dispatch_once_t LibraryDelegateOnceToken;
+	dispatch_once(&LibraryDelegateOnceToken, ^{
+		dispatch_block_t CreateDelegateBlock = ^{
+			if (CachedDelegate == nil)
+			{
+				IOSAppDelegate* NewDelegate = [[IOSAppDelegate alloc] init];
+				[NewDelegate InitializeForLibraryHost];
+				CachedDelegate = NewDelegate;
+			}
+		};
+		if ([NSThread isMainThread])
+		{
+			CreateDelegateBlock();
+		}
+		else
+		{
+			dispatch_sync(dispatch_get_main_queue(), CreateDelegateBlock);
+		}
+	});
 #elif BUILD_EMBEDDED_APP
 	if (CachedDelegate == nil)
 	{
@@ -352,16 +378,34 @@ static IOSAppDelegate* CachedDelegate = nil;
 {
 	if (self.savedOpenUrlParameters == nil)
 	{
-		self.savedOpenUrlParameters = [[NSMutableArray alloc] init];
+		self.savedOpenUrlParameters = [[[NSMutableArray alloc] init] autorelease];
 	}
 	self.bEngineInit = false;
 	self.bPlatformInit = false;
 	self.bIsSuspended = false;
 	self.bHostAppIsActive = true;
+	self.bEmbedViewAttached = false;
+	self.bAudioSessionInitialized = false;
 	OSVersion = [[[UIDevice currentDevice] systemVersion] floatValue];
 	self.ThermalState = [[NSProcessInfo processInfo] thermalState];
-	[[UIDevice currentDevice] setBatteryMonitoringEnabled:YES];
-	self.BatteryLevel = (int)([[UIDevice currentDevice] batteryLevel] * 100.0f);
+#if !PLATFORM_TVOS
+	// Do not enable UIDevice.batteryMonitoringEnabled globally for the host app in library mode;
+	// only read battery level/state if the host already opted into battery monitoring.
+	UIDevice* UiDevice = [UIDevice currentDevice];
+	if (UiDevice.batteryMonitoringEnabled)
+	{
+		self.BatteryLevel = (int)(UiDevice.batteryLevel * 100.0f);
+		UIDeviceBatteryState State = UiDevice.batteryState;
+		self.bBatteryState = State == UIDeviceBatteryStateUnplugged || State == UIDeviceBatteryStateUnknown;
+	}
+	else
+	{
+		self.BatteryLevel = -1;
+		self.bBatteryState = false;
+	}
+	[[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(temperatureChanged:) name:NSProcessInfoThermalStateDidChangeNotification object:nil];
+	[[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(lowPowerModeChanged:) name:NSProcessInfoPowerStateDidChangeNotification object:nil];
+#endif
 }
 
 #if !PLATFORM_VISIONOS
@@ -426,6 +470,7 @@ static IOSAppDelegate* CachedDelegate = nil;
 
 -(void)dealloc
 {
+	[[NSNotificationCenter defaultCenter] removeObserver:self];
 #if !UE_BUILD_SHIPPING && !PLATFORM_TVOS
 	[ConsoleAlertController release];
 	[ConsoleHistoryValues release];
@@ -616,10 +661,12 @@ static IOSAppDelegate* CachedDelegate = nil;
         [FAppleAsyncTask ProcessAsyncTasks];
 	}
 
+#if !(defined(UE_BUILD_IOS_LIBRARY) && UE_BUILD_IOS_LIBRARY)
     dispatch_sync(dispatch_get_main_queue(),^
     {
         [UIApplication sharedApplication].idleTimerDisabled = NO;
     });
+#endif
 
 	[AutoreleasePool release];
 	FAppEntry::Shutdown();
@@ -803,6 +850,21 @@ static IOSAppDelegate* CachedDelegate = nil;
 	{
 		return;
 	}
+
+#if defined(UE_BUILD_IOS_LIBRARY) && UE_BUILD_IOS_LIBRARY
+	// In embedded library mode, the host application owns the shared AVAudioSession by default.
+	// Avoid mutating the host's category, haptics policy, or active state unless explicitly opted in.
+	bool bManageAudioSession = false;
+	if (GConfig)
+	{
+		GConfig->GetBool(TEXT("/Script/IOSRuntimeSettings.IOSRuntimeSettings"), TEXT("bManageAudioSessionInLibraryMode"), bManageAudioSession, GEngineIni);
+	}
+	if (!bManageAudioSession)
+	{
+		self.bAudioActive = bActive;
+		return;
+	}
+#endif
 	
 	self.bAudioActive = bActive;
 	
@@ -2197,6 +2259,18 @@ static FScreenOrientationRecord GetScreenOrientationRecord(UIScreen* Screen)
 extern double GCStartTime;
 - (void)handleDidBecomeActive
 {
+	[self handleDidBecomeActiveKeepSuspended:false];
+}
+
+- (void)reactivateAudioAfterDeferredBecomeActive
+{
+	[self ToggleAudioSession:true];
+	FAppEntry::RestartAudio();
+	FAppEntry::Resume(true);
+}
+
+- (void)handleDidBecomeActiveKeepSuspended:(bool)bKeepSuspended
+{
 #if !UE_BUILD_SHIPPING
 	if (FParse::Param(FCommandLine::Get(), TEXT("metalshadervalidation")))
 	{
@@ -2216,6 +2290,23 @@ extern double GCStartTime;
 
 	// make sure a GC will not timeout because it was started before entering background
     GCStartTime = FPlatformTime::Seconds();
+
+	if (bKeepSuspended)
+	{
+		// Keep engine suspended (e.g. embedded library view is detached or explicitly paused).
+		// Balance GC SkipDestroy and broadcast reactivation on the embedded game-thread queue
+		// without resuming Metal rendering or stalling the main thread.
+		if (self.bEngineInit)
+		{
+			FEmbeddedCommunication::RunOnGameThread(0, []()
+			{
+				FCoreDelegates::ApplicationHasReactivatedDelegate.Broadcast();
+			});
+			FEmbeddedCommunication::WakeGameThread();
+		}
+		return;
+	}
+
 	/*
 	 Restart any tasks that were paused (or not yet started) while the application was inactive. If the application was previously in the background, optionally refresh the user interface.
 	 */

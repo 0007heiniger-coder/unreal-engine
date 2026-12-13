@@ -31,6 +31,7 @@
 #include "Misc/OutputDeviceRedirector.h"
 #include "Misc/PathViews.h"
 #include "Misc/ScopeExit.h"
+#include "Misc/ScopeLock.h"
 #include "Misc/SecureHash.h"
 #include "Modules/ModuleManager.h"
 #include <atomic>
@@ -1325,38 +1326,93 @@ void FIOSPlatformMisc::ShareURL(const FString& URL, const FText& Description, in
 }
 
 
+#if defined(UE_BUILD_IOS_LIBRARY) && UE_BUILD_IOS_LIBRARY
+
 @interface FUECoreBundleAnchor : NSObject
 @end
 @implementation FUECoreBundleAnchor
 @end
 
+static FCriticalSection GUnrealBundlePathLock;
 static FString GUnrealAssetBundleOverridePath;
+static FString GCachedUnrealBundlePath;
+static bool bGCachedUnrealBundlePathResolved = false;
+static std::atomic<bool> bGUnrealBundlePathFastPathReady{false};
 
 void FIOSPlatformMisc::SetUnrealAssetBundlePath(const FString& InBundlePath)
 {
+	FScopeLock Lock(&GUnrealBundlePathLock);
+	if (bGCachedUnrealBundlePathResolved)
+	{
+		LowLevelOutputDebugStringf(TEXT("FIOSPlatformMisc::SetUnrealAssetBundlePath called after bundle path was resolved; ignoring '%s'.") LINE_TERMINATOR, *InBundlePath);
+		return;
+	}
 	GUnrealAssetBundleOverridePath = InBundlePath;
 }
 
 FString FIOSPlatformMisc::GetUnrealBundlePath()
 {
-	if (!GUnrealAssetBundleOverridePath.IsEmpty())
+	if (bGUnrealBundlePathFastPathReady.load(std::memory_order_acquire))
 	{
-		return GUnrealAssetBundleOverridePath;
+		return GCachedUnrealBundlePath;
 	}
 
-	NSBundle* FrameworkBundle = [NSBundle bundleForClass:[FUECoreBundleAnchor class]];
-	if (FrameworkBundle != nil)
+	FScopeLock Lock(&GUnrealBundlePathLock);
+	if (!bGCachedUnrealBundlePathResolved)
 	{
-		NSString* FrameworkPath = [FrameworkBundle bundlePath];
-		NSString* CookedPath = [FrameworkPath stringByAppendingPathComponent:@"cookeddata"];
-		if ([[NSFileManager defaultManager] fileExistsAtPath:CookedPath])
+		@autoreleasepool
 		{
-			return FString(FrameworkPath);
+			if (!GUnrealAssetBundleOverridePath.IsEmpty())
+			{
+				GCachedUnrealBundlePath = GUnrealAssetBundleOverridePath;
+			}
+			else
+			{
+				NSBundle* FrameworkBundle = [NSBundle bundleForClass:[FUECoreBundleAnchor class]];
+				NSString* ResolvedPath = nil;
+				if (FrameworkBundle != nil)
+				{
+					NSString* FrameworkPath = [FrameworkBundle bundlePath];
+					NSString* CookedPath = [FrameworkPath stringByAppendingPathComponent:@"cookeddata"];
+					if ([[NSFileManager defaultManager] fileExistsAtPath:CookedPath])
+					{
+						ResolvedPath = FrameworkPath;
+					}
+				}
+				if (ResolvedPath == nil)
+				{
+					ResolvedPath = [[NSBundle mainBundle] bundlePath];
+				}
+				GCachedUnrealBundlePath = FString(ResolvedPath);
+			}
 		}
+		bGCachedUnrealBundlePathResolved = true;
+		bGUnrealBundlePathFastPathReady.store(true, std::memory_order_release);
 	}
 
-	return FString([[NSBundle mainBundle] bundlePath]);
+	return GCachedUnrealBundlePath;
 }
+
+#else // !(defined(UE_BUILD_IOS_LIBRARY) && UE_BUILD_IOS_LIBRARY)
+
+void FIOSPlatformMisc::SetUnrealAssetBundlePath(const FString& InBundlePath)
+{
+	// No-op outside embedded iOS library builds.
+}
+
+FString FIOSPlatformMisc::GetUnrealBundlePath()
+{
+	static FString CachedMainBundlePath = []() -> FString
+	{
+		@autoreleasepool
+		{
+			return FString([[NSBundle mainBundle] bundlePath]);
+		}
+	}();
+	return CachedMainBundlePath;
+}
+
+#endif // defined(UE_BUILD_IOS_LIBRARY) && UE_BUILD_IOS_LIBRARY
 
 FString FIOSPlatformMisc::LoadTextFileFromPlatformPackage(const FString& RelativePath)
 {

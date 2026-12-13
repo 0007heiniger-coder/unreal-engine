@@ -2,6 +2,7 @@
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
 import ExpoModulesCore
+import Foundation
 
 #if canImport(UnrealEngine)
 import UnrealEngine
@@ -19,13 +20,17 @@ public class ExpoUnrealEmbedModule: Module {
 
     Function("setPaused") { (paused: Bool) in
       #if canImport(UnrealEngine)
-      UnrealEngineHost.shared().setRenderingPaused(paused)
+      DispatchQueue.main.async {
+        UnrealEngineHost.shared().setRenderingPaused(paused)
+      }
       #endif
     }
 
     Function("trimMemory") {
       #if canImport(UnrealEngine)
-      UnrealEngineHost.shared().trimMemory()
+      DispatchQueue.main.async {
+        UnrealEngineHost.shared().trimMemory()
+      }
       #endif
     }
 
@@ -44,16 +49,16 @@ public class ExpoUnrealEmbedModule: Module {
         view.setExtraCommandLine(cmdLine)
       }
 
-      Prop("paused") { (view: ExpoUnrealView, paused: Bool) in
-        view.setPaused(paused)
+      Prop("paused") { (view: ExpoUnrealView, paused: Bool?) in
+        view.setPaused(paused ?? false)
       }
 
-      Prop("autoTrimOnDetach") { (view: ExpoUnrealView, enabled: Bool) in
-        view.setAutoTrimOnDetach(enabled)
+      Prop("autoTrimOnDetach") { (view: ExpoUnrealView, enabled: Bool?) in
+        view.setAutoTrimOnDetach(enabled ?? true)
       }
 
-      Prop("forwardTouchEvents") { (view: ExpoUnrealView, enabled: Bool) in
-        view.setForwardTouchEvents(enabled)
+      Prop("forwardTouchEvents") { (view: ExpoUnrealView, enabled: Bool?) in
+        view.setForwardTouchEvents(enabled ?? true)
       }
     }
   }

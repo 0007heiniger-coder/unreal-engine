@@ -22,6 +22,8 @@ FAppEventManager* FAppEventManager::sInstance = NULL;
 
 FAppEventManager* FAppEventManager::GetInstance()
 {
+	static FCriticalSection InstanceLock;
+	FScopeLock Lock(&InstanceLock);
 	if(!sInstance)
 	{
 		sInstance = new FAppEventManager();

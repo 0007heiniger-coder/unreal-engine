@@ -39,9 +39,14 @@ dependencies {
   def aarFile = configuredAar != null
     ? rootProject.file(configuredAar.toString())
     : rootProject.file("app/libs/unrealLibrary.aar")
-  if (aarFile.exists()) {
-    compileOnly files(aarFile)
+  if (!aarFile.exists()) {
+    throw new GradleException(
+      "[expo-unreal-embed] Unreal Engine Android AAR not found at: ${aarFile.absolutePath}. " +
+      "Configure \"androidAarPath\" in the expo-unreal-embed plugin in app.json and run `npx expo prebuild --platform android`, " +
+      "or set `unrealEmbed.aarPath` in android/gradle.properties."
+    )
   }
+  compileOnly files(aarFile)
 }
 
 def safeExtGet(prop, fallback) {

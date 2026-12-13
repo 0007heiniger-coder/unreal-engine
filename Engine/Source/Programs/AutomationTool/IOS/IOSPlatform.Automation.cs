@@ -657,7 +657,7 @@ public class IOSPlatform : ApplePlatform
 	{
 		base.PreBuildAgenda(Build, Agenda, Params);
 
-		if (IOSLibraryPackager.IsBuildAsLibraryRequested(Params))
+		if (TargetPlatformType == UnrealTargetPlatform.IOS && IOSLibraryPackager.IsBuildAsLibraryRequested(Params))
 		{
 			string FrameworkName = IOSLibraryPackager.GetLibraryFrameworkName(Params);
 			foreach (UnrealBuild.BuildTarget Target in Agenda.Targets)
@@ -682,7 +682,7 @@ public class IOSPlatform : ApplePlatform
 
 	public override void Package(ProjectParams Params, DeploymentContext SC, int WorkingCL)
 	{
-		if (IOSLibraryPackager.IsBuildAsLibrary(Params, SC))
+		if (TargetPlatformType == UnrealTargetPlatform.IOS && IOSLibraryPackager.IsBuildAsLibrary(Params, SC))
 		{
 			IOSLibraryPackager.PackageLibrary(Params, SC, Logger);
 			PrintRunTime();
@@ -722,7 +722,7 @@ public class IOSPlatform : ApplePlatform
 
 
 			// copy the plist (only if code signing, as it's protected by the code sign blob in the executable and can't be modified independently)
-			if (!IOSLibraryPackager.IsBuildAsLibrary(Params, SC) && GetCodeSignDesirability(Params))
+			if (!(TargetPlatformType == UnrealTargetPlatform.IOS && IOSLibraryPackager.IsBuildAsLibrary(Params, SC)) && GetCodeSignDesirability(Params))
 			{
 				// this would be FooClient when making a client-only build
 				string TargetName = SC.StageExecutables[0].Split("-".ToCharArray())[0];
@@ -851,7 +851,7 @@ public class IOSPlatform : ApplePlatform
 
 	public override void GetFilesToArchive(ProjectParams Params, DeploymentContext SC)
 	{
-		if (IOSLibraryPackager.IsBuildAsLibrary(Params, SC))
+		if (TargetPlatformType == UnrealTargetPlatform.IOS && IOSLibraryPackager.IsBuildAsLibrary(Params, SC))
 		{
 			IOSLibraryPackager.ArchiveLibrary(Params, SC, Logger);
 			return;
@@ -1807,7 +1807,7 @@ public class IOSPlatform : ApplePlatform
 					GenerateOnDemandResourcesPlist (ChunkData, SC.StageDirectory.FullName);
 				}*/
 
-		if (IOSLibraryPackager.IsBuildAsLibrary(Params, SC))
+		if (TargetPlatformType == UnrealTargetPlatform.IOS && IOSLibraryPackager.IsBuildAsLibrary(Params, SC))
 		{
 			Logger.LogInformation("IOSLibraryPackager: Skipping Xcode stub .app staging (bBuildAsLibrary=true).");
 			return;

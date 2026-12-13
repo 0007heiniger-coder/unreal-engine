@@ -34,6 +34,7 @@ void ALowSpecBenchHUD::BeginPlay()
 		if (UUnrealEmbedSubsystem* EmbedSub = GI->GetSubsystem<UUnrealEmbedSubsystem>())
 		{
 			EmbedSub->OnHostMessage.AddDynamic(this, &ALowSpecBenchHUD::HandleEmbedHostMessage);
+			EmbedSub->FlushPendingHostMessages();
 		}
 	}
 }
@@ -69,6 +70,7 @@ void ALowSpecBenchHUD::DrawHUD()
 	{
 		WindowStartTime = Now;
 		LastLogTime = Now;
+		LastEmbedTelemetryTime = Now;
 	}
 
 	WindowFrames++;
@@ -153,16 +155,16 @@ void ALowSpecBenchHUD::DrawHUD()
 	{
 		LastEmbedTelemetryTime = Now;
 		const FString TelemetryJson = FString::Printf(
-			TEXT("{\"fps\":%.1f,\"avgMs\":%.2f,\"usedMB\":%.1f,\"freeMB\":%.1f,\"totalMB\":%.1f,\"resX\":%d,\"resY\":%d,\"rhi\":\"%s\",\"gpu\":\"%s\",\"uObjects\":%d}"),
-			SmoothedFPS,
-			WindowAvgMs,
-			UsedMB,
-			FreeMB,
-			TotalMB,
+			TEXT("{\"fps\":%s,\"avgMs\":%s,\"usedMB\":%s,\"freeMB\":%s,\"totalMB\":%s,\"resX\":%d,\"resY\":%d,\"rhi\":\"%s\",\"gpu\":\"%s\",\"uObjects\":%d}"),
+			*FUnrealEmbedBridge::FormatJsonNumber(SmoothedFPS, 1),
+			*FUnrealEmbedBridge::FormatJsonNumber(WindowAvgMs, 2),
+			*FUnrealEmbedBridge::FormatJsonNumber(UsedMB, 1),
+			*FUnrealEmbedBridge::FormatJsonNumber(FreeMB, 1),
+			*FUnrealEmbedBridge::FormatJsonNumber(TotalMB, 1),
 			ResX,
 			ResY,
-			*RHIName.Replace(TEXT("\""), TEXT("\\\"")),
-			*GPUName.Replace(TEXT("\""), TEXT("\\\"")),
+			*FUnrealEmbedBridge::EscapeJsonString(RHIName),
+			*FUnrealEmbedBridge::EscapeJsonString(GPUName),
 			NumUObjects);
 		FUnrealEmbedBridge::SendMessageToHost(TEXT("LowSpecBench"), TEXT("telemetry"), TelemetryJson);
 	}
