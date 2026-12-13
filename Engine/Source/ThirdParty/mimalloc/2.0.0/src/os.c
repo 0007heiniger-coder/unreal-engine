@@ -47,6 +47,14 @@ terms of the MIT license. A copy of the license can be found in the file
 #if !TARGET_IOS_IPHONE && !TARGET_IOS_SIMULATOR
 #include <mach/vm_statistics.h>
 #endif
+#ifdef __cplusplus
+extern "C" {
+#endif
+extern int g_ue_apple_mimalloc_reusable;
+int g_ue_apple_mimalloc_reusable = 0;
+#ifdef __cplusplus
+}
+#endif
 #endif
 #if defined(__HAIKU__)
 #define madvise posix_madvise
@@ -806,23 +814,65 @@ static bool mi_os_commitx(void* addr, size_t size, bool commit, bool conservativ
   }
   #else
   // macOSX and others.
-  if (commit) {
-    // commit: ensure we can access the area
-    err = mprotect(start, csize, (PROT_READ | PROT_WRITE));
-    if (err != 0) { err = errno; }
-  } 
-  else {
-    #if defined(MADV_DONTNEED)
-    // decommit: use MADV_DONTNEED as it decreases rss immediately (unlike MADV_FREE)
-    err = madvise(start, csize, MADV_DONTNEED);
-    #else
-    // decommit: just disable access
-    err = mprotect(start, csize, PROT_NONE);
-    if (err != 0) { err = errno; }
+  #if defined(__APPLE__)
+  if (__atomic_load_n(&g_ue_apple_mimalloc_reusable, __ATOMIC_RELAXED) != 0) {
+    if (commit) {
+      // commit: ensure we can access the area and clear reusable flag if needed
+      err = mprotect(start, csize, (PROT_READ | PROT_WRITE));
+      if (err != 0) { err = errno; }
       #if defined(MADV_FREE_REUSE)
-      while ((err = madvise(start, csize, MADV_FREE_REUSE)) != 0 && errno == EAGAIN) { errno = 0; }
+      if (err == 0 && csize > 0) {
+        int madv_err;
+        while ((madv_err = madvise(start, csize, MADV_FREE_REUSE)) != 0 && errno == EAGAIN) { errno = 0; }
+        if (madv_err != 0 && errno != EINVAL) {
+          err = errno;
+        }
+      }
       #endif
-    #endif
+    }
+    else {
+      #if defined(MADV_FREE_REUSABLE)
+      // Must mark MADV_FREE_REUSABLE before any PROT_NONE protection (XNU returns EPERM on PROT_NONE).
+      while ((err = madvise(start, csize, MADV_FREE_REUSABLE)) != 0 && errno == EAGAIN) { errno = 0; }
+      if (err != 0) {
+        if (errno == EINVAL || errno == EPERM) {
+          err = madvise(start, csize, MADV_DONTNEED);
+          if (err != 0) { err = errno; }
+        }
+        else {
+          err = errno;
+        }
+      }
+      #elif defined(MADV_DONTNEED)
+      err = madvise(start, csize, MADV_DONTNEED);
+      if (err != 0) { err = errno; }
+      #else
+      err = mprotect(start, csize, PROT_NONE);
+      if (err != 0) { err = errno; }
+      #endif
+    }
+  }
+  else
+  #endif
+  {
+    if (commit) {
+      // commit: ensure we can access the area
+      err = mprotect(start, csize, (PROT_READ | PROT_WRITE));
+      if (err != 0) { err = errno; }
+    }
+    else {
+      #if defined(MADV_DONTNEED)
+      // decommit: use MADV_DONTNEED as it decreases rss immediately (unlike MADV_FREE)
+      err = madvise(start, csize, MADV_DONTNEED);
+      #else
+      // decommit: just disable access
+      err = mprotect(start, csize, PROT_NONE);
+      if (err != 0) { err = errno; }
+        #if defined(MADV_FREE_REUSE)
+        while ((err = madvise(start, csize, MADV_FREE_REUSE)) != 0 && errno == EAGAIN) { errno = 0; }
+        #endif
+      #endif
+    }
   }
   #endif
   if (err != 0) {
@@ -861,7 +911,15 @@ static bool mi_os_resetx(void* addr, size_t size, bool reset, mi_stats_t* stats)
   if (csize == 0) return true;  // || _mi_os_is_huge_reserved(addr)
   if (reset) _mi_stat_increase(&stats->reset, csize);
         else _mi_stat_decrease(&stats->reset, csize);
-  if (!reset) return true; // nothing to do on unreset!
+  if (!reset) {
+    #if defined(__APPLE__) && defined(MADV_FREE_REUSE)
+    if (__atomic_load_n(&g_ue_apple_mimalloc_reusable, __ATOMIC_RELAXED) != 0) {
+      int madv_err;
+      while ((madv_err = madvise(start, csize, MADV_FREE_REUSE)) != 0 && errno == EAGAIN) { errno = 0; }
+    }
+    #endif
+    return true;
+  }
 
   #if (MI_DEBUG>1)
   if (MI_SECURE==0) {

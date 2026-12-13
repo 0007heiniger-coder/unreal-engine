@@ -7,6 +7,7 @@
 ==============================================================================================*/
 
 #pragma once
+#include <atomic>
 #include "GenericPlatform/GenericPlatformMemory.h"
 #include "Apple/ApplePlatformMemory.h"
 
@@ -17,6 +18,18 @@ struct CORE_API FIOSPlatformMemory : public FApplePlatformMemory
 {
     // added this for now because Crashlytics doesn't properly break up different callstacks all ending in UE_LOG(LogXXX, Fatal, ...)
     [[noreturn]] static void OnOutOfMemory(uint64 Size, uint32 Alignment);
+
+	static std::atomic<FGenericPlatformMemoryStats::EMemoryPressureStatus> MemoryPressureStatus;
+
+	static FORCEINLINE FGenericPlatformMemoryStats::EMemoryPressureStatus GetMemoryPressureStatus()
+	{
+		return MemoryPressureStatus.load(std::memory_order_relaxed);
+	}
+
+	static FORCEINLINE void SetMemoryPressureStatus(FGenericPlatformMemoryStats::EMemoryPressureStatus InStatus)
+	{
+		MemoryPressureStatus.store(InStatus, std::memory_order_relaxed);
+	}
 };
 
 typedef FIOSPlatformMemory FPlatformMemory;

@@ -97,6 +97,13 @@ void ReadSurfaceDataInternal(FMetalDevice* Device, FRHITexture* TextureRHI, FInt
 		return;
 	}
 
+	if (Texture->framebufferOnly())
+	{
+		FMemory::Memzero(OutData.GetData(), sizeof(ColorType) * OutData.Num());
+		UE_LOGF(LogRHI, Warning, "Skipping RHIReadSurfaceData because the texture is framebufferOnly.");
+		return;
+	}
+
 	if (GMetalUseTexGetBytes && Surface->GetDesc().Format != PF_DepthStencil && Surface->GetDesc().Format != PF_ShadowDepth)
 	{
 		SCOPE_CYCLE_COUNTER(STAT_MetalTexturePageOffTime);
@@ -295,13 +302,21 @@ bool FMetalDynamicRHI::RHIReadViewportDataDirect(uint32& OutWidth, uint32& OutHe
         Texture = BackBuffer->GetCurrentTexture();
     }
 	
-    if(!Texture)
-    {
+	if (!Texture)
+	{
 		OutData.Empty();
 
 		UE_LOGF(LogRHI, Error, "Trying to read from an uninitialised texture.");
-        return false;
-    }
+		return false;
+	}
+
+	if (Texture->framebufferOnly())
+	{
+		OutData.Empty();
+
+		UE_LOGF(LogRHI, Warning, "Skipping RHIReadViewportDataDirect because the backbuffer texture is framebufferOnly.");
+		return false;
+	}
 
 	const uint32 Stride = GPixelFormats[BackBuffer->GetDesc().Format].BlockBytes * OutWidth;
 	const uint32 BytesPerImage = Stride * OutHeight;
@@ -358,6 +373,13 @@ void FMetalDynamicRHI::RHIReadSurfaceFloatData(FRHITexture* TextureRHI, FIntRect
         UE_LOGF(LogRHI, Error, "Trying to read from an uninitialised texture.");
         return;
     }
+
+	if (Texture->framebufferOnly())
+	{
+		OutData.Empty();
+		UE_LOGF(LogRHI, Warning, "Skipping RHIReadSurfaceFloatData because the texture is framebufferOnly.");
+		return;
+	}
     
 	// verify the input image format (but don't crash)
 	if (Surface->GetDesc().Format != PF_FloatRGBA)
@@ -436,6 +458,13 @@ void FMetalDynamicRHI::RHIRead3DSurfaceFloatData(FRHITexture* TextureRHI,FIntRec
 	if(!Texture)
 	{
 		UE_LOGF(LogRHI, Error, "Trying to read from an uninitialised texture.");
+		return;
+	}
+
+	if (Texture->framebufferOnly())
+	{
+		OutData.Empty();
+		UE_LOGF(LogRHI, Warning, "Skipping RHIRead3DSurfaceFloatData because the texture is framebufferOnly.");
 		return;
 	}
 	

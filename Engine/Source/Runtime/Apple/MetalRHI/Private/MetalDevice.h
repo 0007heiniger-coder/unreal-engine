@@ -121,6 +121,7 @@ public:
 	MTLSharedEventPtr CreateSharedEvent();
 	
 	void DrainHeap();
+	void DrainUnusedPools();
 	void GarbageCollect();
 	
 	FMetalTempAllocator* GetTransferAllocator()

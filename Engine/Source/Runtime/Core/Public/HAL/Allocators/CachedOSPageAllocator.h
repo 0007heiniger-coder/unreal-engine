@@ -15,11 +15,17 @@ protected:
 	{
 		void*  Ptr;
 		SIZE_T ByteSize;
+#if PLATFORM_APPLE
+		bool   bMarkedReusable;
+#endif
 
 		FFreePageBlock() 
 		{
 			Ptr      = nullptr;
 			ByteSize = 0;
+#if PLATFORM_APPLE
+			bMarkedReusable = false;
+#endif
 		}
 	};
 

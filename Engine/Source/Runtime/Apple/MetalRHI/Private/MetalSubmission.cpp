@@ -30,6 +30,20 @@ static TAutoConsoleVariable<int32> CVarMetalRHIUseSubmissionThread(
 #define METAL_USE_INTERRUPT_THREAD 1
 #define METAL_USE_SUBMISSION_THREAD 1
 
+int32 GAppleSiliconMetalRHIFixes =
+#if PLATFORM_IOS
+	1;
+#else
+	0;
+#endif
+static FAutoConsoleVariableRef CVarAppleSiliconMetalRHIFixes(
+	TEXT("r.AppleSilicon.MetalRHIFixes"),
+	GAppleSiliconMetalRHIFixes,
+	TEXT("When enabled (1), enable targeted MetalRHI correctness fixes (timestamp microsecond precision, thread-safe shader converter compiler).\n")
+	TEXT("  0: Off (stock behavior)\n")
+	TEXT("  1: Enabled (default on iOS)\n"),
+	ECVF_ReadOnly | ECVF_RenderThreadSafe);
+
 class FMetalThread final : private FRunnable
 {
 public:
@@ -795,7 +809,9 @@ FMetalDynamicRHI::FProcessResult FMetalDynamicRHI::ProcessInterruptQueue()
 					// Only seen empty command buffers at the very end of a frame
 					
 					// Convert seconds to microseconds
-					TimestampQuery->Result = uint64(CmdBuffer->GPUEndTime()) * 1000000;
+					TimestampQuery->Result = (__atomic_load_n(&GAppleSiliconMetalRHIFixes, __ATOMIC_RELAXED) != 0)
+						? uint64(CmdBuffer->GPUEndTime() * 1000000.0)
+						: (uint64(CmdBuffer->GPUEndTime()) * 1000000);
 					
 					if(TimestampQuery->Result == 0)
 					{

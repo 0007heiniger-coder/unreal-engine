@@ -585,7 +585,20 @@ struct FMetalShaderBinder
 				else
 				{
 					MTLTexturePtr Tex = Surface->GetCurrentTexture();
-					StateCache.SetShaderTexture(Stage, Tex.get(), Index, (MTL::ResourceUsage)(MTL::ResourceUsageRead | MTL::ResourceUsageSample));
+					if (Tex && Tex->framebufferOnly())
+					{
+						static bool bWarnedFramebufferOnlySample = false;
+						if (!bWarnedFramebufferOnlySample)
+						{
+							bWarnedFramebufferOnlySample = true;
+							UE_LOGF(LogMetal, Warning, "Skipping shader sample binding of framebufferOnly presentable backbuffer; set ios.Metal.FramebufferOnly=0 if sampling the backbuffer (e.g. UMG BackgroundBlur).");
+						}
+						StateCache.SetShaderTexture(Stage, nullptr, Index, MTL::ResourceUsage(0));
+					}
+					else
+					{
+						StateCache.SetShaderTexture(Stage, Tex.get(), Index, (MTL::ResourceUsage)(MTL::ResourceUsageRead | MTL::ResourceUsageSample));
+					}
 				}
 			}
 			else

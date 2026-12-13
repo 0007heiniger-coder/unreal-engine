@@ -33,6 +33,13 @@ static FAutoConsoleVariableRef CVarIOSMetalCacheLayer(
 	ECVF_ReadOnly
 );
 
+static TAutoConsoleVariable<int32> CVarIOSMetalFramebufferOnly(
+	TEXT("ios.Metal.FramebufferOnly"),
+	0,
+	TEXT("When non-zero on iOS (and non-HDR, non-intermediate, non-bindless, non-offscreen), sets CAMetalLayer.framebufferOnly=YES to enable hardware lossless swapchain compression. Leave 0 if using UMG BackgroundBlur or backbuffer readback/screenshots. (default = 0)\n"),
+	ECVF_Default
+);
+
 #if !PLATFORM_TVOS && !PLATFORM_VISIONOS
 static float GIOSRotationCoverTimeout = 1.0f;
 static FAutoConsoleVariableRef CVarIOSRotationCoverTimeout(
@@ -208,7 +215,8 @@ MTL::Device* GMetalDevice = nullptr;
 		// set the device on the rendering layer and provide a pixel format
 		MetalLayer.device = (__bridge id<MTLDevice>)MetalDevice;
 		MetalLayer.pixelFormat = MTLPixelFormatBGRA8Unorm;
-		MetalLayer.framebufferOnly = NO;
+		const bool bUseFramebufferOnly = (CVarIOSMetalFramebufferOnly.GetValueOnAnyThread() != 0) && !FParse::Param(FCommandLine::Get(), TEXT("MetalOffscreenOnly"));
+		MetalLayer.framebufferOnly = bUseFramebufferOnly ? YES : NO;
 		
 		if (GIOSMetalCacheLayer > 0)
 		{

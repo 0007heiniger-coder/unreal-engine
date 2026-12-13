@@ -7,7 +7,13 @@
 
 #pragma once
 
+#include <atomic>
 #include "Runtime/Core/Private/HAL/PThreadRunnableThread.h"
+#include "Apple/PreAppleSystemHeaders.h"
+#include <pthread/qos.h>
+#include "Apple/PostAppleSystemHeaders.h"
+
+extern CORE_API std::atomic<int32> GAppleSiliconThreadQoS;
 
 /**
 * Apple implementation of the Process OS functions
@@ -17,6 +23,8 @@ class FRunnableThreadApple : public FRunnableThreadPThread
 public:
     FRunnableThreadApple()
     :   Pool(NULL)
+    ,   DesiredQoSPriority(static_cast<int32>(TPri_Num))
+    ,   bPreRunCompleted(false)
     {
     }
 
@@ -26,12 +34,104 @@ public:
 		FRunnableThreadPThread_DestructorBody();
 	}
 
+	using FRunnableThreadPThread::SetThreadPriority;
+
+protected:
+	struct FAppleThreadQoS
+	{
+		qos_class_t Class;
+		int RelativePriority;
+	};
+
+	virtual void SetThreadPriority(pthread_t InThread, EThreadPriority NewPriority) override
+	{
+		if (GAppleSiliconThreadQoS.load(std::memory_order_relaxed) != 0)
+		{
+			DesiredQoSPriority.store(static_cast<int32>(NewPriority), std::memory_order_release);
+			if (pthread_equal(InThread, pthread_self()))
+			{
+				const FAppleThreadQoS QoS = TranslateToQoS(NewPriority);
+				(void)pthread_set_qos_class_self_np(QoS.Class, QoS.RelativePriority);
+				return;
+			}
+			if (!bPreRunCompleted.load(std::memory_order_acquire))
+			{
+				// PreRun() on the target thread will apply DesiredQoSPriority without opting out of QoS.
+				return;
+			}
+			// Cross-thread runtime priority change after PreRun(): Darwin has no remote QoS API, so fall back cleanly.
+		}
+		FRunnableThreadPThread::SetThreadPriority(InThread, NewPriority);
+	}
+
 private:
+	static FAppleThreadQoS TranslateToQoS(EThreadPriority Priority)
+	{
+		// Keep foreground/background TaskGraph workers (TPri_SlightlyBelowNormal / TPri_BelowNormal)
+		// in QOS_CLASS_USER_INITIATED with negative relative priority so AMP iPhones schedule parallel
+		// rendering, culling, and animation tasks on P-cores rather than demoting them to E-cores,
+		// and map TPri_Lowest to QOS_CLASS_UTILITY to avoid QOS_CLASS_BACKGROUND disk I/O throttling.
+		switch (Priority)
+		{
+			case TPri_TimeCritical:
+				return { QOS_CLASS_USER_INTERACTIVE, 0 };
+			case TPri_Highest:
+				return { QOS_CLASS_USER_INTERACTIVE, -2 };
+			case TPri_AboveNormal:
+				return { QOS_CLASS_USER_INITIATED, 0 };
+			case TPri_Normal:
+				return { QOS_CLASS_USER_INITIATED, -2 };
+			case TPri_SlightlyBelowNormal:
+				return { QOS_CLASS_USER_INITIATED, -6 };
+			case TPri_BelowNormal:
+				return { QOS_CLASS_USER_INITIATED, -10 };
+			case TPri_Lowest:
+				return { QOS_CLASS_UTILITY, 0 };
+			case TPri_Num:
+			default:
+				return { QOS_CLASS_USER_INITIATED, -2 };
+		}
+	}
+
+	virtual int CreateThreadWithName(pthread_t* HandlePtr, pthread_attr_t* AttrPtr, PthreadEntryPoint Proc, void* Arg, const ANSICHAR* Name) override
+	{
+		if (GAppleSiliconThreadQoS.load(std::memory_order_relaxed) != 0)
+		{
+			const FAppleThreadQoS QoS = TranslateToQoS(ThreadPriority);
+			if (AttrPtr != nullptr)
+			{
+				(void)pthread_attr_set_qos_class_np(AttrPtr, QoS.Class, QoS.RelativePriority);
+				return FRunnableThreadPThread::CreateThreadWithName(HandlePtr, AttrPtr, Proc, Arg, Name);
+			}
+
+			pthread_attr_t LocalAttr;
+			if (pthread_attr_init(&LocalAttr) == 0)
+			{
+				(void)pthread_attr_set_qos_class_np(&LocalAttr, QoS.Class, QoS.RelativePriority);
+				const int Result = FRunnableThreadPThread::CreateThreadWithName(HandlePtr, &LocalAttr, Proc, Arg, Name);
+				pthread_attr_destroy(&LocalAttr);
+				return Result;
+			}
+		}
+
+		return FRunnableThreadPThread::CreateThreadWithName(HandlePtr, AttrPtr, Proc, Arg, Name);
+	}
+
 	/**
 	 * Allows a platform subclass to setup anything needed on the thread before running the Run function
 	 */
 	virtual void PreRun() override
 	{
+		if (GAppleSiliconThreadQoS.load(std::memory_order_relaxed) != 0)
+		{
+			const int32 DesiredRaw = DesiredQoSPriority.load(std::memory_order_acquire);
+			const EThreadPriority EffectivePriority = (DesiredRaw != static_cast<int32>(TPri_Num))
+				? static_cast<EThreadPriority>(DesiredRaw)
+				: ThreadPriority;
+			const FAppleThreadQoS QoS = TranslateToQoS(EffectivePriority);
+			(void)pthread_set_qos_class_self_np(QoS.Class, QoS.RelativePriority);
+		}
+		bPreRunCompleted.store(true, std::memory_order_release);
 		//@todo - zombie - This and the following build somehow. It makes no sense to me. -astarkey
 		Pool = FPlatformMisc::CreateAutoreleasePool();
 		pthread_setname_np(TCHAR_TO_ANSI(*ThreadName));
@@ -90,5 +190,7 @@ private:
 	}
     
     void*      Pool;
+	std::atomic<int32> DesiredQoSPriority;
+	std::atomic<bool> bPreRunCompleted;
 };
 

@@ -21,6 +21,7 @@
 #include "HAL/LowLevelMemTracker.h"
 #include "Templates/AlignmentTemplates.h"
 
+#include <atomic>
 #include <stdlib.h>
 #include "Misc/AssertionMacros.h"
 #include "Misc/CoreStats.h"
@@ -40,7 +41,10 @@
 #include <libproc.h>
 #endif
 #if PLATFORM_IOS
+#include "IOS/IOSPlatformMemory.h"
 #include "IOS/IOSPlatformMisc.h"
+#include "Misc/CoreDelegates.h"
+#include <dispatch/dispatch.h>
 #include <os/proc.h>
 #endif
 #include <CoreFoundation/CFBase.h>
@@ -320,6 +324,41 @@ struct FAppleMallocRouter final : public T
 
 FMalloc* FApplePlatformMemory::BaseAllocator()
 {
+#if PLATFORM_IOS
+	static dispatch_once_t IOSMemoryPressureOnceToken;
+	static dispatch_source_t _Nullable IOSMemoryPressureSource = nullptr;
+	dispatch_once(&IOSMemoryPressureOnceToken, ^{
+		// Single combined dispatch source preserves Darwin event ordering on wake/coalescing
+		// and avoids redundant manual retains under MRC (dispatch_source_create returns +1).
+		const unsigned long PressureMask =
+			DISPATCH_MEMORYPRESSURE_NORMAL |
+			DISPATCH_MEMORYPRESSURE_WARN |
+			DISPATCH_MEMORYPRESSURE_CRITICAL;
+		IOSMemoryPressureSource = dispatch_source_create(DISPATCH_SOURCE_TYPE_MEMORYPRESSURE, 0, PressureMask, dispatch_get_main_queue());
+		if (IOSMemoryPressureSource != nullptr)
+		{
+			dispatch_source_set_event_handler(IOSMemoryPressureSource, ^{
+				const unsigned long EventFlags = dispatch_source_get_data(IOSMemoryPressureSource);
+				if ((EventFlags & DISPATCH_MEMORYPRESSURE_CRITICAL) != 0)
+				{
+					FIOSPlatformMemory::SetMemoryPressureStatus(FGenericPlatformMemoryStats::EMemoryPressureStatus::Critical);
+					FIOSPlatformMisc::HandleLowMemoryWarning();
+				}
+				else if ((EventFlags & DISPATCH_MEMORYPRESSURE_WARN) != 0)
+				{
+					FIOSPlatformMemory::SetMemoryPressureStatus(FGenericPlatformMemoryStats::EMemoryPressureStatus::Warning);
+					FIOSPlatformMisc::HandleLowMemoryWarning();
+				}
+				else if ((EventFlags & DISPATCH_MEMORYPRESSURE_NORMAL) != 0)
+				{
+					FIOSPlatformMemory::SetMemoryPressureStatus(FGenericPlatformMemoryStats::EMemoryPressureStatus::Nominal);
+				}
+			});
+			dispatch_activate(IOSMemoryPressureSource);
+		}
+	});
+#endif
+
 	static FMalloc* Instance = nullptr;
 	if (Instance != nullptr)
 	{
@@ -382,7 +421,18 @@ FMalloc* FApplePlatformMemory::BaseAllocator()
 FPlatformMemoryStats FApplePlatformMemory::GetStats()
 {
 	const FPlatformMemoryConstants& MemoryConstants = FPlatformMemory::GetConstants();
-	static FPlatformMemoryStats MemoryStats;
+	FPlatformMemoryStats MemoryStats;
+	static std::atomic<uint64> PeakUsedPhysical{0};
+	static std::atomic<uint64> PeakUsedVirtual{0};
+
+	auto UpdateAtomicPeak = [](std::atomic<uint64>& PeakAtomic, uint64 CurrentValue) -> uint64
+	{
+		uint64 PrevPeak = PeakAtomic.load(std::memory_order_relaxed);
+		while (CurrentValue > PrevPeak && !PeakAtomic.compare_exchange_weak(PrevPeak, CurrentValue, std::memory_order_relaxed))
+		{
+		}
+		return FMath::Max(PrevPeak, CurrentValue);
+	};
 	
 	// Gather platform memory stats for the host and the specific process.
 	vm_statistics64 Stats{};
@@ -422,17 +472,14 @@ FPlatformMemoryStats FApplePlatformMemory::GetStats()
 	NSCAssert(ret == 0, @"Could not get rusage: %i.", errno); // Look up in `man errno`.
 			
 	MemoryStats.UsedPhysical = rusage_payload.ri_phys_footprint;
-
-	if(MemoryStats.UsedPhysical > MemoryStats.PeakUsedPhysical)
-	{
-		MemoryStats.PeakUsedPhysical = MemoryStats.UsedPhysical;
-	}
+	MemoryStats.PeakUsedPhysical = UpdateAtomicPeak(PeakUsedPhysical, MemoryStats.UsedPhysical);
 
 	MemoryStats.UsedVirtual = ProcessStats.virtual_size;
-	if(MemoryStats.UsedVirtual > MemoryStats.PeakUsedVirtual)
-	{
-		MemoryStats.PeakUsedVirtual = MemoryStats.UsedVirtual;
-	}
+	MemoryStats.PeakUsedVirtual = UpdateAtomicPeak(PeakUsedVirtual, MemoryStats.UsedVirtual);
+
+#if PLATFORM_IOS
+	MemoryStats.MemoryPressureStatus = FIOSPlatformMemory::GetMemoryPressureStatus();
+#endif
 	
 	return MemoryStats;
 }

@@ -27,6 +27,20 @@
 	#define FMETALTEXTUREMASK_MAX UINT32_MAX
 #endif
 
+static int32 GAppleSiliconGuardedDontCare =
+#if PLATFORM_IOS
+	1;
+#else
+	0;
+#endif
+static FAutoConsoleVariableRef CVarAppleSiliconGuardedDontCare(
+	TEXT("r.AppleSilicon.GuardedDontCare"),
+	GAppleSiliconGuardedDontCare,
+	TEXT("When enabled (1), preserve LoadActionDontCare when not mid-pass restarting and viewport covers full attachment extent, and preserve StoreActionDontCare when explicitly requested without discarding read-only depth.\n")
+	TEXT("  0: Off (stock behavior)\n")
+	TEXT("  1: Enabled (default on iOS)\n"),
+	ECVF_RenderThreadSafe);
+
 static MTL::TriangleFillMode TranslateFillMode(ERasterizerFillMode FillMode)
 {
 	switch (FillMode)
@@ -445,6 +459,7 @@ void FMetalStateCache::SetComputeShader(FMetalComputeShader* InComputeShader, co
 bool FMetalStateCache::SetRenderPassInfo(FRHIRenderPassInfo const& InRenderTargets, FMetalQueryBufferRef QueryBuffer)
 {
 	bool bNeedsSet = false;
+	const bool bIsMidPassRestart = GetHasValidRenderTarget() || bIsParallelContext || (InRenderTargets.SubpassHint != ESubpassHint::None);
 	
 	// see if our new Info matches our previous Info
 	if (NeedsToSetRenderTarget(InRenderTargets))
@@ -609,7 +624,7 @@ bool FMetalStateCache::SetRenderPassInfo(FRHIRenderPassInfo const& InRenderTarge
 				bUseResolvedTexture = (
 					Surface.MSAATexture && 
 					Surface.MSAATexture->storageMode() == MTL::StorageModeMemoryless &&
-					HighLevelLoadAction == ERenderTargetLoadAction::ELoad);
+					HighLevelLoadAction != ERenderTargetLoadAction::EClear);
 #endif
 				
 				bool bMemoryless = false;
@@ -818,7 +833,14 @@ bool FMetalStateCache::SetRenderPassInfo(FRHIRenderPassInfo const& InRenderTarge
 				bNeedsClear |= (DepthAttachment->loadAction() == MTL::LoadActionClear);
 				
 				ERenderTargetStoreAction HighLevelStoreAction = (Surface.MSAATexture && !bDepthStencilSampleCountMismatchFixup) ? ERenderTargetStoreAction::EMultisampleResolve : DepthStoreAction;
-				if (bUsingDepth && (HighLevelStoreAction == ERenderTargetStoreAction::ENoAction || bDepthStencilSampleCountMismatchFixup))
+				const bool bAllowDepthStoreDontCare =
+					(GAppleSiliconGuardedDontCare != 0)
+					&& !bIsMidPassRestart
+					&& !bDepthStencilSampleCountMismatchFixup
+					&& !Surface.MSAATexture
+					&& !RenderPassInfo.DepthStencilRenderTarget.ResolveTarget
+					&& RenderPassInfo.DepthStencilRenderTarget.ExclusiveDepthStencil.IsDepthWrite();
+				if (bUsingDepth && ((HighLevelStoreAction == ERenderTargetStoreAction::ENoAction && !bAllowDepthStoreDontCare) || bDepthStencilSampleCountMismatchFixup))
 				{
 					if (DepthSampleCount > 1)
 					{
@@ -847,10 +869,12 @@ bool FMetalStateCache::SetRenderPassInfo(FRHIRenderPassInfo const& InRenderTarge
 						HighLevelStoreAction = ERenderTargetStoreAction::ENoAction;
 					}
 				}
-                else
-                {
-                	HighLevelStoreAction = DepthStoreAction;
-                }
+				else if (!bDepthStencilSampleCountMismatchFixup && !Surface.MSAATexture)
+				{
+					HighLevelStoreAction = (DepthStoreAction == ERenderTargetStoreAction::ENoAction && !bAllowDepthStoreDontCare)
+						? ERenderTargetStoreAction::EStore
+						: DepthStoreAction;
+				}
 #endif
                 //needed to quiet the metal validation that runs when you end renderpass. (it requires some kind of 'resolve' for an msaa target)
 				//But with deferredstore we don't set the real one until submit time.
@@ -904,7 +928,14 @@ bool FMetalStateCache::SetRenderPassInfo(FRHIRenderPassInfo const& InRenderTarge
 				bNeedsClear |= (StencilAttachment->loadAction() == MTL::LoadActionClear);
 				
 				ERenderTargetStoreAction HighLevelStoreAction = StencilStoreAction;
-				if (bUsingStencil && (HighLevelStoreAction == ERenderTargetStoreAction::ENoAction || bDepthStencilSampleCountMismatchFixup))
+				const bool bAllowStencilStoreDontCare =
+					(GAppleSiliconGuardedDontCare != 0)
+					&& !bIsMidPassRestart
+					&& !bDepthStencilSampleCountMismatchFixup
+					&& (StencilTexture->sampleCount() == 1)
+					&& !RenderPassInfo.DepthStencilRenderTarget.ResolveTarget
+					&& RenderPassInfo.DepthStencilRenderTarget.ExclusiveDepthStencil.IsStencilWrite();
+				if (bUsingStencil && ((HighLevelStoreAction == ERenderTargetStoreAction::ENoAction && !bAllowStencilStoreDontCare) || bDepthStencilSampleCountMismatchFixup))
 				{
 					HighLevelStoreAction = ERenderTargetStoreAction::EStore;
 				}
@@ -917,9 +948,11 @@ bool FMetalStateCache::SetRenderPassInfo(FRHIRenderPassInfo const& InRenderTarge
 					HighLevelStoreAction = ERenderTargetStoreAction::ENoAction;
 					StencilAttachment->setLoadAction(MTL::LoadActionClear);
 				}
-				else
+				else if (!bDepthStencilSampleCountMismatchFixup && StencilTexture->sampleCount() == 1)
 				{
-					HighLevelStoreAction = StencilStoreAction;
+					HighLevelStoreAction = (StencilStoreAction == ERenderTargetStoreAction::ENoAction && !bAllowStencilStoreDontCare)
+						? ERenderTargetStoreAction::EStore
+						: StencilStoreAction;
 				}
 #endif
 				
@@ -2088,7 +2121,7 @@ void FMetalStateCache::CommitComputeResources(FMetalCommandEncoder* Compute)
 #endif
 }
 
-void FMetalStateCache::StartRenderPass(const FRHIRenderPassInfo& InInfo, FMetalQueryBufferRef QueryBuffer, MTL::RenderPassDescriptor* InDesc, bool bInIsParallelContext)
+void FMetalStateCache::StartRenderPass(const FRHIRenderPassInfo& InInfo, FMetalQueryBufferRef QueryBuffer, MTL::RenderPassDescriptor* InDesc, bool bInIsParallelContext, bool bInIsParallelParent)
 {
 	bIsParallelContext = bInIsParallelContext;
 	
@@ -2101,24 +2134,88 @@ void FMetalStateCache::StartRenderPass(const FRHIRenderPassInfo& InInfo, FMetalQ
 	ERenderTargetLoadAction StencilLoadAction = GetLoadAction(StencilActions);
 	ERenderTargetStoreAction StencilStoreAction = GetStoreAction(StencilActions);
 
+	const bool bGuardedDontCare = (GAppleSiliconGuardedDontCare != 0);
+	const bool bIsMidPassRestart = bInIsParallelContext || bInIsParallelParent || (InDesc != nullptr) || (Info.SubpassHint != ESubpassHint::None);
+	bool bFullAttachmentRenderArea = false;
+	if (bGuardedDontCare && !bIsMidPassRestart)
+	{
+		uint32 TargetWidth = 0;
+		uint32 TargetHeight = 0;
+		bool bUniformExtent = true;
+
+		for (int32 RenderTargetIndex = 0; RenderTargetIndex < Info.GetNumColorRenderTargets(); ++RenderTargetIndex)
+		{
+			const FRHIRenderPassInfo::FColorEntry& Entry = Info.ColorRenderTargets[RenderTargetIndex];
+			if (Entry.RenderTarget)
+			{
+				const FRHITextureDesc& Desc = Entry.RenderTarget->GetDesc();
+				const uint32 W = FMath::Max<uint32>((uint32)(Desc.Extent.X >> Entry.MipIndex), 1u);
+				const uint32 H = FMath::Max<uint32>((uint32)(Desc.Extent.Y >> Entry.MipIndex), 1u);
+				if (TargetWidth == 0)
+				{
+					TargetWidth = W;
+					TargetHeight = H;
+				}
+				else if (TargetWidth != W || TargetHeight != H)
+				{
+					bUniformExtent = false;
+				}
+			}
+		}
+
+		if (Info.DepthStencilRenderTarget.DepthStencilTarget)
+		{
+			const FRHITextureDesc& DepthDesc = Info.DepthStencilRenderTarget.DepthStencilTarget->GetDesc();
+			const uint32 W = FMath::Max<uint32>((uint32)DepthDesc.Extent.X, 1u);
+			const uint32 H = FMath::Max<uint32>((uint32)DepthDesc.Extent.Y, 1u);
+			if (TargetWidth == 0)
+			{
+				TargetWidth = W;
+				TargetHeight = H;
+			}
+			else if (TargetWidth != W || TargetHeight != H)
+			{
+				bUniformExtent = false;
+			}
+		}
+
+		// Do NOT test cached Viewport[0] here: RHIBeginRenderPass calls StartRenderPass BEFORE RHISetViewport,
+		// so Viewport[0] belongs to the previous pass. Honor the RHI ENoAction contract (matching Vulkan's
+		// VK_ATTACHMENT_LOAD_OP_DONT_CARE) when attachments are uniform and not constrained by a sub-rect ResolveRect.
+		const bool bResolveRectCoversExtent = !Info.ResolveRect.IsValid()
+			|| (Info.ResolveRect.X1 == 0 && Info.ResolveRect.Y1 == 0
+				&& (uint32)Info.ResolveRect.X2 >= TargetWidth && (uint32)Info.ResolveRect.Y2 >= TargetHeight);
+
+		bFullAttachmentRenderArea = (TargetWidth > 0 && TargetHeight > 0 && bUniformExtent && bResolveRectCoversExtent);
+	}
+	const bool bAllowDontCareLoad = bGuardedDontCare && !bIsMidPassRestart && bFullAttachmentRenderArea;
+
 	if (Info.DepthStencilRenderTarget.DepthStencilTarget)
-	{	
-		if (DepthLoadAction != ERenderTargetLoadAction::EClear)
+	{
+		const FMetalSurface* DepthSurface = GetMetalSurfaceFromRHITexture(Info.DepthStencilRenderTarget.DepthStencilTarget);
+		const bool bDepthIsMSAA = (DepthSurface != nullptr && DepthSurface->MSAATexture.get() != nullptr);
+		if (DepthLoadAction != ERenderTargetLoadAction::EClear && (!bAllowDontCareLoad || DepthLoadAction != ERenderTargetLoadAction::ENoAction))
 		{
 			DepthLoadAction = ERenderTargetLoadAction::ELoad;
 		}
 		if (Info.DepthStencilRenderTarget.ExclusiveDepthStencil.IsDepthWrite())
 		{
-			DepthStoreAction = ERenderTargetStoreAction::EStore;
+			if (!bGuardedDontCare || bIsMidPassRestart || bDepthIsMSAA || DepthStoreAction != ERenderTargetStoreAction::ENoAction || Info.DepthStencilRenderTarget.ResolveTarget)
+			{
+				DepthStoreAction = ERenderTargetStoreAction::EStore;
+			}
 		}
 
-		if (StencilLoadAction != ERenderTargetLoadAction::EClear)
+		if (StencilLoadAction != ERenderTargetLoadAction::EClear && (!bAllowDontCareLoad || StencilLoadAction != ERenderTargetLoadAction::ENoAction))
 		{
 			StencilLoadAction = ERenderTargetLoadAction::ELoad;
 		}
 		if (Info.DepthStencilRenderTarget.ExclusiveDepthStencil.IsStencilWrite())
 		{
-			StencilStoreAction = ERenderTargetStoreAction::EStore;
+			if (!bGuardedDontCare || bIsMidPassRestart || bDepthIsMSAA || StencilStoreAction != ERenderTargetStoreAction::ENoAction || Info.DepthStencilRenderTarget.ResolveTarget)
+			{
+				StencilStoreAction = ERenderTargetStoreAction::EStore;
+			}
 		}
 		
 		DepthActions = MakeRenderTargetActions(DepthLoadAction, DepthStoreAction);
@@ -2134,9 +2231,12 @@ void FMetalStateCache::StartRenderPass(const FRHIRenderPassInfo& InInfo, FMetalQ
 		
 		if (LoadAction == ERenderTargetLoadAction::EClear)
 		{
-			StoreAction = ERenderTargetStoreAction::EStore;
+			if (!bGuardedDontCare || bIsMidPassRestart || StoreAction != ERenderTargetStoreAction::ENoAction || RenderTargetView.ResolveTarget != nullptr)
+			{
+				StoreAction = ERenderTargetStoreAction::EStore;
+			}
 		}
-		else
+		else if (!bAllowDontCareLoad || LoadAction != ERenderTargetLoadAction::ENoAction)
 		{
 			LoadAction = ERenderTargetLoadAction::ELoad;
 		}

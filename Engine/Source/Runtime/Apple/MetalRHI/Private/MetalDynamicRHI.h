@@ -7,6 +7,7 @@
 
 #pragma once 
 
+#include <atomic>
 #include "CoreMinimal.h"
 #include "IMetalDynamicRHI.h"
 
@@ -313,6 +314,9 @@ private:
 	class FMetalThread* InterruptThread = nullptr;
 	
 	TQueue<TArray<FMetalPayload*>*, EQueueMode::Mpsc> PendingPayloadsForSubmission;
+
+	FDelegateHandle MemoryTrimDelegateHandle;
+	std::atomic<bool> bPendingDrainUnusedPools{false};
 };
 
 ENUM_CLASS_FLAGS(FMetalDynamicRHI::EQueueStatus);

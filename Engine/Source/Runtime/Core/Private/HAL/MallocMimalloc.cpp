@@ -16,6 +16,10 @@
 #include "Math/UnrealMathUtility.h"
 #include "Thirdparty/IncludeMiMalloc.h"
 
+#if PLATFORM_APPLE
+#include "Misc/CoreDelegates.h"
+#include "Misc/DelayedAutoRegister.h"
+#endif
 #if PLATFORM_MAC
 #include "Templates/AlignmentTemplates.h"
 #endif
@@ -35,8 +39,114 @@ int32 GMiMallocMemoryResetDelay = 10000;
 
 namespace UE::Mimalloc
 {
+#if PLATFORM_APPLE
+	extern "C" { extern int g_ue_apple_mimalloc_reusable; }
+
+	static FMallocMimalloc* GMimallocInstance = nullptr;
+	static int32 GAppleSiliconMimallocReusable =
+#if PLATFORM_IOS
+		1;
+#else
+		0;
+#endif
+	static int32 GAppleSiliconMimallocResetDelayMs = 500;
+	static bool GAppleSiliconLowLevelTrimRegistered = false;
+
+	static void EnsureLowLevelTrimDelegateRegistered()
+	{
+		if (!GAppleSiliconLowLevelTrimRegistered && GMimallocInstance != nullptr && UE::Private::GMalloc != nullptr)
+		{
+			GAppleSiliconLowLevelTrimRegistered = true;
+			FCoreDelegates::GetLowLevelAllocatorMemoryTrimDelegate().AddLambda([]()
+			{
+				if (GMimallocInstance != nullptr && GAppleSiliconMimallocReusable != 0)
+				{
+					GMimallocInstance->Trim(true);
+				}
+			});
+		}
+	}
+
+	static void ApplyAppleSiliconMimallocSettings()
+	{
+		const bool bEnable = (GAppleSiliconMimallocReusable != 0);
+		__atomic_store_n(&g_ue_apple_mimalloc_reusable, bEnable ? 1 : 0, __ATOMIC_RELAXED);
+
+		if (bEnable)
+		{
+#if MI_MALLOC_VERSION == 212
+			mi_option_set(mi_option_purge_decommits, 1);
+			mi_option_set(mi_option_abandoned_page_purge, 1);
+			mi_option_set(mi_option_purge_delay, FMath::Max(0, GAppleSiliconMimallocResetDelayMs));
+#else
+			mi_option_set(mi_option_page_reset, 1);
+			mi_option_set(mi_option_segment_reset, 1);
+			mi_option_set(mi_option_reset_delay, FMath::Max(0, GAppleSiliconMimallocResetDelayMs));
+#endif
+
+			EnsureLowLevelTrimDelegateRegistered();
+			if (GMimallocInstance != nullptr && UE::Private::GMalloc != nullptr)
+			{
+				GMimallocInstance->Trim(true);
+			}
+		}
+		else
+		{
+#if AGGRESSIVE_MEMORY_SAVING
+#	if MI_MALLOC_VERSION == 212
+			mi_option_set(mi_option_deprecated_page_reset, 1);
+			mi_option_set(mi_option_abandoned_page_purge, 1);
+			mi_option_set(mi_option_deprecated_segment_reset, 1);
+			mi_option_set(mi_option_purge_delay, 0);
+#	else
+			mi_option_set(mi_option_page_reset, 1);
+			mi_option_set(mi_option_segment_reset, 1);
+			mi_option_set(mi_option_reset_delay, 0);
+#	endif
+#else
+#	if MI_MALLOC_VERSION == 212
+			mi_option_set(mi_option_abandoned_page_purge, 0);
+			mi_option_set(mi_option_purge_delay, GMiMallocMemoryResetDelay);
+#	else
+			mi_option_set(mi_option_page_reset, 0);
+			mi_option_set(mi_option_segment_reset, 0);
+			mi_option_set(mi_option_reset_delay, GMiMallocMemoryResetDelay);
+#	endif
+#endif
+		}
+	}
+
+	static FAutoConsoleVariableRef CVarAppleSiliconMimallocReusable(
+		TEXT("r.AppleSilicon.MimallocReusable"),
+		GAppleSiliconMimallocReusable,
+		TEXT("Startup setting on Apple Silicon (default 1 on iOS): enables Darwin MADV_FREE_REUSABLE/MADV_FREE_REUSE decommit/commit accounting and page/segment purging when mimalloc is active."),
+		ECVF_ReadOnly);
+
+	static FAutoConsoleVariableRef CVarAppleSiliconMimallocResetDelayMs(
+		TEXT("r.AppleSilicon.MimallocResetDelayMs"),
+		GAppleSiliconMimallocResetDelayMs,
+		TEXT("Startup purge/reset delay in milliseconds used by mimalloc when r.AppleSilicon.MimallocReusable is enabled."),
+		ECVF_ReadOnly);
+
+	static FDelayedAutoRegisterHelper GAppleSiliconMimallocAutoRegister(
+		EDelayedRegisterRunPhase::StartOfEnginePreInit,
+		[]()
+		{
+			if (GMimallocInstance != nullptr)
+			{
+				EnsureLowLevelTrimDelegateRegistered();
+			}
+		});
+#endif // PLATFORM_APPLE
+
 	static void ApplyMemoryResetDelayChange(IConsoleVariable* InConsolveVariable = nullptr)
 	{
+#if PLATFORM_APPLE
+		if (GMimallocInstance != nullptr && GAppleSiliconMimallocReusable != 0)
+		{
+			return;
+		}
+#endif
 		mi_option_set(mi_option_reset_delay, GMiMallocMemoryResetDelay);
 	}
 
@@ -124,6 +234,15 @@ FMallocMimalloc::FMallocMimalloc()
 #endif
 
 	UE::Mimalloc::SetupTrackingIfAvailable();
+#if PLATFORM_APPLE
+	UE::Mimalloc::GMimallocInstance = this;
+	// Apply Apple Silicon reusable-page flag and options immediately during allocator construction
+	// (before concurrent threads start allocating) rather than waiting for StartOfEnginePreInit.
+	if (UE::Mimalloc::GAppleSiliconMimallocReusable != 0)
+	{
+		UE::Mimalloc::ApplyAppleSiliconMimallocSettings();
+	}
+#endif
 }
 
 void* FMallocMimalloc::TryMalloc( SIZE_T Size, uint32 Alignment )

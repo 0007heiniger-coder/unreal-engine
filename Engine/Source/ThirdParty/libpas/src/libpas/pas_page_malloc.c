@@ -29,6 +29,7 @@
 #if LIBPAS_ENABLED
 
 #include "pas_page_malloc.h"
+#include "ue_include/pas_scavenger_ue.h"
 
 #include <errno.h>
 #include <math.h>
@@ -53,6 +54,7 @@ size_t pas_page_malloc_cached_alignment_shift;
 
 #if PAS_OS(DARWIN)
 bool pas_page_malloc_decommit_zero_fill = false;
+static int pas_ue_darwin_madv_reuse_enabled = 0;
 #endif /* PAS_OS(DARWIN) */
 
 #if PAS_OS(LINUX)
@@ -346,7 +348,12 @@ static void commit_impl(void* ptr, size_t size, bool do_mprotect, pas_mmap_capab
     if (should_mprotect_posix(do_mprotect, mmap_capability))
         PAS_SYSCALL(mprotect((void*)base_as_int, end_as_int - base_as_int, PROT_READ | PROT_WRITE));
 
-#if PAS_OS(LINUX) || PAS_PLATFORM(PLAYSTATION)
+#if PAS_OS(DARWIN)
+    if (__atomic_load_n(&pas_ue_darwin_madv_reuse_enabled, __ATOMIC_RELAXED) != 0) {
+        while (madvise((void*)base_as_int, end_as_int - base_as_int, MADV_FREE_REUSE) == -1
+            && (errno == EAGAIN || errno == EINTR)) { }
+    }
+#elif PAS_OS(LINUX) || PAS_PLATFORM(PLAYSTATION)
     /* We don't need to call madvise to map page. */
 #elif PAS_OS(FREEBSD)
     PAS_SYSCALL(madvise(ptr, size, MADV_NORMAL));
@@ -449,6 +456,15 @@ void pas_page_malloc_deallocate(void* ptr, size_t size)
 #endif
 
     pas_page_malloc_num_allocated_bytes -= size;
+}
+
+PAS_API void pas_ue_set_darwin_madv_reuse(bool enable)
+{
+#if PAS_OS(DARWIN)
+    __atomic_store_n(&pas_ue_darwin_madv_reuse_enabled, enable ? 1 : 0, __ATOMIC_RELAXED);
+#else
+    (void)enable;
+#endif
 }
 
 #endif /* LIBPAS_ENABLED */

@@ -38,9 +38,29 @@
 #include "verse_heap_mark_bits_page_commit_controller_ue.h"
 #include "verse_heap_ue.h"
 
+#if PLATFORM_APPLE
+#include <pthread/qos.h>
+#endif
 #include <stdarg.h>
 
 LLM_DEFINE_TAG(Libpas);
+
+#if PLATFORM_APPLE
+namespace
+{
+static TAutoConsoleVariable<int32> CVarAppleSiliconVerseHeapTrim(
+	TEXT("r.AppleSilicon.VerseHeapTrim"),
+#if PLATFORM_IOS
+	1,
+#else
+	0,
+#endif
+	TEXT("When non-zero on Apple Silicon (default 1 on iOS), enables libpas Darwin MADV_FREE_REUSE recommit pairing, utility QoS on the Verse GC thread, memory-pressure libpas scavenging, and live verse.HeapMinimumTrigger scaling."),
+	ECVF_Default);
+
+static size_t GAppleSiliconLastSurvivingBytes = 0;
+}
+#endif
 
 namespace Verse
 {
@@ -57,6 +77,9 @@ std::byte* FHeap::EmergentTypeBase;
 bool FHeap::bWithoutThreading;
 FThread* FHeap::CollectorThread;
 FDelegateHandle FHeap::OnLLMTickHandle;
+#if PLATFORM_APPLE
+FDelegateHandle FHeap::OnAppleSiliconMemoryTrimHandle;
+#endif
 UE::FMutex FHeap::GlobalRootMutex;
 TNeverDestroyed<TArray<FGlobalHeapRoot*>> FHeap::GlobalRoots;
 UE::FMutex FHeap::GlobalCensusRootMutex;
@@ -156,6 +179,12 @@ void FHeap::Initialize()
 		bIsInitialized = true;
 
 		OnLLMTickHandle = FCoreDelegates::OnLowLevelMemTrackerTick.AddStatic(&FHeap::OnLowLevelMemTrackerTick);
+#if PLATFORM_APPLE
+		OnAppleSiliconMemoryTrimHandle = FCoreDelegates::GetLowLevelAllocatorMemoryTrimDelegate().AddStatic(&FHeap::OnAppleSiliconMemoryTrim);
+		CVarAppleSiliconVerseHeapTrim.AsVariable()->SetOnChangedCallback(FConsoleVariableDelegate::CreateStatic(&FHeap::OnAppleSiliconVerseHeapTrimChanged));
+		CVarHeapMinimumTrigger.AsVariable()->SetOnChangedCallback(FConsoleVariableDelegate::CreateStatic(&FHeap::OnAppleSiliconMinimumTriggerChanged));
+		pas_ue_set_darwin_madv_reuse(CVarAppleSiliconVerseHeapTrim.GetValueOnAnyThread() != 0);
+#endif
 
 		if (!FPlatformProcess::SupportsMultithreading())
 		{
@@ -167,7 +196,12 @@ void FHeap::Initialize()
 			pas_scavenger_suspend();
 		}
 
-		CollectorThread = new FThread(TEXT("Verse GC Thread"), CollectorThreadMain, 0, TPri_Normal, FThreadAffinity(), FThread::Forkable);
+#if PLATFORM_APPLE
+		const EThreadPriority CollectorPriority = (CVarAppleSiliconVerseHeapTrim.GetValueOnAnyThread() != 0) ? TPri_BelowNormal : TPri_Normal;
+#else
+		const EThreadPriority CollectorPriority = TPri_Normal;
+#endif
+		CollectorThread = new FThread(TEXT("Verse GC Thread"), CollectorThreadMain, 0, CollectorPriority, FThreadAffinity(), FThread::Forkable);
 
 		// Create the main thread context, regardless of whether we are about to enable or disable FrankenGC.
 		FIOContext Context = FIOContext::CreateForManualStackScanning();
@@ -201,6 +235,12 @@ void FHeap::Deinitialize()
 		FIOContext Context = RunningContext.RelinquishAccessForManualStackScanning();
 		Context.ReleaseForManualStackScanning();
 		FCoreDelegates::OnLowLevelMemTrackerTick.Remove(OnLLMTickHandle);
+#if PLATFORM_APPLE
+		CVarAppleSiliconVerseHeapTrim.AsVariable()->SetOnChangedCallback(FConsoleVariableDelegate());
+		CVarHeapMinimumTrigger.AsVariable()->SetOnChangedCallback(FConsoleVariableDelegate());
+		FCoreDelegates::GetLowLevelAllocatorMemoryTrimDelegate().Remove(OnAppleSiliconMemoryTrimHandle);
+		OnAppleSiliconMemoryTrimHandle.Reset();
+#endif
 	}
 }
 
@@ -273,13 +313,71 @@ void FHeap::CollectorThreadBody(FIOContext Context)
 
 	NormalizeWithoutThreadingAtCollectionStart();
 
+#if PLATFORM_APPLE
+	bool bAppliedUtilityQoS = false;
+#endif
 	UE_LOGF(LogVerseGC, Verbose, "GC thread starting!");
 	for (;;)
 	{
 		WaitForTrigger(Context);
+#if PLATFORM_APPLE
+		const bool bWantUtilityQoS = (CVarAppleSiliconVerseHeapTrim.GetValueOnAnyThread() != 0);
+		if (bWantUtilityQoS != bAppliedUtilityQoS)
+		{
+			if (bWantUtilityQoS)
+			{
+				(void)pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);
+			}
+			else
+			{
+				(void)pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, -2);
+			}
+			bAppliedUtilityQoS = bWantUtilityQoS;
+		}
+#endif
 		RunCollectionCycle(Context);
 	}
 }
+
+#if PLATFORM_APPLE
+void FHeap::OnAppleSiliconMemoryTrim()
+{
+	if (!bIsInitialized || bWithoutThreading || CVarAppleSiliconVerseHeapTrim.GetValueOnAnyThread() == 0)
+	{
+		return;
+	}
+	pas_scavenger_run_synchronously_now();
+}
+
+void FHeap::OnAppleSiliconVerseHeapTrimChanged(IConsoleVariable* InVar)
+{
+	const bool bEnabled = (InVar != nullptr) && (InVar->GetInt() != 0);
+	pas_ue_set_darwin_madv_reuse(bEnabled);
+}
+
+void FHeap::OnAppleSiliconMinimumTriggerChanged(IConsoleVariable* InVar)
+{
+	if (!bIsInitialized || InVar == nullptr || CVarAppleSiliconVerseHeapTrim.GetValueOnAnyThread() == 0)
+	{
+		return;
+	}
+
+	const size_t ConfiguredMinTrigger = static_cast<size_t>(FMath::Max<int32>(1024 * 1024, InVar->GetInt()));
+	UE::TUniqueLock Lock(Mutex);
+	const size_t CurrentThreshold = __atomic_load_n(&verse_heap_live_bytes_trigger_threshold, __ATOMIC_RELAXED);
+	if (State == EState::Idle
+		&& RequestedCycleVersion == CompletedCycleVersion
+		&& CurrentThreshold < SIZE_MAX)
+	{
+		// Recompute bidirectionally using the collector's survivor-based policy so restoring
+		// verse.HeapMinimumTrigger back up also restores the effective threshold cleanly.
+		const size_t SurvivorTrigger = static_cast<size_t>(static_cast<double>(GAppleSiliconLastSurvivingBytes) * 1.5);
+		const size_t EffectiveTrigger = std::max(SurvivorTrigger, ConfiguredMinTrigger);
+		__atomic_store_n(&verse_heap_live_bytes_trigger_threshold, EffectiveTrigger, __ATOMIC_RELAXED);
+		CheckCycleTriggerInvariants();
+	}
+}
+#endif
 
 void FHeap::WaitForTrigger(FIOContext Context)
 {
@@ -773,6 +871,9 @@ void FHeap::EndCollection(FIOContext Context)
 	size_t SweptBytes = verse_heap_swept_bytes;
 	size_t SurvivingCellBytes = LiveCellBytesAtStart - SweptBytes;
 	size_t SurvivingBytes = SurvivingCellBytes + MarkedNativeBytes;
+#if PLATFORM_APPLE
+	GAppleSiliconLastSurvivingBytes = SurvivingBytes;
+#endif
 	size_t LiveBytes = verse_heap_live_bytes + LiveNativeBytes;
 
 	V_DIE_UNLESS((intptr_t)SurvivingCellBytes >= 0);

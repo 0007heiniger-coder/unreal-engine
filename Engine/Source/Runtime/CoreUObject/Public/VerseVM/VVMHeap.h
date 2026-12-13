@@ -19,6 +19,7 @@
 LLM_DECLARE_TAG_API(Libpas, COREUOBJECT_API);
 
 class FThread;
+class IConsoleVariable;
 
 namespace UE
 {
@@ -356,6 +357,12 @@ private:
 
 	static FThread* CollectorThread;
 	static FDelegateHandle OnLLMTickHandle;
+#if PLATFORM_APPLE
+	static void OnAppleSiliconMemoryTrim();
+	static void OnAppleSiliconVerseHeapTrimChanged(IConsoleVariable* InVar);
+	static void OnAppleSiliconMinimumTriggerChanged(IConsoleVariable* InVar);
+	static FDelegateHandle OnAppleSiliconMemoryTrimHandle;
+#endif
 
 	static UE::FMutex GlobalRootMutex;
 	static TNeverDestroyed<TArray<FGlobalHeapRoot*>> GlobalRoots;

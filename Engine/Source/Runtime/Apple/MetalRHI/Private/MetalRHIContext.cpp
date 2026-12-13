@@ -277,7 +277,7 @@ void FMetalRHICommandContext::RHIBeginParallelRenderPass(TSharedPtr<FRHIParallel
 		VisBuffer = QueryBuffer->AcquireQueryBuffer(RenderPassInfo.NumOcclusionQueries);
 	}
 		
-	StateCache.StartRenderPass(RenderPassInfo, VisBuffer, nullptr, false);
+	StateCache.StartRenderPass(RenderPassInfo, VisBuffer, nullptr, false, true);
 	RenderPassDesc = StateCache.GetRenderPassDescriptor();
 	
 	if(CurrentEncoder.IsAnyCommandEncoderActive())

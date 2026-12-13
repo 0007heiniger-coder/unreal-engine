@@ -41,6 +41,14 @@ terms of the MIT license. A copy of the license can be found in the file
   #if !TARGET_IOS_IPHONE && !TARGET_IOS_SIMULATOR
   #include <mach/vm_statistics.h>
   #endif
+  #ifdef __cplusplus
+  extern "C" {
+  #endif
+  extern int g_ue_apple_mimalloc_reusable;
+  int g_ue_apple_mimalloc_reusable = 0;
+  #ifdef __cplusplus
+  }
+  #endif
 #elif defined(__FreeBSD__) || defined(__DragonFly__)
   #include <sys/param.h>
   #if __FreeBSD_version >= 1200000
@@ -363,11 +371,51 @@ int _mi_prim_commit(void* start, size_t size, bool* is_zero) {
     err = errno; 
     unix_mprotect_hint(err);
   }
+  #if defined(__APPLE__) && defined(MADV_FREE_REUSE)
+  if (err == 0 && size > 0 && __atomic_load_n(&g_ue_apple_mimalloc_reusable, __ATOMIC_RELAXED) != 0) {
+    int madv_err;
+    while ((madv_err = unix_madvise(start, size, MADV_FREE_REUSE)) != 0 && errno == EAGAIN) { errno = 0; }
+    if (madv_err != 0) {
+      // MADV_FREE_REUSE returns EINVAL on pages not previously marked MADV_FREE_REUSABLE;
+      // preserve other errors (e.g. ENOMEM/EPERM) without masking mprotect failures.
+      if (errno != EINVAL) {
+        err = errno;
+      }
+    }
+  }
+  #endif
   return err;
 }
 
 int _mi_prim_decommit(void* start, size_t size, bool* needs_recommit) {
   int err = 0;  
+  #if defined(__APPLE__) && defined(MADV_FREE_REUSABLE)
+  if (__atomic_load_n(&g_ue_apple_mimalloc_reusable, __ATOMIC_RELAXED) != 0) {
+    // Must mark MADV_FREE_REUSABLE before any PROT_NONE protection (XNU returns EPERM on PROT_NONE).
+    bool used_reusable = false;
+    while ((err = unix_madvise(start, size, MADV_FREE_REUSABLE)) != 0 && errno == EAGAIN) { errno = 0; }
+    if (err == 0) {
+      used_reusable = true;
+    }
+    else if (errno == EINVAL || errno == EPERM) {
+      err = unix_madvise(start, size, MADV_DONTNEED);
+      if (err != 0) { err = errno; }
+    }
+    else {
+      err = errno;
+    }
+    #if MI_DEBUG || MI_SECURE
+      (void)used_reusable;
+      *needs_recommit = true;
+      if (mprotect(start, size, PROT_NONE) != 0 && err == 0) {
+        err = errno;
+      }
+    #else
+      *needs_recommit = used_reusable;
+    #endif
+    return err;
+  }
+  #endif
   // decommit: use MADV_DONTNEED as it decreases rss immediately (unlike MADV_FREE)
   err = unix_madvise(start, size, MADV_DONTNEED);    
   #if !MI_DEBUG && !MI_SECURE
@@ -387,6 +435,8 @@ int _mi_prim_decommit(void* start, size_t size, bool* needs_recommit) {
 }
 
 int _mi_prim_reset(void* start, size_t size) {
+  // Note: _mi_prim_reset is only called when purge_decommits == 0 (where mimalloc will NOT call
+  // _mi_prim_commit before reusing pages). Do not emit MADV_FREE_REUSABLE without paired MADV_FREE_REUSE.
   // We try to use `MADV_FREE` as that is the fastest. A drawback though is that it 
   // will not reduce the `rss` stats in tools like `top` even though the memory is available
   // to other processes. With the default `MIMALLOC_PURGE_DECOMMITS=1` we ensure that by 

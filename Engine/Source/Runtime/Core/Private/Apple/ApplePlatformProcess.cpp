@@ -6,7 +6,35 @@
 #include "Apple/AppleStringUtils.h"
 #include "Apple/ScopeAutoreleasePool.h"
 
+#include "HAL/IConsoleManager.h"
 #include "HAL/PlatformMisc.h"
+
+#include <atomic>
+
+CORE_API std::atomic<int32> GAppleSiliconThreadQoS{
+#if PLATFORM_IOS
+	1
+#else
+	0
+#endif
+};
+
+static int32 GAppleSiliconThreadQoSRef =
+#if PLATFORM_IOS
+	1;
+#else
+	0;
+#endif
+
+static FAutoConsoleVariableRef CVarAppleSiliconThreadQoS(
+	TEXT("r.AppleSilicon.ThreadQoS"),
+	GAppleSiliconThreadQoSRef,
+	TEXT("When non-zero, maps EThreadPriority to Darwin QoS classes via pthread_attr_set_qos_class_np and pthread_set_qos_class_self_np instead of pthread_setschedparam (default 1 on iOS)."),
+	FConsoleVariableDelegate::CreateLambda([](IConsoleVariable* Var)
+	{
+		GAppleSiliconThreadQoS.store(Var ? Var->GetInt() : GAppleSiliconThreadQoSRef, std::memory_order_relaxed);
+	}),
+	ECVF_Default);
 
 const TCHAR* FApplePlatformProcess::UserDir()
 {

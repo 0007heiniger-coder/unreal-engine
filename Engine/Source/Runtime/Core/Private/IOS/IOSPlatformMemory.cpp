@@ -12,6 +12,8 @@
 #include "GenericPlatform/GenericPlatformMemoryPoolStats.h"
 #include "Misc/CoreDelegates.h"
 
+std::atomic<FGenericPlatformMemoryStats::EMemoryPressureStatus> FIOSPlatformMemory::MemoryPressureStatus{FGenericPlatformMemoryStats::EMemoryPressureStatus::Unknown};
+
 void FIOSPlatformMemory::OnOutOfMemory(uint64 Size, uint32 Alignment)
 {
 	auto HandleOOM = [&]()

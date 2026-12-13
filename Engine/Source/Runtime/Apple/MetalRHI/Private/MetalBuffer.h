@@ -389,8 +389,14 @@ public:
 	void Drain(bool const bForce);
 
 private:
+	struct FPooledTexture
+	{
+		MTLTexturePtr Texture;
+		bool bMarkedVolatile = false;
+	};
+
 	FCriticalSection& PoolMutex;
-	TMap<Descriptor, MTLTexturePtr> Pool;
+	TMap<Descriptor, FPooledTexture> Pool;
 };
 
 typedef NS::SharedPtr<MTL::Heap> MTLHeapPtr;
@@ -475,6 +481,7 @@ public:
 #endif
 	
 	void Compact(bool const bForce);
+	void DrainUnusedPools();
 	
 private:
 	uint32 GetMagazineIndex(uint32 Size);

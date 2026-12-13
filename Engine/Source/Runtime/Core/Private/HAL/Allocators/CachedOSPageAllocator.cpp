@@ -3,10 +3,86 @@
 
 #include "HAL/Allocators/CachedOSPageAllocator.h"
 #include "CoreGlobals.h"
+#include "HAL/IConsoleManager.h"
 #include "HAL/LowLevelMemTracker.h"
 #include "HAL/UnrealMemory.h"
 #include "Logging/LogMacros.h"
 #include "Misc/ScopeLock.h"
+
+#if PLATFORM_APPLE
+#include <atomic>
+#include <errno.h>
+#include <sys/mman.h>
+
+namespace UE::CachedOSPageAllocator::Private
+{
+	// Pre-main safe atomic toggle; active by default on iOS so FMallocBinned2's up-to-64 MiB
+	// cached free OS pages are immediately marked MADV_FREE_REUSABLE for Jetsam footprint relief.
+	static int32 GAppleSiliconBinned2Reusable =
+#if PLATFORM_IOS
+		1;
+#else
+		0;
+#endif
+	static FAutoConsoleVariableRef CVarAppleSiliconBinned2Reusable(
+		TEXT("r.AppleSilicon.Binned2Reusable"),
+		GAppleSiliconBinned2Reusable,
+		TEXT("When non-zero on Apple Silicon (default 1 on iOS), marks FMallocBinned2 CachedOSPageAllocator free blocks with Darwin MADV_FREE_REUSABLE and pairs reuse with MADV_FREE_REUSE to reduce Jetsam physical footprint without munmap/page-fault churn."),
+		ECVF_Default);
+
+	static FORCEINLINE SIZE_T GetPageAlignedMadviseSize(void* Ptr, SIZE_T Size)
+	{
+		static const SIZE_T OSPageSize = FPlatformMemory::GetConstants().PageSize;
+		if (Ptr == nullptr || OSPageSize == 0 || (reinterpret_cast<UPTRINT>(Ptr) & (OSPageSize - 1)) != 0)
+		{
+			return 0;
+		}
+		// Round down so we never touch any trailing FOSAllocationDescriptor at Ptr + Size.
+		return Size & ~(OSPageSize - 1);
+	}
+
+	static FORCEINLINE bool MarkBlockReusable(void* Ptr, SIZE_T Size)
+	{
+#if defined(MADV_FREE_REUSABLE)
+		if (__atomic_load_n(&GAppleSiliconBinned2Reusable, __ATOMIC_RELAXED) == 0)
+		{
+			return false;
+		}
+		const SIZE_T AlignedSize = GetPageAlignedMadviseSize(Ptr, Size);
+		if (AlignedSize == 0)
+		{
+			return false;
+		}
+		int Err = 0;
+		while ((Err = madvise(Ptr, AlignedSize, MADV_FREE_REUSABLE)) != 0 && errno == EAGAIN)
+		{
+		}
+		return Err == 0;
+#else
+		(void)Ptr;
+		(void)Size;
+		return false;
+#endif
+	}
+
+	static FORCEINLINE void MarkBlockReuse(void* Ptr, SIZE_T Size)
+	{
+#if defined(MADV_FREE_REUSE)
+		const SIZE_T AlignedSize = GetPageAlignedMadviseSize(Ptr, Size);
+		if (AlignedSize == 0)
+		{
+			return;
+		}
+		while (madvise(Ptr, AlignedSize, MADV_FREE_REUSE) != 0 && errno == EAGAIN)
+		{
+		}
+#else
+		(void)Ptr;
+		(void)Size;
+#endif
+	}
+}
+#endif // PLATFORM_APPLE
 
 
 void* FCachedOSPageAllocator::AllocateImpl(SIZE_T Size, uint32 CachedByteLimit, FFreePageBlock* First, FFreePageBlock* Last, uint32& FreedPageBlocksNum, SIZE_T& CachedTotal, UE::FPlatformRecursiveMutex* Mutex)
@@ -47,13 +123,23 @@ void* FCachedOSPageAllocator::AllocateImpl(SIZE_T Size, uint32 CachedByteLimit, 
 			if (Found)
 			{
 				void* Result = Found->Ptr;
+				const SIZE_T FoundSize = Found->ByteSize;
+#if PLATFORM_APPLE
+				const bool bWasMarkedReusable = Found->bMarkedReusable;
+#endif
 				UE_CLOGF(!Result, LogMemory, Fatal, "OS memory allocation cache has been corrupted!");
-				CachedTotal -= Found->ByteSize;
+				CachedTotal -= FoundSize;
 				if (Found + 1 != Last)
 				{
 					FMemory::Memmove(Found, Found + 1, sizeof(FFreePageBlock) * ((Last - Found) - 1));
 				}
 				--FreedPageBlocksNum;
+#if PLATFORM_APPLE
+				if (bWasMarkedReusable)
+				{
+					UE::CachedOSPageAllocator::Private::MarkBlockReuse(Result, FoundSize);
+				}
+#endif
 				return Result;
 			}
 
@@ -124,6 +210,9 @@ void FCachedOSPageAllocator::FreeImpl(void* Ptr, SIZE_T Size, uint32 NumCacheBlo
 
 	First[FreedPageBlocksNum].Ptr      = Ptr;
 	First[FreedPageBlocksNum].ByteSize = Size;
+#if PLATFORM_APPLE
+	First[FreedPageBlocksNum].bMarkedReusable = UE::CachedOSPageAllocator::Private::MarkBlockReusable(Ptr, Size);
+#endif
 
 	CachedTotal += Size;
 	++FreedPageBlocksNum;

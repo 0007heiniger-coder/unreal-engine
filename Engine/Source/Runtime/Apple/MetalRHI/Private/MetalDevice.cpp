@@ -452,6 +452,11 @@ void FMetalDevice::DrainHeap()
 	Heap.Compact(false);
 }
 
+void FMetalDevice::DrainUnusedPools()
+{
+	Heap.DrainUnusedPools();
+}
+
 void FMetalDevice::GarbageCollect()
 {
 	DrainHeap();
@@ -462,13 +467,9 @@ void FMetalDevice::GarbageCollect()
 
 MTLTexturePtr FMetalDevice::CreateTexture(FMetalSurface* Surface, MTL::TextureDescriptor* Descriptor)
 {
-	MTLTexturePtr Tex = Heap.CreateTexture(Descriptor, Surface);
-	if (GMetalResourcePurgeOnDelete && !Tex->heap())
-	{
-		Tex->setPurgeableState(MTL::PurgeableStateNonVolatile);
-	}
-	
-	return Tex;
+	// Heap.CreateTexture guarantees standalone pooled textures are restored to NonVolatile
+	// and never calls setPurgeableState on heap-backed or memoryless attachments.
+	return Heap.CreateTexture(Descriptor, Surface);
 }
 
 FMetalBufferPtr FMetalDevice::CreatePooledBuffer(FMetalPooledBufferArgs const& Args)
@@ -494,13 +495,7 @@ FMetalBufferPtr FMetalDevice::CreatePooledBuffer(FMetalPooledBufferArgs const& A
     FMetalBufferPtr Buffer = Heap.CreateBuffer(Args.Size, RequestedBufferOffsetAlignment, Args.Flags, FMetalCommandQueue::GetCompatibleResourceOptions((MTL::ResourceOptions)(CpuResourceOption | HazardTrackingMode | ((NS::UInteger)Args.Storage << MTL::ResourceStorageModeShift))));
 	
     check(Buffer);
-
-    MTL::Buffer* MTLBuffer = Buffer->GetMTLBuffer();
-	if (GMetalResourcePurgeOnDelete && !MTLBuffer->heap())
-	{
-        MTLBuffer->setPurgeableState(MTL::PurgeableStateNonVolatile);
-	}
-	
+	// Heap.CreateBuffer already guarantees standalone pooled buffers are restored to NonVolatile.
 	return Buffer;
 }
 

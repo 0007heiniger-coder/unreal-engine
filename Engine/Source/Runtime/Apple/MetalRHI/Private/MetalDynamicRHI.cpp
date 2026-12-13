@@ -15,6 +15,8 @@
 #include "MetalGraphicsPipelineState.h"
 #include "MetalTransitionData.h"
 
+extern int32 GAppleSiliconMetalRHIFixes;
+
 //------------------------------------------------------------------------------
 
 #pragma mark - Metal Dynamic RHI Vertex Declaration Methods -
@@ -63,11 +65,40 @@ FGraphicsPipelineStateRHIRef FMetalDynamicRHI::RHICreateGraphicsPipelineState(co
 			const FString& SerializedJSON = VertexShader->Bindings.IRConverterReflectionJSON;
 			IRShaderReflection* VertexReflection = IRShaderReflectionCreateFromJSON(TCHAR_TO_ANSI(*SerializedJSON));
 			
-			bool bStageInCreationSuccessful = IRMetalLibSynthesizeStageInFunction(CompilerInstance,
-																				  VertexReflection,
-																				  &VertexDeclaration->InputDescriptor,
-																				  StageInMetalLib);
-			check(bStageInCreationSuccessful)
+			IRCompiler* ActiveCompiler = CompilerInstance;
+			if (__atomic_load_n(&GAppleSiliconMetalRHIFixes, __ATOMIC_RELAXED) != 0)
+			{
+				// Reuse a thread-local compiler instance so concurrent PSO builds never race on
+				// CompilerInstance state and avoid per-PSO IRCompilerCreate/IRCompilerDestroy overhead.
+				struct FThreadLocalIRCompiler
+				{
+					IRCompiler* Compiler = nullptr;
+					FThreadLocalIRCompiler() { Compiler = IRCompilerCreate(); }
+					~FThreadLocalIRCompiler()
+					{
+						if (Compiler != nullptr)
+						{
+							IRCompilerDestroy(Compiler);
+							Compiler = nullptr;
+						}
+					}
+				};
+				thread_local FThreadLocalIRCompiler LocalCompiler;
+				ActiveCompiler = LocalCompiler.Compiler;
+			}
+
+			bool bStageInCreationSuccessful = (ActiveCompiler != nullptr) && IRMetalLibSynthesizeStageInFunction(
+				ActiveCompiler,
+				VertexReflection,
+				&VertexDeclaration->InputDescriptor,
+				StageInMetalLib);
+			check(bStageInCreationSuccessful);
+			if (!bStageInCreationSuccessful)
+			{
+				IRMetalLibBinaryDestroy(StageInMetalLib);
+				IRShaderReflectionDestroy(VertexReflection);
+				return nullptr;
+			}
 			
 			// Store bytecode for lib/stagein function creation.
 			size_t MetallibSize = IRMetalLibGetBytecodeSize(StageInMetalLib);

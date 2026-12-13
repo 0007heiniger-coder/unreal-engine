@@ -275,6 +275,18 @@ UnrealEngine.cpp: Implements the UEngine class and helpers.
 #include "WorldPartition/HLOD/HLODRuntimeSubsystem.h"
 #endif
 
+#if PLATFORM_IOS
+#include "Apple/IOSJetsamMemoryController.h"
+#include "Async/Async.h"
+#include "Async/TaskGraphInterfaces.h"
+#endif
+
+#if PLATFORM_APPLE
+#include "Apple/PreAppleSystemHeaders.h"
+#include <mach/mach_time.h>
+#include "Apple/PostAppleSystemHeaders.h"
+#endif
+
 #if WITH_DUMPGPU
 
 static TAutoConsoleVariable<int32> GDumpGPUScreenshot(
@@ -563,6 +575,20 @@ static FAutoConsoleVariableRef GSuspendAssetStreamerBeforePerformingFullGCCVar(
 	TEXT("Suspend asset streamer before performing a full GC (default: 0)"),
 	ECVF_Default
 );
+
+#if PLATFORM_APPLE
+static int32 GAppleSiliconMachFrameSleep =
+#if PLATFORM_IOS
+	1;
+#else
+	0;
+#endif
+static FAutoConsoleVariableRef CVarAppleSiliconMachFrameSleep(
+	TEXT("r.AppleSilicon.MachFrameSleep"),
+	GAppleSiliconMachFrameSleep,
+	TEXT("When non-zero on Apple Silicon (default 1 on iOS), uses mach_wait_until deadline sleep instead of busy-yielding SleepNoStats(0) for frame rate pacing."),
+	ECVF_Default);
+#endif
 
 static int32 GVerifyLoadMapWorldCleanup_Severity = 2;
 static FAutoConsoleVariableRef CVarVerifyLoadMapWorldCleanup_Severity(
@@ -1714,6 +1740,14 @@ static TAutoConsoleVariable<int32> CVarAndroidEnableActiveMemoryWarningTrim(
 	ECVF_Default);
 #endif
 
+#if PLATFORM_IOS
+static TAutoConsoleVariable<int32> CVarIOSEnableActiveMemoryWarningTrim(
+	TEXT("ios.EnableActiveMemoryWarningTrim"),
+	1,
+	TEXT("When non-zero, iOS low-memory warnings and Darwin memory-pressure notifications actively trim allocator caches, unused render targets, and trigger GC to avoid Jetsam kills."),
+	ECVF_Default);
+#endif
+
 /** Callback from OS when we get a low memory warning.
 * Note: might not be called from the game thread
 */
@@ -1787,6 +1821,83 @@ static void EngineMemoryWarningHandler(const FGenericMemoryWarningContext& Gener
 				if (bIsCriticalOrBackground || TrimState == FAndroidPlatformMemory::ETrimValues::Running_Low)
 				{
 					GEngine->ForceGarbageCollection(bIsCriticalOrBackground);
+				}
+			}
+		}
+	}
+#endif
+
+#if PLATFORM_IOS
+	if (CVarIOSEnableActiveMemoryWarningTrim.GetValueOnAnyThread() != 0 && !GIsEditor && !IsEngineExitRequested())
+	{
+		// Only Darwin CRITICAL pressure triggers critical full-GC/RHI-flush escalation;
+		// UIKit warnings (when status is Unknown/Nominal) and Darwin WARN run warning-level trim.
+		const FGenericPlatformMemoryStats::EMemoryPressureStatus PressureStatus = FIOSPlatformMemory::GetMemoryPressureStatus();
+		const bool bIsCritical = (PressureStatus == FGenericPlatformMemoryStats::EMemoryPressureStatus::Critical);
+		const uint8 RequestedSeverity = bIsCritical ? 2 : 1;
+
+		// Share the cooldown coordinator with FIOSJetsamMemoryController so a single Darwin pressure
+		// notification never triggers back-to-back trims while still allowing immediate Critical escalation.
+		static std::atomic<uint8> PendingIOSWarningSeverity{0};
+
+		if (FIOSJetsamMemoryController::TryAcquireMemoryTrimCooldown(CurrentTime, bIsCritical, 5.0, 2.0))
+		{
+			auto PerformGameThreadTrim = [](bool bCriticalTrim)
+			{
+				if (IsEngineExitRequested() || GEngine == nullptr || !GIsGameThreadIdInitialized || !IsInGameThread())
+				{
+					return;
+				}
+
+				// FMemory::Trim(true) must ONLY run on the Game Thread (FMallocBinned2::Trim calls
+				// FTaskGraphInterface::BroadcastSlow_OnlyUseForSpecialPurposes which asserts GameThread),
+				// and it already broadcasts FCoreDelegates::GetMemoryTrimDelegate().
+				FMemory::Trim(true);
+				FCoreDelegates::GetLowLevelAllocatorMemoryTrimDelegate().Broadcast();
+
+				if (GIsRHIInitialized && !IsEngineExitRequested())
+				{
+					ENQUEUE_RENDER_COMMAND(IOSMemoryWarningTrimRT)(
+						[bCriticalTrim](FRHICommandListImmediate& RHICmdList)
+						{
+							GRenderTargetPool.FreeUnusedResources();
+							GRenderTargetPool.TickPoolElements();
+							if (bCriticalTrim)
+							{
+								RHICmdList.ImmediateFlush(EImmediateFlushType::FlushRHIThreadFlushResources);
+							}
+						});
+				}
+
+				if (bCriticalTrim && !IsGarbageCollecting())
+				{
+					GEngine->ForceGarbageCollection(true);
+				}
+			};
+
+			if (GIsGameThreadIdInitialized && IsInGameThread())
+			{
+				PerformGameThreadTrim(bIsCritical);
+			}
+			else if (FTaskGraphInterface::IsRunning() && GIsGameThreadIdInitialized)
+			{
+				// Coalesce rapid/duplicate main-thread triggers (e.g. UIKit + Darwin WARN) while preserving escalation.
+				uint8 PrevPending = PendingIOSWarningSeverity.load(std::memory_order_relaxed);
+				while (RequestedSeverity > PrevPending
+					&& !PendingIOSWarningSeverity.compare_exchange_weak(PrevPending, RequestedSeverity, std::memory_order_acq_rel))
+				{
+				}
+
+				if (PrevPending == 0)
+				{
+					AsyncTask(ENamedThreads::GameThread, [PerformGameThreadTrim]()
+					{
+						const uint8 Severity = PendingIOSWarningSeverity.exchange(0, std::memory_order_acq_rel);
+						if (Severity > 0)
+						{
+							PerformGameThreadTrim(Severity >= 2);
+						}
+					});
 				}
 			}
 		}
@@ -3059,6 +3170,9 @@ void UEngine::UpdateTimeAndHandleMaxTickRate()
 		{
 			UpdateTimecode();
 			FApp::SetGameTime(FApp::GetGameTime() + FApp::GetDeltaTime());
+#if PLATFORM_IOS
+			FIOSJetsamMemoryController::Tick(static_cast<float>(FApp::GetDeltaTime()));
+#endif
 			return;
 		}
 	}
@@ -3186,6 +3300,36 @@ void UEngine::UpdateTimeAndHandleMaxTickRate()
 					}
 
 					// Give up timeslice for remainder of wait time.
+#if PLATFORM_APPLE
+					if (GAppleSiliconMachFrameSleep != 0)
+					{
+						constexpr double MachWakeSlackSeconds = 0.00045;
+						constexpr double MinMachSleepThresholdSeconds = 0.0006;
+						const double RemainingSeconds = WaitEndTime - FPlatformTime::Seconds();
+						if (RemainingSeconds > MinMachSleepThresholdSeconds)
+						{
+							static mach_timebase_info_data_t MachTimebaseInfo = []()
+							{
+								mach_timebase_info_data_t Info{};
+								mach_timebase_info(&Info);
+								if (Info.numer == 0)
+								{
+									Info.numer = 1;
+									Info.denom = 1;
+								}
+								return Info;
+							}();
+
+							const double SleepSeconds = FMath::Clamp(RemainingSeconds - MachWakeSlackSeconds, 0.0, 10.0);
+							const double Nanoseconds = SleepSeconds * 1e9;
+							const uint64 DeltaMachTicks = static_cast<uint64>(Nanoseconds * (static_cast<double>(MachTimebaseInfo.denom) / static_cast<double>(MachTimebaseInfo.numer)));
+							if (DeltaMachTicks > 0)
+							{
+								mach_wait_until(mach_absolute_time() + DeltaMachTicks);
+							}
+						}
+					}
+#endif
 					while (FPlatformTime::Seconds() < WaitEndTime)
 					{
 						FPlatformProcess::SleepNoStats(0);
@@ -3283,6 +3427,10 @@ void UEngine::UpdateTimeAndHandleMaxTickRate()
 	UpdateTimecode();
 
 	FApp::SetGameTime(FApp::GetGameTime() + FApp::GetDeltaTime());
+
+#if PLATFORM_IOS
+	FIOSJetsamMemoryController::Tick(static_cast<float>(FApp::GetDeltaTime()));
+#endif
 }
 
 void UEngine::ReinitializeCustomTimeStep()

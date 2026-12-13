@@ -182,7 +182,11 @@ static PAS_ALWAYS_INLINE void verse_heap_notify_allocation(uintptr_t bytes_alloc
             break;
     }
 
+#if PAS_OS(DARWIN)
+    if (new_live_bytes >= __atomic_load_n(&verse_heap_live_bytes_trigger_threshold, __ATOMIC_RELAXED))
+#else
     if (new_live_bytes >= verse_heap_live_bytes_trigger_threshold)
+#endif
         verse_heap_live_bytes_trigger_callback();
 }
 

@@ -627,6 +627,16 @@ void FMetalViewport::Resize(uint32 InSizeX, uint32 InSizeY, bool bInIsFullscreen
 		__block UIInterfaceOrientationMask CachedOrientationMask;
 #endif
 
+#if PLATFORM_IOS
+		static const auto* CVarIOSFramebufferOnly = IConsoleManager::Get().FindTConsoleVariableDataInt(TEXT("ios.Metal.FramebufferOnly"));
+		const bool bUseFramebufferOnly =
+			(CVarIOSFramebufferOnly != nullptr && CVarIOSFramebufferOnly->GetValueOnAnyThread() != 0)
+			&& !bUseHDR
+			&& !GMetalSupportsIntermediateBackBuffer
+			&& !IsMetalBindlessEnabled()
+			&& !FParse::Param(FCommandLine::Get(), TEXT("MetalOffscreenOnly"));
+#endif
+
 		dispatch_sync(dispatch_get_main_queue(), ^{
 			IOSAppDelegate* AppDelegate = [IOSAppDelegate GetDelegate];
 			FIOSView* IOSView = AppDelegate.IOSView;
@@ -637,6 +647,12 @@ void FMetalViewport::Resize(uint32 InSizeX, uint32 InSizeY, bool bInIsFullscreen
 			{
 				MetalLayer.pixelFormat = (MTLPixelFormat) MetalFormat;
 			}
+#if PLATFORM_IOS
+			if (MetalLayer.framebufferOnly != (bUseFramebufferOnly ? YES : NO))
+			{
+				MetalLayer.framebufferOnly = bUseFramebufferOnly ? YES : NO;
+			}
+#endif
 			
 			[IOSView UpdateRenderWidth:InSizeX andHeight:InSizeY];
 			
@@ -749,6 +765,8 @@ CA::MetalDrawable* FMetalViewport::GetDrawableInternal(EMetalViewportAccessFlag 
 				Drawable->release();
 				Drawable = nullptr;
 			}
+			DrawableTextures[0] = nullptr;
+			DrawableTextures[1] = nullptr;
 			return nullptr;
 		}
 	}
@@ -762,12 +780,14 @@ CA::MetalDrawable* FMetalViewport::GetDrawableInternal(EMetalViewportAccessFlag 
 			Drawable->release();
 			Drawable = nullptr;
 		}
+		DrawableTextures[0] = nullptr;
+		DrawableTextures[1] = nullptr;
 
-		MTL_SCOPED_AUTORELEASE_POOL;
 		{
 			FRenderThreadIdleScope IdleScope(ERenderThreadIdleTypes::WaitingForGPUPresent);
 
 #if PLATFORM_MAC
+			MTL_SCOPED_AUTORELEASE_POOL;
 #if WITH_MULTI_VIEW_SLATE_WINDOW_SUPPORT
 			CA::MetalLayer* CurrentLayer = (__bridge CA::MetalLayer*)[DrawLayers[DrawLayerIndexValue].View layer];
 #else
@@ -777,6 +797,10 @@ CA::MetalDrawable* FMetalViewport::GetDrawableInternal(EMetalViewportAccessFlag 
 			if (GMetalNonBlockingPresent == 0 || [((id<CAMetalLayerSPI>)CurrentLayer) isDrawableAvailable])
 			{
 				Drawable = CurrentLayer ? CurrentLayer->nextDrawable() : nullptr;
+			}
+			if (Drawable != nullptr)
+			{
+				Drawable->retain();
 			}
 
 #if METAL_DEBUG_OPTIONS
@@ -800,58 +824,54 @@ CA::MetalDrawable* FMetalViewport::GetDrawableInternal(EMetalViewportAccessFlag 
 #else // PLATFORM_MAC
 			CGSize Size = CGSizeZero;
 			IOSAppDelegate* AppDelegate = [IOSAppDelegate GetDelegate];
+			const uint32 ExpectedWidth = BackBufferPtr->GetSizeX();
+			const uint32 ExpectedHeight = BackBufferPtr->GetSizeY();
 #if defined(UE_BUILD_IOS_LIBRARY) && UE_BUILD_IOS_LIBRARY
 			constexpr int32 MaxLibraryDrawableRetries = 60;
+			constexpr double MaxLibraryDrawableWaitSeconds = 0.25;
+			const double LibraryRetryStartSeconds = FPlatformTime::Seconds();
 			int32 LibraryDrawableRetries = 0;
 #endif
 			do
 			{
+				// Scope the autorelease pool per iteration so rejected mismatched drawables
+				// are immediately returned to CAMetalLayer's finite drawable pool.
+				MTL_SCOPED_AUTORELEASE_POOL;
+				Drawable = nullptr;
+				Size = CGSizeZero;
+
 #if defined(UE_BUILD_IOS_LIBRARY) && UE_BUILD_IOS_LIBRARY
 				if (AppDelegate == nil || AppDelegate.bIsSuspended || AppDelegate.IOSView == nil || !AppDelegate.bEmbedViewAttached)
 				{
-					Drawable = nullptr;
 					break;
 				}
 #endif
-				Drawable = (__bridge CA::MetalDrawable*)[AppDelegate.IOSView MakeDrawable];
-				if (Drawable != nullptr)
+				CA::MetalDrawable* Candidate = (__bridge CA::MetalDrawable*)[AppDelegate.IOSView MakeDrawable];
+				if (Candidate != nullptr && Candidate->texture() != nullptr)
 				{
-					Size.width = Drawable->texture()->width();
-					Size.height = Drawable->texture()->height();
-				}
-				else
-				{
-					FPlatformProcess::SleepNoStats(0.001f);
-				}
-#if defined(UE_BUILD_IOS_LIBRARY) && UE_BUILD_IOS_LIBRARY
-				const bool bDrawableSizeMismatch = (Drawable == nullptr)
-					|| (Size.width != BackBuffer[GetViewportIndex(Accessor)]->GetSizeX())
-					|| (Size.height != BackBuffer[GetViewportIndex(Accessor)]->GetSizeY());
-				if (bDrawableSizeMismatch)
-				{
-					if (++LibraryDrawableRetries >= MaxLibraryDrawableRetries)
+					Size.width = Candidate->texture()->width();
+					Size.height = Candidate->texture()->height();
+					if (Size.width == ExpectedWidth && Size.height == ExpectedHeight)
 					{
-						Drawable = nullptr;
+						// Retain before the per-iteration autorelease pool drains.
+						Candidate->retain();
+						Drawable = Candidate;
 						break;
 					}
-					if (Drawable != nullptr)
-					{
-						Drawable = nullptr;
-						FPlatformProcess::SleepNoStats(0.001f);
-					}
+				}
+
+#if defined(UE_BUILD_IOS_LIBRARY) && UE_BUILD_IOS_LIBRARY
+				if (++LibraryDrawableRetries >= MaxLibraryDrawableRetries
+					|| (FPlatformTime::Seconds() - LibraryRetryStartSeconds) >= MaxLibraryDrawableWaitSeconds)
+				{
+					break;
 				}
 #endif
+				FPlatformProcess::SleepNoStats(0.001f);
 			}
-			while (Drawable == nullptr || Size.width != BackBuffer[GetViewportIndex(Accessor)]->GetSizeX() || Size.height != BackBuffer[GetViewportIndex(Accessor)]->GetSizeY());
+			while (Drawable == nullptr);
 
 #endif // PLATFORM_MAC
-		}
-
-		// Retain the drawable here or it will be released when the
-		// autorelease pool goes out of scope.
-		if (Drawable != nullptr)
-		{
-			Drawable->retain();
 		}
 	}
 	
@@ -952,6 +972,7 @@ MTL::Texture* FMetalViewport::GetDrawableTexture(EMetalViewportAccessFlag Access
 
 MTL::Texture* FMetalViewport::GetCurrentTexture(EMetalViewportAccessFlag Accessor)
 {
+	FScopeLock Lock(&Mutex);
 	uint32 Index = GetViewportIndex(Accessor);
 	return DrawableTextures[Index];
 }
@@ -975,6 +996,9 @@ void FMetalViewport::ReleaseDrawable(int32 DrawLayerKey)
 		Drawable = nullptr;
 #endif
 	}
+
+	DrawableTextures[0] = nullptr;
+	DrawableTextures[1] = nullptr;
 
 	if(!GMetalSupportsIntermediateBackBuffer)
 	{
@@ -1016,16 +1040,32 @@ FMetalViewport::CommittedDrawable FMetalViewport::GetCommittedDrawableToPresent(
 																				bool& bLayersToDraw)
 #endif
 {
-	CA::MetalDrawable* LocalDrawable = GetDrawable(EMetalViewportAccessDisplayLink, DrawLayer);
-	if (LocalDrawable != nullptr)
+	// Acquire the drawable and its texture atomically in one step so we never pair
+	// a retained drawable from one acquisition with a texture from a second acquisition.
+	CA::MetalDrawable* LocalDrawable = nullptr;
+	MTL::Texture* DrawableTexture = nullptr;
 	{
-		LocalDrawable->retain();
+		FScopeLock Lock(&Mutex);
+		LocalDrawable = GetDrawableInternal(EMetalViewportAccessDisplayLink, DrawLayer, true);
+		if (LocalDrawable != nullptr)
+		{
+			DrawableTexture = LocalDrawable->texture();
+			if (DrawableTexture != nullptr)
+			{
+				LocalDrawable->retain();
+				DrawableTextures[GetViewportIndex(EMetalViewportAccessDisplayLink)] = DrawableTexture;
+			}
+			else
+			{
+				LocalDrawable = nullptr;
+			}
+		}
 	}
-	MTL::Texture* DrawableTexture = GetDrawableTexture(EMetalViewportAccessDisplayLink, DrawLayer);
 	
 	if (DrawableTexture && LocalDrawable)
 	{
 		check(CommandBuffer);
+		bool bReadyToPresent = true;
 		
 		if (GMetalSupportsIntermediateBackBuffer)
 		{
@@ -1046,22 +1086,40 @@ FMetalViewport::CommittedDrawable FMetalViewport::GetCommittedDrawableToPresent(
 				Encoder->copyFromTexture(Src.get(), 0, 0, MTL::Origin(0, 0, 0), MTL::Size(Width, Height, 1), Dst.get(), 0, 0, MTL::Origin(0, 0, 0));
 				Encoder->endEncoding();
 			}
+			else
+			{
+				bReadyToPresent = false;
+			}
 		}
-		
-		if(!bLayersToDraw)
+		else
 		{
-#if WITH_MULTI_VIEW_SLATE_WINDOW_SUPPORT
-			check(*TheView == nullptr);
-			*TheView = DrawLayers[DrawLayer].View;
-#endif
+			// If rendering fell back to a transient substitute texture (e.g. during UEAL attach/resize),
+			// do not present a newly acquired unrendered drawable whose texture differs from what was drawn.
+			TRefCountPtr<FMetalSurface> BackBufferSurface = GetBackBuffer(EMetalViewportAccessRHI, DrawLayer);
+			if (IsValidRef(BackBufferSurface) && BackBufferSurface->Texture && BackBufferSurface->Texture.get() != DrawableTexture)
+			{
+				bReadyToPresent = false;
+			}
 		}
-		
-		bLayersToDraw = true;
-	}
-	else if (LocalDrawable != nullptr)
-	{
-		LocalDrawable->release();
-		LocalDrawable = nullptr;
+
+		if (bReadyToPresent)
+		{
+			if(!bLayersToDraw)
+			{
+#if WITH_MULTI_VIEW_SLATE_WINDOW_SUPPORT
+				check(*TheView == nullptr);
+				*TheView = DrawLayers[DrawLayer].View;
+#endif
+			}
+
+			bLayersToDraw = true;
+		}
+		else
+		{
+			LocalDrawable->release();
+			LocalDrawable = nullptr;
+			DrawableTexture = nullptr;
+		}
 	}
 	
 	return CommittedDrawable

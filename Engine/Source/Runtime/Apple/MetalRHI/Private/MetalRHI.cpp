@@ -20,6 +20,7 @@
 #include "MetalDynamicRHI.h"
 #include "MetalRHIPrivate.h"
 #include "MetalCommandBuffer.h"
+#include "Misc/CoreDelegates.h"
 #include "Misc/MessageDialog.h"
 #include "Modules/ModuleManager.h"
 #include "RenderUtils.h"
@@ -1167,6 +1168,12 @@ FMetalDynamicRHI::FMetalDynamicRHI(ERHIFeatureLevel::Type RequestedFeatureLevel)
 FMetalDynamicRHI::~FMetalDynamicRHI()
 {
 	check(IsInGameThread() && IsInRenderingThread());
+
+	if (MemoryTrimDelegateHandle.IsValid())
+	{
+		FCoreDelegates::GetMemoryTrimDelegate().Remove(MemoryTrimDelegateHandle);
+		MemoryTrimDelegateHandle.Reset();
+	}
 	
 	RHIBlockUntilGPUIdle();
 	ShutdownSubmissionPipe();
@@ -1199,6 +1206,11 @@ void FMetalDynamicRHI::Init()
 {
 	FRenderResource::InitPreRHIResources();
 	GIsRHIInitialized = true;
+
+	MemoryTrimDelegateHandle = FCoreDelegates::GetMemoryTrimDelegate().AddLambda([this]()
+	{
+		bPendingDrainUnusedPools.store(true, std::memory_order_release);
+	});
 }
 
 void FMetalDynamicRHI::RHIEndFrame_RenderThread(FRHICommandListImmediate& RHICmdList)
@@ -1565,6 +1577,13 @@ void FMetalDynamicRHI::RHIProcessDeleteQueue()
 	
 	if(!Objects.Num())
 	{
+		if (bPendingDrainUnusedPools.exchange(false, std::memory_order_acq_rel))
+		{
+			EnqueueEndOfPipeTask([this]()
+			{
+				Device->DrainUnusedPools();
+			});
+		}
 		return;
 	}
 	
@@ -1640,7 +1659,14 @@ void FMetalDynamicRHI::RHIProcessDeleteQueue()
 			}
 		}
 		
-		Device->DrainHeap();
+		if (bPendingDrainUnusedPools.exchange(false, std::memory_order_acq_rel))
+		{
+			Device->DrainUnusedPools();
+		}
+		else
+		{
+			Device->DrainHeap();
+		}
 	});
 }
 

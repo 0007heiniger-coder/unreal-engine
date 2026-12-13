@@ -26,6 +26,8 @@
 #ifndef PAS_SCAVENGER_UE_H
 #define PAS_SCAVENGER_UE_H
 
+#include <stdbool.h>
+
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -38,6 +40,7 @@ PAS_API void pas_scavenger_resume(void);
 PAS_API void pas_scavenger_clear_local_tlcs(void);
 PAS_API void pas_scavenger_do_everything_except_remote_tlcs(void);
 PAS_API void pas_scavenger_run_synchronously_now(void);
+PAS_API void pas_ue_set_darwin_madv_reuse(bool enable);
 
 #ifdef __cplusplus
 }

@@ -27,6 +27,18 @@
 #define METAL_INC_DWORD_STAT_BY(Name, Size, Usage)
 #endif
 
+static TAutoConsoleVariable<int32> CVarAppleSiliconUnifiedBuffers(
+	TEXT("r.AppleSilicon.UnifiedBuffers"),
+#if PLATFORM_IOS
+	1,
+#else
+	0,
+#endif
+	TEXT("When enabled (1) on Apple Silicon unified memory, use RHICore::CreateUnifiedMemoryBufferInitializer for StorageModeShared buffers to eliminate staging malloc/memcpy on buffer init.\n")
+	TEXT("  0: Off (stock behavior)\n")
+	TEXT("  1: Enabled (default on iOS)\n"),
+	ECVF_RenderThreadSafe);
+
 FMetalBufferData::~FMetalBufferData()
 {
     if (Data)
@@ -543,6 +555,7 @@ void FMetalRHIBuffer::TakeOwnership(FMetalRHIBuffer& Other)
     LockSize = Other.LockSize;
     Size = Other.Size;
     Mode = Other.Mode;
+	bIsFirstLock = Other.bIsFirstLock;
     
 	Other.CurrentBuffer.Reset();
     Other.TransferBuffer = nullptr;
@@ -550,6 +563,7 @@ void FMetalRHIBuffer::TakeOwnership(FMetalRHIBuffer& Other)
     Other.LockOffset = 0;
     Other.LockSize = 0;
     Other.Size = 0;
+	Other.bIsFirstLock = true;
 }
 
 void FMetalRHIBuffer::ReleaseOwnership()
@@ -595,7 +609,75 @@ FRHIBufferInitializer FMetalDynamicRHI::RHICreateBufferInitializer(FRHICommandLi
 	LLM_SCOPE_DYNAMIC_STAT_OBJECTPATH_FNAME(CreateDesc.GetTraceClassName(), ELLMTagSet::AssetClasses);
 	UE_TRACE_METADATA_SCOPE_ASSET_FNAME(CreateDesc.DebugName, CreateDesc.GetTraceClassName(), CreateDesc.OwnerName);
 
-	// TODO: Can Metal use UE::RHICore::CreateUnifiedMemoryBufferInitializer ?
+	const bool bUseUnifiedInitializer =
+		CVarAppleSiliconUnifiedBuffers.GetValueOnAnyThread() != 0
+		&& Device->GetDevice()->hasUnifiedMemory()
+		&& !CreateDesc.IsNull()
+		&& !EnumHasAnyFlags(CreateDesc.Usage, BUF_AccelerationStructure);
+
+	if (bUseUnifiedInitializer)
+	{
+		// Defer InitialData consumption so CreateUnifiedMemoryBufferInitializer performs zero-copy write when StorageModeShared.
+		FMetalRHIBuffer* Buffer = new FMetalRHIBuffer(RHICmdList, *Device, CreateDesc, nullptr);
+		const FMetalBufferPtr& BackingBuffer = Buffer->GetCurrentBufferOrNull();
+		const bool bResourceArrayValid =
+			(CreateDesc.InitAction != ERHIBufferInitAction::ResourceArray)
+			|| (CreateDesc.InitialData != nullptr && CreateDesc.InitialData->GetResourceDataSize() == CreateDesc.Size);
+		if (Buffer->Mode == MTL::StorageModeShared && BackingBuffer && bResourceArrayValid)
+		{
+			check(BackingBuffer->GetMTLBuffer()->storageMode() == MTL::StorageModeShared);
+			if (CreateDesc.InitAction == ERHIBufferInitAction::Zeroed || CreateDesc.InitAction == ERHIBufferInitAction::Initializer)
+			{
+				// Match stock behavior: Zeroed and Initializer consume the first lock, whereas Default and ResourceArray preserve bIsFirstLock.
+				Buffer->bIsFirstLock = false;
+			}
+			return UE::RHICore::CreateUnifiedMemoryBufferInitializer(RHICmdList, CreateDesc, Buffer, BackingBuffer->Contents());
+		}
+
+		if (CreateDesc.InitialData && CreateDesc.Size > 0)
+		{
+			check(CreateDesc.Size == CreateDesc.InitialData->GetResourceDataSize());
+			if (CreateDesc.InitialData->GetResourceDataSize() == CreateDesc.Size)
+			{
+				if (RHICmdList.IsBottomOfPipe())
+				{
+					void* Backing = Buffer->Lock(RHICmdList, RLM_WriteOnly, 0, CreateDesc.Size);
+					FMemory::Memcpy(Backing, CreateDesc.InitialData->GetResourceData(), CreateDesc.Size);
+					Buffer->Unlock(RHICmdList);
+				}
+				else
+				{
+					void* Result = FMemory::Malloc(CreateDesc.Size, 16);
+					FMemory::Memcpy(Result, CreateDesc.InitialData->GetResourceData(), CreateDesc.Size);
+					RHICmdList.EnqueueLambda(
+						[Buffer, Result, InSize = CreateDesc.Size](FRHICommandListBase& ExecutingCmdList)
+						{
+							void* Backing = Buffer->Lock(ExecutingCmdList, RLM_WriteOnly, 0, InSize);
+							FMemory::Memcpy(Backing, Result, InSize);
+							Buffer->Unlock(ExecutingCmdList);
+							FMemory::Free(Result);
+						});
+				}
+			}
+			CreateDesc.InitialData->Discard();
+			return UE::RHICore::FDefaultBufferInitializer(RHICmdList, Buffer);
+		}
+
+		if (CreateDesc.InitAction == ERHIBufferInitAction::Zeroed)
+		{
+			void* WritableData = RHICmdList.LockBuffer(Buffer, 0, CreateDesc.Size, RLM_WriteOnly);
+			FMemory::Memzero(WritableData, CreateDesc.Size);
+			RHICmdList.UnlockBuffer(Buffer);
+			return UE::RHICore::FDefaultBufferInitializer(RHICmdList, Buffer);
+		}
+
+		if (CreateDesc.InitAction == ERHIBufferInitAction::Initializer)
+		{
+			return UE::RHICore::FLockBufferInitializer(RHICmdList, Buffer);
+		}
+
+		return UE::RHICore::FDefaultBufferInitializer(RHICmdList, Buffer);
+	}
 
 	FMetalRHIBuffer* Buffer = new FMetalRHIBuffer(RHICmdList, *Device, CreateDesc, CreateDesc.InitialData);
 
