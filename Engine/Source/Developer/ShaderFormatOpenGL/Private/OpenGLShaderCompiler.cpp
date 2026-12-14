@@ -2936,7 +2936,9 @@ static bool CompileToGlslWithShaderConductor(
 				FStringView TextureExternalName;
 
 				TextureExternalName = FindNextHLSLDefinitionOfType(FStringView(&PreprocessedShader[Pos]), FStringView(&PreprocessedShader[Pos+TextExternal.Len()]));
-				if (!TextureExternalName.IsEmpty())
+				// Ignore struct field declarations like `struct FTextureExternal { TextureExternal Texture; };`
+				// in MaterialTexture.ush so `"Texture"` cannot falsely match unrelated Texture2D combined samplers.
+				if (!TextureExternalName.IsEmpty() && TextureExternalName != TEXTVIEW("Texture"))
 				{
 					ExternalTextures.Add(FString(TextureExternalName));
 				}
@@ -2947,11 +2949,16 @@ static bool CompileToGlslWithShaderConductor(
 		// Define type renaming callback after all external texture types have been gathered
 		TargetDesc.VariableTypeRenameCallback = [&ExternalTextures](const FAnsiStringView& VariableName, const FAnsiStringView& TypeName, FString& OutRenamedTypeName) -> bool
 		{
+			if (FCStringAnsi::Strstr(TypeName.GetData(), "sampler2D") == nullptr)
+			{
+				return false;
+			}
 			auto WideVarName = StringCast<TCHAR>(VariableName.GetData());
 			for (const FString& ExternalTex : ExternalTextures)
 			{
 				if (FCStringWide::Strstr(WideVarName.Get(), *ExternalTex) &&
-					FCStringWide::Strstr(WideVarName.Get(), TEXT("_SamplerP")))
+					(FCStringWide::Strstr(WideVarName.Get(), TEXT("_SamplerP")) ||
+					 FCStringWide::Strstr(WideVarName.Get(), TEXT("Sampler"))))
 				{
 					OutRenamedTypeName = TEXT("samplerExternalOES");
 					return true;

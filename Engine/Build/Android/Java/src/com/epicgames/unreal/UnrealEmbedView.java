@@ -50,7 +50,7 @@ public class UnrealEmbedView extends FrameLayout implements SurfaceHolder.Callba
 		super(context, attrs, defStyleAttr);
 
 		surfaceView = new SurfaceView(context);
-		surfaceView.getHolder().setFormat(PixelFormat.RGBA_8888);
+		surfaceView.getHolder().setFormat(PixelFormat.OPAQUE);
 		surfaceView.getHolder().addCallback(this);
 
 		FrameLayout.LayoutParams lp = new FrameLayout.LayoutParams(

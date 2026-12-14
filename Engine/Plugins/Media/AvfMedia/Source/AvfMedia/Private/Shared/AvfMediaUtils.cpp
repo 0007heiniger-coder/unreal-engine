@@ -3,6 +3,7 @@
 
 #include "AvfMediaUtils.h"
 
+#include "HAL/PlatformMisc.h"
 #include "HAL/PlatformProcess.h"
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
@@ -128,7 +129,7 @@ namespace AvfMedia
 				return ReadPathBase + Result.ToLower();
 			}
 			
-			static FString ReadPathBase = FString([[NSBundle mainBundle] bundlePath]) + TEXT("/cookeddata/");
+			static FString ReadPathBase = FPlatformMisc::GetUnrealBundlePath() + TEXT("/cookeddata/");
 			return ReadPathBase + Result.ToLower();
 		}
 	}

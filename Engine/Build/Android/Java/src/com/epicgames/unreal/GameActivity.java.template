@@ -8025,15 +8025,25 @@ Trace.endSection();
 		}
 	}
 
+	private android.view.Display GetEmbeddedSafeDefaultDisplay()
+	{
+		Context ctx = (isEmbedded && activityContext != null) ? activityContext : this;
+		WindowManager windowManager = (WindowManager)ctx.getSystemService(WINDOW_SERVICE);
+		if (windowManager == null)
+		{
+			return null;
+		}
+		return windowManager.getDefaultDisplay();
+	}
+
 	public long AndroidThunkJava_GetMetaDataLong(String key)
 	{
 		if (key.equals("unreal.display.PresentationDeadlineNanos"))
 		{
 			if (android.os.Build.VERSION.SDK_INT >= 21)
 			{
-				WindowManager windowManager = (WindowManager)getSystemService(WINDOW_SERVICE);
-				android.view.Display display = windowManager.getDefaultDisplay();
-				return display.getPresentationDeadlineNanos();
+				android.view.Display display = GetEmbeddedSafeDefaultDisplay();
+				return display != null ? display.getPresentationDeadlineNanos() : -1;
 			}
 			return -1;
 		}
@@ -8042,9 +8052,8 @@ Trace.endSection();
 		{
 			if (android.os.Build.VERSION.SDK_INT >= 21)
 			{
-				WindowManager windowManager = (WindowManager)getSystemService(WINDOW_SERVICE);
-				android.view.Display display = windowManager.getDefaultDisplay();
-				return display.getAppVsyncOffsetNanos();
+				android.view.Display display = GetEmbeddedSafeDefaultDisplay();
+				return display != null ? display.getAppVsyncOffsetNanos() : -1;
 			}
 			return -1;
 		}
@@ -8055,8 +8064,11 @@ Trace.endSection();
 	{
 		if (key.equals("unreal.display.getRefreshRate"))
 		{
-			WindowManager windowManager = (WindowManager)getSystemService(WINDOW_SERVICE);
-			android.view.Display display = windowManager.getDefaultDisplay();
+			android.view.Display display = GetEmbeddedSafeDefaultDisplay();
+			if (display == null)
+			{
+				return 60.0f;
+			}
 			float rate = display.getRefreshRate();
 			// make sure it is sane.. some drivers returned crazy values
 			return rate < 15.0f ? 60.0f : rate;

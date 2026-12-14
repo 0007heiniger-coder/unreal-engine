@@ -22,6 +22,7 @@ android {
   defaultConfig {
     minSdkVersion safeExtGet("minSdkVersion", 24)
     targetSdkVersion safeExtGet("targetSdkVersion", 35)
+    consumerProguardFiles 'consumer-rules.pro'
   }
 
   compileOptions {
@@ -35,6 +36,9 @@ android {
 }
 
 dependencies {
+  if (!expoModulesCorePlugin.exists()) {
+    implementation project(':expo-modules-core')
+  }
   def configuredAar = rootProject.findProperty("unrealEmbed.aarPath")
   def aarFile = configuredAar != null
     ? rootProject.file(configuredAar.toString())
@@ -42,8 +46,8 @@ dependencies {
   if (!aarFile.exists()) {
     throw new GradleException(
       "[expo-unreal-embed] Unreal Engine Android AAR not found at: ${aarFile.absolutePath}. " +
-      "Configure \"androidAarPath\" in the expo-unreal-embed plugin in app.json and run `npx expo prebuild --platform android`, " +
-      "or set `unrealEmbed.aarPath` in android/gradle.properties."
+      "Build the Unreal Android library (e.g. `npm run build-unreal-android`), configure \"androidAarPath\" in the expo-unreal-embed plugin in app.json, " +
+      "and run `npx expo prebuild --platform android`, or set `unrealEmbed.aarPath` in android/gradle.properties."
     )
   }
   compileOnly files(aarFile)

@@ -109,6 +109,23 @@ function escapeRegExp(str) {
   return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 }
 
+function stripManagedGradleBlock(contents) {
+  const delimitedRegex = new RegExp(
+    `\\n*${escapeRegExp(GRADLE_START_MARKER)}[\\s\\S]*?${escapeRegExp(GRADLE_END_MARKER)}\\n*`,
+    'm'
+  );
+  if (delimitedRegex.test(contents)) {
+    return contents.replace(delimitedRegex, '\n');
+  }
+
+  const legacyIdx = contents.indexOf(GRADLE_LEGACY_MARKER);
+  if (legacyIdx !== -1) {
+    return contents.slice(0, legacyIdx);
+  }
+
+  return contents;
+}
+
 function replaceManagedGradleBlock(contents, block) {
   const delimitedRegex = new RegExp(
     `${escapeRegExp(GRADLE_START_MARKER)}[\\s\\S]*?${escapeRegExp(GRADLE_END_MARKER)}`,
@@ -128,13 +145,21 @@ function replaceManagedGradleBlock(contents, block) {
   return `${contents.replace(/\s+$/, '')}\n\n${block}\n`;
 }
 
-function buildGroovyGradleBlock() {
+function buildGroovyGradleBlock(existingContents = '') {
+  const hostContents = stripManagedGradleBlock(existingContents);
+  const hasDesugaringFlag = /coreLibraryDesugaringEnabled\s+true/.test(hostContents);
+  const hasDesugaringDep = /coreLibraryDesugaring\s+['"]com\.android\.tools:desugar_jdk_libs:/.test(hostContents);
+
+  const compileOptionsBlock = hasDesugaringFlag
+    ? ''
+    : `    compileOptions {\n        coreLibraryDesugaringEnabled true\n    }\n`;
+  const desugaringDepLine = hasDesugaringDep
+    ? ''
+    : `    coreLibraryDesugaring 'com.android.tools:desugar_jdk_libs:2.1.5'\n`;
+
   return `${GRADLE_START_MARKER}
 android {
-    compileOptions {
-        coreLibraryDesugaringEnabled true
-    }
-    androidResources {
+${compileOptionsBlock}    androidResources {
         // Keep Unreal cooked asset containers (including main.obb.png) uncompressed for direct AAssetManager access.
         noCompress += ["obb", "obb.png", "pak", "ucas", "utoc"]
     }
@@ -147,8 +172,7 @@ android {
 
 dependencies {
     implementation files("libs/unrealLibrary.aar")
-    coreLibraryDesugaring "com.android.tools:desugar_jdk_libs:2.1.5"
-    if (!file("libs/unrealLibrary.dependencies.gradle").exists()) {
+${desugaringDepLine}    if (!file("libs/unrealLibrary.dependencies.gradle").exists()) {
         // Minimal fallback when no UE-generated .dependencies.gradle sidecar is present.
         implementation "androidx.appcompat:appcompat:1.6.1"
     }
@@ -160,13 +184,21 @@ if (file("libs/unrealLibrary.dependencies.gradle").exists()) {
 ${GRADLE_END_MARKER}`;
 }
 
-function buildKotlinGradleBlock() {
+function buildKotlinGradleBlock(existingContents = '') {
+  const hostContents = stripManagedGradleBlock(existingContents);
+  const hasDesugaringFlag = /isCoreLibraryDesugaringEnabled\s*=\s*true/.test(hostContents);
+  const hasDesugaringDep = /coreLibraryDesugaring\s*\(\s*["']com\.android\.tools:desugar_jdk_libs:/.test(hostContents);
+
+  const compileOptionsBlock = hasDesugaringFlag
+    ? ''
+    : `    compileOptions {\n        isCoreLibraryDesugaringEnabled = true\n    }\n`;
+  const desugaringDepLine = hasDesugaringDep
+    ? ''
+    : `    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")\n`;
+
   return `${GRADLE_START_MARKER}
 android {
-    compileOptions {
-        isCoreLibraryDesugaringEnabled = true
-    }
-    androidResources {
+${compileOptionsBlock}    androidResources {
         // Keep Unreal cooked asset containers (including main.obb.png) uncompressed for direct AAssetManager access.
         noCompress += listOf("obb", "obb.png", "pak", "ucas", "utoc")
     }
@@ -179,8 +211,7 @@ android {
 
 dependencies {
     implementation(files("libs/unrealLibrary.aar"))
-    coreLibraryDesugaring("com.android.tools:desugar_jdk_libs:2.1.5")
-    if (!file("libs/unrealLibrary.dependencies.gradle").exists()) {
+${desugaringDepLine}    if (!file("libs/unrealLibrary.dependencies.gradle").exists()) {
         // Minimal fallback when no UE-generated .dependencies.gradle sidecar is present.
         implementation("androidx.appcompat:appcompat:1.6.1")
     }
@@ -190,6 +221,57 @@ if (file("libs/unrealLibrary.dependencies.gradle").exists()) {
     apply(from = "libs/unrealLibrary.dependencies.gradle")
 }
 ${GRADLE_END_MARKER}`;
+}
+
+function removeManagedPodfileBlock(podfile) {
+  const delimitedRegex = new RegExp(
+    `^[ \\t]*${escapeRegExp(PODFILE_START_MARKER)}[\\s\\S]*?${escapeRegExp(PODFILE_END_MARKER)}[ \\t]*\\r?\\n?`,
+    'm'
+  );
+  return podfile.replace(delimitedRegex, '');
+}
+
+function getMainApplicationConfigurationUuids(xcodeProject) {
+  const nativeTargets = (xcodeProject.pbxNativeTargetSection && xcodeProject.pbxNativeTargetSection()) || {};
+  const configLists = (xcodeProject.pbxXCConfigurationList && xcodeProject.pbxXCConfigurationList()) || {};
+  const configUuids = new Set();
+
+  for (const key of Object.keys(nativeTargets)) {
+    if (key.endsWith('_comment')) {
+      continue;
+    }
+    const target = nativeTargets[key];
+    if (!target || typeof target !== 'object') {
+      continue;
+    }
+    const productType = String(target.productType || '').replace(/^"|"$/g, '');
+    if (productType !== 'com.apple.product-type.application') {
+      continue;
+    }
+    const list = configLists[target.buildConfigurationList];
+    if (list && Array.isArray(list.buildConfigurations)) {
+      for (const cfg of list.buildConfigurations) {
+        if (cfg && cfg.value) {
+          configUuids.add(cfg.value);
+        }
+      }
+    }
+  }
+
+  if (configUuids.size === 0 && typeof xcodeProject.getFirstTarget === 'function') {
+    const firstTarget = xcodeProject.getFirstTarget();
+    const listId = firstTarget && firstTarget.firstTarget && firstTarget.firstTarget.buildConfigurationList;
+    const list = listId && configLists[listId];
+    if (list && Array.isArray(list.buildConfigurations)) {
+      for (const cfg of list.buildConfigurations) {
+        if (cfg && cfg.value) {
+          configUuids.add(cfg.value);
+        }
+      }
+    }
+  }
+
+  return configUuids;
 }
 
 function updatePodfileContents(podfile, iosFrameworkName) {
@@ -227,17 +309,33 @@ function updatePodfileContents(podfile, iosFrameworkName) {
   });
 }
 
-function validateAndResolveIosArtifacts(projectRoot, iosRoot, { iosXcframeworkPath, iosPodspecPath, iosFrameworkName }) {
+function validateAndResolveIosArtifacts(
+  projectRoot,
+  iosRoot,
+  { iosXcframeworkPath, iosPodspecPath, iosFrameworkName, allowMissingArtifacts = false }
+) {
   const srcXcf = path.resolve(projectRoot, iosXcframeworkPath);
   if (!fs.existsSync(srcXcf) || !fs.statSync(srcXcf).isDirectory()) {
-    throw new Error(`[expo-unreal-embed] iOS XCFramework not found at: ${srcXcf}`);
+    if (allowMissingArtifacts) {
+      return { missing: true, missingReason: `iOS XCFramework not found at: ${srcXcf}` };
+    }
+    throw new Error(
+      `[expo-unreal-embed] iOS XCFramework not found at: ${srcXcf}. ` +
+        `Build it with \`npm run build-unreal-ios\` (or set ALLOW_MISSING_UNREAL_ARTIFACTS=1 to skip during prebuild).`
+    );
   }
 
   const srcPodspec = iosPodspecPath
     ? path.resolve(projectRoot, iosPodspecPath)
     : path.join(path.dirname(srcXcf), `${iosFrameworkName}.podspec`);
   if (!fs.existsSync(srcPodspec) || !fs.statSync(srcPodspec).isFile()) {
-    throw new Error(`[expo-unreal-embed] iOS podspec not found at: ${srcPodspec}`);
+    if (allowMissingArtifacts) {
+      return { missing: true, missingReason: `iOS podspec not found at: ${srcPodspec}` };
+    }
+    throw new Error(
+      `[expo-unreal-embed] iOS podspec not found at: ${srcPodspec}. ` +
+        `Build it with \`npm run build-unreal-ios\` (or set ALLOW_MISSING_UNREAL_ARTIFACTS=1 to skip during prebuild).`
+    );
   }
 
   const destDir = path.join(iosRoot, 'UnrealEngine');
@@ -338,7 +436,11 @@ function withUnrealEngine(config, props = {}) {
     iosPodspecPath,
     iosFrameworkName = SUPPORTED_IOS_FRAMEWORK_NAME,
     iosDeploymentTarget = '17.0',
+    allowMissingArtifacts = false,
   } = props;
+
+  const isAllowMissing = () =>
+    Boolean(allowMissingArtifacts) || process.env.ALLOW_MISSING_UNREAL_ARTIFACTS === '1';
 
   if (iosXcframeworkPath || props.iosFrameworkName !== undefined) {
     validateIosFrameworkName(iosFrameworkName);
@@ -358,7 +460,16 @@ function withUnrealEngine(config, props = {}) {
         const androidRoot = modConfig.modRequest.platformProjectRoot;
         const srcAar = path.resolve(projectRoot, androidAarPath);
         if (!fs.existsSync(srcAar)) {
-          throw new Error(`[expo-unreal-embed] Android AAR not found at: ${srcAar}`);
+          if (isAllowMissing()) {
+            console.warn(
+              `[expo-unreal-embed] Android AAR not found at ${srcAar}; skipping copy because allowMissingArtifacts is enabled.`
+            );
+            return modConfig;
+          }
+          throw new Error(
+            `[expo-unreal-embed] Android AAR not found at: ${srcAar}. ` +
+              `Build it with \`npm run build-unreal-android\` (or set ALLOW_MISSING_UNREAL_ARTIFACTS=1 to skip during prebuild).`
+          );
         }
 
         const libsDir = path.join(androidRoot, 'app', 'libs');
@@ -414,8 +525,15 @@ function withUnrealEngine(config, props = {}) {
     });
 
     config = withAppBuildGradle(config, (modConfig) => {
+      const srcAar = path.resolve(modConfig.modRequest.projectRoot, androidAarPath);
+      if (!fs.existsSync(srcAar) && isAllowMissing()) {
+        modConfig.modResults.contents = stripManagedGradleBlock(modConfig.modResults.contents);
+        return modConfig;
+      }
       const isKotlinDsl = modConfig.modResults.language === 'kt';
-      const unrealBlock = isKotlinDsl ? buildKotlinGradleBlock() : buildGroovyGradleBlock();
+      const unrealBlock = isKotlinDsl
+        ? buildKotlinGradleBlock(modConfig.modResults.contents)
+        : buildGroovyGradleBlock(modConfig.modResults.contents);
       modConfig.modResults.contents = replaceManagedGradleBlock(modConfig.modResults.contents, unrealBlock);
       return modConfig;
     });
@@ -424,15 +542,28 @@ function withUnrealEngine(config, props = {}) {
   // 2. Wire iOS XCFramework + CocoaPod into ios/UnrealEngine/ and Podfile during prebuild
   if (iosXcframeworkPath) {
     config = withXcodeProject(config, (modConfig) => {
-      validateAndResolveIosArtifacts(modConfig.modRequest.projectRoot, modConfig.modRequest.platformProjectRoot, {
-        iosXcframeworkPath,
-        iosPodspecPath,
-        iosFrameworkName,
-      });
+      const resolved = validateAndResolveIosArtifacts(
+        modConfig.modRequest.projectRoot,
+        modConfig.modRequest.platformProjectRoot,
+        {
+          iosXcframeworkPath,
+          iosPodspecPath,
+          iosFrameworkName,
+          allowMissingArtifacts: isAllowMissing(),
+        }
+      );
+      if (resolved.missing) {
+        console.warn(
+          `[expo-unreal-embed] ${resolved.missingReason}; skipping XCFramework check because allowMissingArtifacts is enabled.`
+        );
+      }
 
+      // Only bump IPHONEOS_DEPLOYMENT_TARGET on the main iOS application target(s)
+      // so App Clip, WidgetKit, Notification Service, and test targets stay untouched.
       const xcodeProject = modConfig.modResults;
       const configurations = xcodeProject.pbxXCBuildConfigurationSection();
-      for (const key of Object.keys(configurations)) {
+      const appConfigUuids = getMainApplicationConfigurationUuids(xcodeProject);
+      for (const key of appConfigUuids) {
         const entry = configurations[key];
         if (entry && typeof entry === 'object' && entry.buildSettings && entry.buildSettings.IPHONEOS_DEPLOYMENT_TARGET) {
           const currentTarget = String(entry.buildSettings.IPHONEOS_DEPLOYMENT_TARGET);
@@ -456,6 +587,23 @@ function withUnrealEngine(config, props = {}) {
     });
 
     config = withPodfile(config, (modConfig) => {
+      const resolved = validateAndResolveIosArtifacts(
+        modConfig.modRequest.projectRoot,
+        modConfig.modRequest.platformProjectRoot,
+        {
+          iosXcframeworkPath,
+          iosPodspecPath,
+          iosFrameworkName,
+          allowMissingArtifacts: isAllowMissing(),
+        }
+      );
+      if (resolved.missing) {
+        console.warn(
+          `[expo-unreal-embed] ${resolved.missingReason}; skipping Podfile UnrealEngine pod injection because allowMissingArtifacts is enabled.`
+        );
+        modConfig.modResults.contents = removeManagedPodfileBlock(modConfig.modResults.contents);
+        return modConfig;
+      }
       modConfig.modResults.contents = updatePodfileContents(modConfig.modResults.contents, iosFrameworkName);
       return modConfig;
     });
@@ -470,8 +618,15 @@ function withUnrealEngine(config, props = {}) {
             iosXcframeworkPath,
             iosPodspecPath,
             iosFrameworkName,
+            allowMissingArtifacts: isAllowMissing(),
           }
         );
+        if (resolved.missing) {
+          console.warn(
+            `[expo-unreal-embed] ${resolved.missingReason}; skipping XCFramework copy because allowMissingArtifacts is enabled.`
+          );
+          return modConfig;
+        }
 
         fs.mkdirSync(resolved.destDir, { recursive: true });
         copyDirectoryAtomically(resolved.srcXcf, resolved.destXcf, `${iosFrameworkName}.xcframework`);

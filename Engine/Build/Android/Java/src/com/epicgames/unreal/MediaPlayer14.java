@@ -1082,6 +1082,11 @@ public class MediaPlayer14
 
 			frameUpdateInfo.FrameReady = true;
 
+			// Save whatever GL_TEXTURE_EXTERNAL_OES binding UE's RHI ContextState had on the active unit
+			// before updateTexImage() mutates it, so restoring keeps ContextState in sync without leaking state.
+			int[] savedExternalTex = new int[1];
+			GLES20.glGetIntegerv(GLES11Ext.GL_TEXTURE_BINDING_EXTERNAL_OES, savedExternalTex, 0);
+
 			// Get the latest video texture frame.
 			mSurfaceTexture.updateTexImage();
 			mSurfaceTexture.getTransformMatrix(mTransformMatrix);
@@ -1105,9 +1110,8 @@ public class MediaPlayer14
 				frameUpdateInfo.VOffset = 1.0f - mVOffset;
 			}
 
-			// updateTexImage binds an external texture to active texture unit
-			// make sure to unbind it to prevent state leak
-			GLES20.glBindTexture(GL_TEXTURE_EXTERNAL_OES, 0);
+			// Restore previous GL_TEXTURE_EXTERNAL_OES binding on active texture unit
+			GLES20.glBindTexture(GL_TEXTURE_EXTERNAL_OES, savedExternalTex[0]);
 									
 			return frameUpdateInfo;
 		}
