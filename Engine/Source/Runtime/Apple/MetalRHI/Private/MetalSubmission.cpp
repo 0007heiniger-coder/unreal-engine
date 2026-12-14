@@ -58,7 +58,7 @@ public:
 
 	virtual ~FMetalThread()
 	{
-		bExit = true;
+		bExit.store(true, std::memory_order_release);
 
 		Event->Trigger();
 		
@@ -80,15 +80,27 @@ public:
 private:
 	virtual uint32 Run() override
 	{
-		while (!bExit)
+		while (!bExit.load(std::memory_order_acquire))
 		{
+			// Reset before draining queues so a concurrent Kick() during processing is never lost.
+			Event->Reset();
+
 			// Process the queue until no more progress is made
 			FMetalDynamicRHI::FProcessResult Result;
 			do { Result = (RHI->*QueueFunc)(); }
 			while (EnumHasAllFlags(Result.Status, FMetalDynamicRHI::EQueueStatus::Processed));
-	
-			Event->Wait(1);
-			Event->Reset();
+
+			if (bExit.load(std::memory_order_acquire))
+			{
+				break;
+			}
+
+			// Poll at 1ms only while GPU payloads are actively in-flight; sleep until Kick() when idle
+			// instead of waking two high-priority RHI threads 2,000 times/sec on battery.
+			const uint32 WaitTimeMs = EnumHasAnyFlags(Result.Status, FMetalDynamicRHI::EQueueStatus::Pending)
+				? 1u
+				: MAX_uint32;
+			Event->Wait(WaitTimeMs);
 		}
 
 		// Drain any remaining work in the queue
@@ -100,7 +112,7 @@ private:
 	FMetalDynamicRHI* RHI;
 	FQueueFunc QueueFunc;
 	FEvent* Event;
-	bool bExit = false;
+	std::atomic<bool> bExit{false};
 	
 private:
 	FRunnableThread* Thread = nullptr;
@@ -742,7 +754,10 @@ FMetalDynamicRHI::FProcessResult FMetalDynamicRHI::ProcessInterruptQueue()
 		while (FMetalPayload* Payload = CurrentQueue.PendingInterrupt.Peek())
 		{
 			if (!Payload->bSubmitted)
+			{
+				Result.Status |= EQueueStatus::Pending;
 				break;
+			}
 
 			// Check for GPU completion
 			FMetalSignalEvent& CurrentEvent = CurrentQueue.GetSignalEvent();

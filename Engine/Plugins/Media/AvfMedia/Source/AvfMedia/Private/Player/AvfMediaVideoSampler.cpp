@@ -104,8 +104,17 @@ FAvfMediaVideoSampler::~FAvfMediaVideoSampler()
 	VideoSamplePool = nullptr;
 
 #if WITH_ENGINE
+	for (int32 Idx = 0; Idx < PlanarOutputRingSize; ++Idx)
+	{
+		PlanarOutputRing[Idx].SafeRelease();
+	}
+	PlanarOutputRingDim = FIntPoint::ZeroValue;
+	PlanarOutputRingIndex = 0;
+	PlanarVertexBuffer.SafeRelease();
+
 	if (MetalTextureCache)
 	{
+		CVMetalTextureCacheFlush(MetalTextureCache, 0);
 		// Textures created from this cache are released on the Metal deferred-delete queue.
 		SafeReleaseMetalObject((__bridge NS::Object*)MetalTextureCache);
 		MetalTextureCache = nullptr;
@@ -141,8 +150,22 @@ void FAvfMediaVideoSampler::SetOutput(AVPlayerItemVideoOutput* InOutput, float I
 
 void FAvfMediaVideoSampler::Reset()
 {
+	FScopeLock Lock(&CriticalSection);
 	auto VideoSample = VideoSamplePool->AcquireShared();
 	VideoSample->Reset();
+#if WITH_ENGINE
+	for (int32 Idx = 0; Idx < PlanarOutputRingSize; ++Idx)
+	{
+		PlanarOutputRing[Idx].SafeRelease();
+	}
+	PlanarOutputRingDim = FIntPoint::ZeroValue;
+	PlanarOutputRingIndex = 0;
+
+	if (MetalTextureCache)
+	{
+		CVMetalTextureCacheFlush(MetalTextureCache, 0);
+	}
+#endif
 }
 
 void FAvfMediaVideoSampler::Tick()
@@ -184,8 +207,15 @@ void FAvfMediaVideoSampler::ProcessFrame(CVPixelBufferRef Frame, FTimespan Sampl
 	const int32 FrameWidth = CVPixelBufferGetWidth(Frame);
 	const int32 FrameStride = CVPixelBufferGetBytesPerRow(Frame);
 
-	const FIntPoint Dim = FIntPoint(FrameStride / 4, FrameHeight);
 	const FIntPoint OutputDim = FIntPoint(FrameWidth, FrameHeight);
+#if WITH_ENGINE
+	// Metal textures created from CVMetalTextureCache or planar conversion have exact pixel width FrameWidth
+	// (Metal handles IOSurface row pitch internally). Reporting FrameStride/4 caused Dim != OutputDim on
+	// non-16-aligned widths (e.g. 1404x1248 -> 1408x1248), forcing a redundant full-frame ConvertMedia GPU pass.
+	const FIntPoint Dim = OutputDim;
+#else
+	const FIntPoint Dim = FIntPoint(FrameStride / 4, FrameHeight);
+#endif
 
 	auto VideoSample = VideoSamplePool->AcquireShared();
 
@@ -204,6 +234,7 @@ void FAvfMediaVideoSampler::ProcessFrame(CVPixelBufferRef Frame, FTimespan Sampl
 			check(Return == kCVReturnSuccess);
 		}
 		check(MetalTextureCache);
+		CVMetalTextureCacheFlush(MetalTextureCache, 0);
 		
 		if (CVPixelBufferIsPlanar(Frame))
 		{
@@ -232,11 +263,28 @@ void FAvfMediaVideoSampler::ProcessFrame(CVPixelBufferRef Frame, FTimespan Sampl
 			TRefCountPtr<FRHITexture> YTex = MetalDynamicRHI->RHICreateTexture2DFromCVMetalTexture(PF_G8, ETextureCreateFlags::NoTiling | ETextureCreateFlags::ShaderResource, FClearValueBinding::White, YTextureRef);
 			TRefCountPtr<FRHITexture> UVTex = MetalDynamicRHI->RHICreateTexture2DFromCVMetalTexture(PF_R8G8, ETextureCreateFlags::NoTiling | ETextureCreateFlags::ShaderResource, FClearValueBinding::White, UVTextureRef);
 
-			const FRHITextureCreateDesc Desc =
-				FRHITextureCreateDesc::Create2D(TEXT("Info"), YWidth, YHeight, PF_B8G8R8A8)
-				.SetFlags(ETextureCreateFlags::NoTiling | ETextureCreateFlags::ShaderResource | ETextureCreateFlags::RenderTargetable | ETextureCreateFlags::SRGB);
-			
-			ShaderResource = RHICmdList.CreateTexture(Desc);
+			const FIntPoint TargetDim(YWidth, YHeight);
+			if (PlanarOutputRingDim != TargetDim)
+			{
+				for (int32 Idx = 0; Idx < PlanarOutputRingSize; ++Idx)
+				{
+					PlanarOutputRing[Idx].SafeRelease();
+				}
+				PlanarOutputRingDim = TargetDim;
+				PlanarOutputRingIndex = 0;
+			}
+
+			TRefCountPtr<FRHITexture>& PooledTarget = PlanarOutputRing[PlanarOutputRingIndex];
+			PlanarOutputRingIndex = (PlanarOutputRingIndex + 1) % PlanarOutputRingSize;
+
+			if (!PooledTarget.IsValid())
+			{
+				const FRHITextureCreateDesc Desc =
+					FRHITextureCreateDesc::Create2D(TEXT("AvfMediaPlanarOutput"), YWidth, YHeight, PF_B8G8R8A8)
+					.SetFlags(ETextureCreateFlags::NoTiling | ETextureCreateFlags::ShaderResource | ETextureCreateFlags::RenderTargetable | ETextureCreateFlags::SRGB);
+				PooledTarget = RHICmdList.CreateTexture(Desc);
+			}
+			ShaderResource = PooledTarget;
 			
 			// render video frame into sink texture
 			{
@@ -245,7 +293,8 @@ void FAvfMediaVideoSampler::ProcessFrame(CVPixelBufferRef Frame, FTimespan Sampl
 				TShaderMapRef<FMediaShadersVS> VertexShader(ShaderMap);
 				TShaderMapRef<FYCbCrConvertPS> PixelShader(ShaderMap);
 				
-				FRHIRenderPassInfo RPInfo(ShaderResource, ERenderTargetActions::Load_Store);
+				RHICmdList.Transition(FRHITransitionInfo(ShaderResource, ERHIAccess::Unknown, ERHIAccess::RTV));
+				FRHIRenderPassInfo RPInfo(ShaderResource, ERenderTargetActions::DontLoad_Store);
 				RHICmdList.BeginRenderPass(RPInfo, TEXT("AvfMediaSampler"));
 				{
 					FGraphicsPipelineStateInitializer GraphicsPSOInit;
@@ -264,8 +313,11 @@ void FAvfMediaVideoSampler::ProcessFrame(CVPixelBufferRef Frame, FTimespan Sampl
 
 					SetShaderParametersLegacyPS(RHICmdList, PixelShader, YTex, UVTex, *ColorTransform, MediaShaders::YUVOffset8bits, true);
 
-					FBufferRHIRef VertexBuffer = CreateTempMediaVertexBuffer(RHICmdList);
-					RHICmdList.SetStreamSource(0, VertexBuffer, 0);
+					if (!PlanarVertexBuffer.IsValid())
+					{
+						PlanarVertexBuffer = CreateTempMediaVertexBuffer(RHICmdList);
+					}
+					RHICmdList.SetStreamSource(0, PlanarVertexBuffer, 0);
 					RHICmdList.SetViewport(0, 0, 0.0f, YWidth, YHeight, 1.0f);
 
 					RHICmdList.DrawPrimitive(0, 2, 1);

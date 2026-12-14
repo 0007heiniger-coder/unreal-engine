@@ -136,8 +136,11 @@ private:
 
 #endif
 
-	/** Retained CVPixelBuffer for CPU access (locked read-only while sample is active). */
-	CVPixelBufferRef LockedPixelBuffer = nullptr;
+	/** Retained CVPixelBuffer for optional lazy CPU access via GetBuffer() (never locked on GPU-only paths). */
+	CVPixelBufferRef RetainedPixelBuffer = nullptr;
+
+	/** True only after GetBuffer() lazily locked RetainedPixelBuffer for CPU readback. */
+	bool bPixelBufferLocked = false;
 };
 
 

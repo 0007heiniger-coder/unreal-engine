@@ -20,6 +20,7 @@ extern CORE_API bool GTaskGraphUseDynamicPrioritization;
 extern CORE_API float GTaskGraphOversubscriptionRatio;
 extern CORE_API bool GTaskGraphUseDynamicThreadCreation;
 extern CORE_API int32 GTaskGraphGameThreadBoostWorkerThreadPriority;
+extern CORE_API int32 GTaskGraphWorkerSpinCycles;
 
 CSV_DEFINE_CATEGORY(Scheduler, true);
 
@@ -870,7 +871,7 @@ namespace LowLevelTasks
 					WaitingQueue[bPermitBackgroundWork].PrepareWait(WorkerEvent);
 					bPreparingWait = true;
 				}
-				else if (WaitingQueue[bPermitBackgroundWork].CommitWait(WorkerEvent, OutOfWork, WorkerSpinCycles, WaitCycles))
+				else if (WaitingQueue[bPermitBackgroundWork].CommitWait(WorkerEvent, OutOfWork, FMath::Max(0, __atomic_load_n(&GTaskGraphWorkerSpinCycles, __ATOMIC_RELAXED)), WaitCycles))
 				{
 					// Only reset this when the commit succeeded, otherwise we're backing off the commit and looking at the queue again
 					bPreparingWait = false;

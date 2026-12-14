@@ -183,9 +183,12 @@ void FIOSPlatformProcess::SetupGameThread()
 {
 	if (GAppleSiliconThreadQoS.load(std::memory_order_relaxed) != 0)
 	{
+		const qos_class_t TargetClass = (GAppleSiliconPowerEfficientQoS.load(std::memory_order_relaxed) != 0)
+			? QOS_CLASS_DEFAULT
+			: QOS_CLASS_USER_INTERACTIVE;
 		// Keep Game Thread participating in Darwin QoS (rather than SCHED_FIFO opt-out),
 		// slightly above the Render Thread.
-		if (pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) == 0)
+		if (pthread_set_qos_class_self_np(TargetClass, 0) == 0)
 		{
 			return;
 		}
@@ -197,7 +200,10 @@ void FIOSPlatformProcess::SetupRenderThread()
 {
 	if (GAppleSiliconThreadQoS.load(std::memory_order_relaxed) != 0)
 	{
-		if (pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, -1) == 0)
+		const qos_class_t TargetClass = (GAppleSiliconPowerEfficientQoS.load(std::memory_order_relaxed) != 0)
+			? QOS_CLASS_DEFAULT
+			: QOS_CLASS_USER_INTERACTIVE;
+		if (pthread_set_qos_class_self_np(TargetClass, -1) == 0)
 		{
 			return;
 		}

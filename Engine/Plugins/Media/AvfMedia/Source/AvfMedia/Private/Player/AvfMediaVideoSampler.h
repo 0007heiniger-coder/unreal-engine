@@ -8,6 +8,10 @@
 
 #include "IMediaTextureSample.h"
 
+#if WITH_ENGINE
+#include "RHI.h"
+#endif
+
 #if PLATFORM_MAC
 #include "Mac/MacSystemIncludes.h"
 #endif
@@ -74,6 +78,15 @@ private:
 
 	/** The Metal texture cache for unbuffered texture uploads. */
 	CVMetalTextureCacheRef MetalTextureCache;
+
+	/** Ring buffer of reusable YCbCr->BGRA conversion render targets to avoid per-frame Metal texture allocation churn. */
+	static constexpr int32 PlanarOutputRingSize = 4;
+	TRefCountPtr<FRHITexture> PlanarOutputRing[PlanarOutputRingSize];
+	FIntPoint PlanarOutputRingDim = FIntPoint::ZeroValue;
+	int32 PlanarOutputRingIndex = 0;
+
+	/** Reusable fullscreen quad vertex buffer for planar YCbCr->BGRA conversion. */
+	FBufferRHIRef PlanarVertexBuffer;
 
 #endif
 };

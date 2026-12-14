@@ -131,6 +131,13 @@ static FAutoConsoleVariableRef CVarTaskOversubscriptionRatio(
 	ECVF_ReadOnly
 );
 
+CORE_API int32 GTaskGraphWorkerSpinCycles = 53;
+static FAutoConsoleVariableRef CVarTaskGraphWorkerSpinCycles(
+	TEXT("TaskGraph.WorkerSpinCycles"),
+	GTaskGraphWorkerSpinCycles,
+	TEXT("Number of spin-wait iterations TaskGraph worker threads perform before parking on their wait event (default 53; set to 0 on power-constrained mobile apps to minimize idle worker CPU)."),
+	ECVF_Default);
+
 CORE_API bool GTaskGraphUseDynamicThreadCreation = (PLATFORM_DESKTOP == 1);
 static FAutoConsoleVariableRef CVarTaskDynamicThreadCreation(
 	TEXT("TaskGraph.UseDynamicThreadCreation"),

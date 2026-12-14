@@ -8,6 +8,11 @@
 
 #include "HAL/IConsoleManager.h"
 #include "HAL/PlatformMisc.h"
+#include "HAL/PlatformTLS.h"
+#if PLATFORM_IOS
+#include "CoreGlobals.h"
+#include "IOS/IOSPlatformProcess.h"
+#endif
 
 #include <atomic>
 
@@ -19,12 +24,16 @@ CORE_API std::atomic<int32> GAppleSiliconThreadQoS{
 #endif
 };
 
+CORE_API std::atomic<int32> GAppleSiliconPowerEfficientQoS{ 0 };
+
 static int32 GAppleSiliconThreadQoSRef =
 #if PLATFORM_IOS
 	1;
 #else
 	0;
 #endif
+
+static int32 GAppleSiliconPowerEfficientQoSRef = 0;
 
 static FAutoConsoleVariableRef CVarAppleSiliconThreadQoS(
 	TEXT("r.AppleSilicon.ThreadQoS"),
@@ -33,6 +42,22 @@ static FAutoConsoleVariableRef CVarAppleSiliconThreadQoS(
 	FConsoleVariableDelegate::CreateLambda([](IConsoleVariable* Var)
 	{
 		GAppleSiliconThreadQoS.store(Var ? Var->GetInt() : GAppleSiliconThreadQoSRef, std::memory_order_relaxed);
+	}),
+	ECVF_Default);
+
+static FAutoConsoleVariableRef CVarAppleSiliconPowerEfficientQoS(
+	TEXT("r.AppleSilicon.PowerEfficientQoS"),
+	GAppleSiliconPowerEfficientQoSRef,
+	TEXT("When non-zero on Apple Silicon with r.AppleSilicon.ThreadQoS=1, schedules Game/Render threads at QOS_CLASS_DEFAULT and worker threads at QOS_CLASS_UTILITY so lightweight/embedded stages prefer Efficiency cores for lower thermals (default 0)."),
+	FConsoleVariableDelegate::CreateLambda([](IConsoleVariable* Var)
+	{
+		GAppleSiliconPowerEfficientQoS.store(Var ? Var->GetInt() : GAppleSiliconPowerEfficientQoSRef, std::memory_order_relaxed);
+#if PLATFORM_IOS
+		if (GIsGameThreadIdInitialized && FPlatformTLS::GetCurrentThreadId() == GGameThreadId)
+		{
+			FIOSPlatformProcess::SetupGameThread();
+		}
+#endif
 	}),
 	ECVF_Default);
 

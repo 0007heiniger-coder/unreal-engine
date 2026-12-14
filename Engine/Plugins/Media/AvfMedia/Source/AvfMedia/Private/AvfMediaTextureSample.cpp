@@ -34,11 +34,12 @@ bool FAvfMediaTextureSample::Initialize(
 
 	if (InPixelBuffer)
 	{
-		if (CVPixelBufferLockBaseAddress(InPixelBuffer, kCVPixelBufferLock_ReadOnly) == kCVReturnSuccess)
-		{
-			CFRetain(InPixelBuffer);
-			LockedPixelBuffer = InPixelBuffer;
-		}
+		// Retain without calling CVPixelBufferLockBaseAddress up front: locking an IOSurface-backed
+		// CVPixelBuffer on Apple Silicon forces CPU cache coherency & lossless-compression decompression
+		// every video frame even when only the zero-copy Metal texture is ever sampled.
+		CFRetain(InPixelBuffer);
+		RetainedPixelBuffer = InPixelBuffer;
+		bPixelBufferLocked = false;
 	}
 
 	return true;
@@ -83,7 +84,19 @@ bool FAvfMediaTextureSample::Initialize(
 
 const void* FAvfMediaTextureSample::GetBuffer()
 {
-	return LockedPixelBuffer ? CVPixelBufferGetBaseAddress(LockedPixelBuffer) : nullptr;
+	if (!RetainedPixelBuffer)
+	{
+		return nullptr;
+	}
+	if (!bPixelBufferLocked)
+	{
+		if (CVPixelBufferLockBaseAddress(RetainedPixelBuffer, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess)
+		{
+			return nullptr;
+		}
+		bPixelBufferLocked = true;
+	}
+	return CVPixelBufferGetBaseAddress(RetainedPixelBuffer);
 }
 
 FIntPoint FAvfMediaTextureSample::GetDim() const
@@ -108,7 +121,7 @@ FIntPoint FAvfMediaTextureSample::GetOutputDim() const
 
 uint32 FAvfMediaTextureSample::GetStride() const
 {
-	return LockedPixelBuffer ? CVPixelBufferGetBytesPerRow(LockedPixelBuffer) : Dim.X * 4;
+	return RetainedPixelBuffer ? CVPixelBufferGetBytesPerRow(RetainedPixelBuffer) : Dim.X * 4;
 }
 
 FRHITexture* FAvfMediaTextureSample::GetTexture() const
@@ -150,10 +163,14 @@ void FAvfMediaTextureSample::Reset()
 
 void FAvfMediaTextureSample::UnlockAndReleasePixelBuffer()
 {
-	if (LockedPixelBuffer)
+	if (RetainedPixelBuffer)
 	{
-		CVPixelBufferUnlockBaseAddress(LockedPixelBuffer, kCVPixelBufferLock_ReadOnly);
-		CFRelease(LockedPixelBuffer);
-		LockedPixelBuffer = nullptr;
+		if (bPixelBufferLocked)
+		{
+			CVPixelBufferUnlockBaseAddress(RetainedPixelBuffer, kCVPixelBufferLock_ReadOnly);
+			bPixelBufferLocked = false;
+		}
+		CFRelease(RetainedPixelBuffer);
+		RetainedPixelBuffer = nullptr;
 	}
 }

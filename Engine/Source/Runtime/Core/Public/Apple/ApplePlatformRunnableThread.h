@@ -14,6 +14,7 @@
 #include "Apple/PostAppleSystemHeaders.h"
 
 extern CORE_API std::atomic<int32> GAppleSiliconThreadQoS;
+extern CORE_API std::atomic<int32> GAppleSiliconPowerEfficientQoS;
 
 /**
 * Apple implementation of the Process OS functions
@@ -67,6 +68,28 @@ protected:
 private:
 	static FAppleThreadQoS TranslateToQoS(EThreadPriority Priority)
 	{
+		if (GAppleSiliconPowerEfficientQoS.load(std::memory_order_relaxed) != 0)
+		{
+			// Power-efficient embedded mode: keep render/RHI/critical threads responsive at DEFAULT
+			// while allowing background TaskGraph/IO/pool workers to stay on Efficiency cores (UTILITY).
+			switch (Priority)
+			{
+				case TPri_TimeCritical:
+					return { QOS_CLASS_DEFAULT, 0 };
+				case TPri_Highest:
+					return { QOS_CLASS_DEFAULT, -1 };
+				case TPri_AboveNormal:
+					return { QOS_CLASS_DEFAULT, -2 };
+				case TPri_Normal:
+				case TPri_SlightlyBelowNormal:
+				case TPri_BelowNormal:
+				case TPri_Lowest:
+				case TPri_Num:
+				default:
+					return { QOS_CLASS_UTILITY, 0 };
+			}
+		}
+
 		// Keep foreground/background TaskGraph workers (TPri_SlightlyBelowNormal / TPri_BelowNormal)
 		// in QOS_CLASS_USER_INITIATED with negative relative priority so AMP iPhones schedule parallel
 		// rendering, culling, and animation tasks on P-cores rather than demoting them to E-cores,

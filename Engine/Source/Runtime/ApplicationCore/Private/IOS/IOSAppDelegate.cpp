@@ -601,48 +601,51 @@ static std::atomic<bool> GEmbedViewAttached{false};
         }
         else
         {
-			bool bOtherAudioPlayingNow = [self IsBackgroundAudioPlaying];
-			if (bOtherAudioPlayingNow != self.bLastOtherAudioPlaying || self.bForceEmitOtherAudioPlaying)
+			if (FApp::CanEverRenderAudio())
 			{
-				FGraphEventRef UserMusicInterruptTask = FFunctionGraphTask::CreateAndDispatchWhenReady([bOtherAudioPlayingNow]()
-				   {
-					   //NSLog(@"UserMusicInterrupt Change: %s", bOtherAudioPlayingNow ? "playing" : "paused");
-					   FCoreDelegates::UserMusicInterruptDelegate.Broadcast(bOtherAudioPlayingNow);
-				   }, TStatId(), NULL, ENamedThreads::GameThread);
-				
-				self.bLastOtherAudioPlaying = bOtherAudioPlayingNow;
-				self.bForceEmitOtherAudioPlaying = false;
-			}
-			
-			int OutputVolume = [self GetAudioVolume];
-			bool bMuted = false;
-			
+				bool bOtherAudioPlayingNow = [self IsBackgroundAudioPlaying];
+				if (bOtherAudioPlayingNow != self.bLastOtherAudioPlaying || self.bForceEmitOtherAudioPlaying)
+				{
+					FGraphEventRef UserMusicInterruptTask = FFunctionGraphTask::CreateAndDispatchWhenReady([bOtherAudioPlayingNow]()
+					   {
+						   //NSLog(@"UserMusicInterrupt Change: %s", bOtherAudioPlayingNow ? "playing" : "paused");
+						   FCoreDelegates::UserMusicInterruptDelegate.Broadcast(bOtherAudioPlayingNow);
+					   }, TStatId(), NULL, ENamedThreads::GameThread);
+
+					self.bLastOtherAudioPlaying = bOtherAudioPlayingNow;
+					self.bForceEmitOtherAudioPlaying = false;
+				}
+
+				int OutputVolume = [self GetAudioVolume];
+				bool bMuted = false;
+
 #if USE_MUTE_SWITCH_DETECTION
-			SharkfoodMuteSwitchDetector* MuteDetector = [SharkfoodMuteSwitchDetector shared];
-			bMuted = MuteDetector.isMute;
-			if (bMuted != self.bLastMutedState || self.bForceEmitMutedState)
-			{
-				FGraphEventRef AudioMuteTask = FFunctionGraphTask::CreateAndDispatchWhenReady([bMuted, OutputVolume]()
-					{
-						//NSLog(@"Audio Session %s", bMuted ? "MUTED" : "UNMUTED");
-						FCoreDelegates::AudioMuteDelegate.Broadcast(bMuted, OutputVolume);
-					}, TStatId(), NULL, ENamedThreads::GameThread);
-				
-				self.bLastMutedState = bMuted;
-				self.bForceEmitMutedState = false;
-			}
+				SharkfoodMuteSwitchDetector* MuteDetector = [SharkfoodMuteSwitchDetector shared];
+				bMuted = MuteDetector.isMute;
+				if (bMuted != self.bLastMutedState || self.bForceEmitMutedState)
+				{
+					FGraphEventRef AudioMuteTask = FFunctionGraphTask::CreateAndDispatchWhenReady([bMuted, OutputVolume]()
+						{
+							//NSLog(@"Audio Session %s", bMuted ? "MUTED" : "UNMUTED");
+							FCoreDelegates::AudioMuteDelegate.Broadcast(bMuted, OutputVolume);
+						}, TStatId(), NULL, ENamedThreads::GameThread);
+
+					self.bLastMutedState = bMuted;
+					self.bForceEmitMutedState = false;
+				}
 #endif
 
-			if (static_cast<float>(OutputVolume) != self.LastVolume || self.bForceEmitVolume)
-			{
-				FGraphEventRef AudioMuteTask = FFunctionGraphTask::CreateAndDispatchWhenReady([bMuted, OutputVolume]()
-					{
-						//NSLog(@"Audio Volume: %d", OutputVolume);
-						FCoreDelegates::AudioMuteDelegate.Broadcast(bMuted, OutputVolume);
-					}, TStatId(), NULL, ENamedThreads::GameThread);
+				if (static_cast<float>(OutputVolume) != self.LastVolume || self.bForceEmitVolume)
+				{
+					FGraphEventRef AudioMuteTask = FFunctionGraphTask::CreateAndDispatchWhenReady([bMuted, OutputVolume]()
+						{
+							//NSLog(@"Audio Volume: %d", OutputVolume);
+							FCoreDelegates::AudioMuteDelegate.Broadcast(bMuted, OutputVolume);
+						}, TStatId(), NULL, ENamedThreads::GameThread);
 
-				self.LastVolume = static_cast<float>(OutputVolume);
-				self.bForceEmitVolume = false;
+					self.LastVolume = static_cast<float>(OutputVolume);
+					self.bForceEmitVolume = false;
+				}
 			}
 
             FAppEntry::Tick();
