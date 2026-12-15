@@ -3,6 +3,7 @@
 
 #include "AvfMediaTextureSample.h"
 #include "AvfMediaPrivate.h"
+#include "Misc/ScopeLock.h"
 
 FAvfMediaTextureSample::~FAvfMediaTextureSample()
 {
@@ -39,7 +40,7 @@ bool FAvfMediaTextureSample::Initialize(
 		// every video frame even when only the zero-copy Metal texture is ever sampled.
 		CFRetain(InPixelBuffer);
 		RetainedPixelBuffer = InPixelBuffer;
-		bPixelBufferLocked = false;
+		bPixelBufferLocked.store(false, std::memory_order_relaxed);
 	}
 
 	return true;
@@ -88,13 +89,17 @@ const void* FAvfMediaTextureSample::GetBuffer()
 	{
 		return nullptr;
 	}
-	if (!bPixelBufferLocked)
+	if (!bPixelBufferLocked.load(std::memory_order_acquire))
 	{
-		if (CVPixelBufferLockBaseAddress(RetainedPixelBuffer, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess)
+		FScopeLock Lock(&PixelBufferLockCS);
+		if (!bPixelBufferLocked.load(std::memory_order_relaxed))
 		{
-			return nullptr;
+			if (!RetainedPixelBuffer || CVPixelBufferLockBaseAddress(RetainedPixelBuffer, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess)
+			{
+				return nullptr;
+			}
+			bPixelBufferLocked.store(true, std::memory_order_release);
 		}
-		bPixelBufferLocked = true;
 	}
 	return CVPixelBufferGetBaseAddress(RetainedPixelBuffer);
 }
@@ -153,22 +158,33 @@ bool FAvfMediaTextureSample::IsOutputSrgb() const
 void FAvfMediaTextureSample::ShutdownPoolable()
 {
 	UnlockAndReleasePixelBuffer();
+#if WITH_ENGINE
+	// Release the GPU texture reference when returning to the sample pool so pooled samples
+	// do not pin CVMetalTexture IOSurfaces or PlanarOutputRing slots while idle.
+	Texture = nullptr;
+#endif
 }
 
 void FAvfMediaTextureSample::Reset()
 {
 	UnlockAndReleasePixelBuffer();
+#if WITH_ENGINE
 	Texture = nullptr;
+#endif
 }
 
 void FAvfMediaTextureSample::UnlockAndReleasePixelBuffer()
 {
 	if (RetainedPixelBuffer)
 	{
-		if (bPixelBufferLocked)
+		if (bPixelBufferLocked.load(std::memory_order_acquire))
 		{
-			CVPixelBufferUnlockBaseAddress(RetainedPixelBuffer, kCVPixelBufferLock_ReadOnly);
-			bPixelBufferLocked = false;
+			FScopeLock Lock(&PixelBufferLockCS);
+			if (bPixelBufferLocked.load(std::memory_order_relaxed))
+			{
+				CVPixelBufferUnlockBaseAddress(RetainedPixelBuffer, kCVPixelBufferLock_ReadOnly);
+				bPixelBufferLocked.store(false, std::memory_order_release);
+			}
 		}
 		CFRelease(RetainedPixelBuffer);
 		RetainedPixelBuffer = nullptr;

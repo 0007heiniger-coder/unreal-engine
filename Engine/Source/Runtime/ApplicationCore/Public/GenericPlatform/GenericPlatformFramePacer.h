@@ -42,6 +42,14 @@ struct FGenericPlatformRHIFramePacer
 	 */
 	static APPLICATIONCORE_API bool SupportsFramePace(int32 QueryFramePace);
 
+	/**
+	 * Returns whether the platform frame pacer is currently suspended (e.g. display link paused in background).
+	 */
+	static inline bool IsSuspended()
+	{
+		return false;
+	}
+
 protected:
 	/**
 	 * The generic implementation returns a result based on rhi.SyncInterval and FPlatformMisc::GetMaxRefreshRate().

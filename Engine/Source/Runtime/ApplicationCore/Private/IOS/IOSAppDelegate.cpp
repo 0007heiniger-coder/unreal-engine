@@ -1291,6 +1291,7 @@ bool GIsSuspended = 0;
 	if (bSuspend)
 	{
 		FAppEntry::Suspend();
+		FIOSPlatformRHIFramePacer::Suspend();
 	}
 	else
 	{

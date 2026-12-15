@@ -50,6 +50,9 @@ struct FIOSPlatformRHIFramePacer : public FGenericPlatformRHIFramePacer
     
     /** Resume the frame pacer so we can enter the foreground state */
     static void Resume();
+
+    /** Returns true while the frame pacer's display link is suspended */
+    static APPLICATIONCORE_API bool IsSuspended();
 };
 
 

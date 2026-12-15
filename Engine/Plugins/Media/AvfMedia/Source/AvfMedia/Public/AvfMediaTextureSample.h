@@ -4,10 +4,13 @@
 #pragma once
 
 #include "CoreTypes.h"
+#include "HAL/CriticalSection.h"
 #include "IMediaTextureSample.h"
 #include "MediaObjectPool.h"
 #include "Math/IntPoint.h"
 #include "Misc/Timespan.h"
+
+#include <atomic>
 
 #if WITH_ENGINE
 	#include "RHI.h"
@@ -139,8 +142,11 @@ private:
 	/** Retained CVPixelBuffer for optional lazy CPU access via GetBuffer() (never locked on GPU-only paths). */
 	CVPixelBufferRef RetainedPixelBuffer = nullptr;
 
+	/** Guards lazy CVPixelBufferLockBaseAddress in GetBuffer() against concurrent CPU readers. */
+	FCriticalSection PixelBufferLockCS;
+
 	/** True only after GetBuffer() lazily locked RetainedPixelBuffer for CPU readback. */
-	bool bPixelBufferLocked = false;
+	std::atomic<bool> bPixelBufferLocked{ false };
 };
 
 

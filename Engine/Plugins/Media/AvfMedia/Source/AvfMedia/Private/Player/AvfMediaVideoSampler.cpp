@@ -160,6 +160,7 @@ void FAvfMediaVideoSampler::Reset()
 	}
 	PlanarOutputRingDim = FIntPoint::ZeroValue;
 	PlanarOutputRingIndex = 0;
+	PlanarVertexBuffer.SafeRelease();
 
 	if (MetalTextureCache)
 	{
@@ -205,7 +206,6 @@ void FAvfMediaVideoSampler::ProcessFrame(CVPixelBufferRef Frame, FTimespan Sampl
 
 	const int32 FrameHeight = CVPixelBufferGetHeight(Frame);
 	const int32 FrameWidth = CVPixelBufferGetWidth(Frame);
-	const int32 FrameStride = CVPixelBufferGetBytesPerRow(Frame);
 
 	const FIntPoint OutputDim = FIntPoint(FrameWidth, FrameHeight);
 #if WITH_ENGINE
@@ -214,6 +214,7 @@ void FAvfMediaVideoSampler::ProcessFrame(CVPixelBufferRef Frame, FTimespan Sampl
 	// non-16-aligned widths (e.g. 1404x1248 -> 1408x1248), forcing a redundant full-frame ConvertMedia GPU pass.
 	const FIntPoint Dim = OutputDim;
 #else
+	const int32 FrameStride = CVPixelBufferGetBytesPerRow(Frame);
 	const FIntPoint Dim = FIntPoint(FrameStride / 4, FrameHeight);
 #endif
 
@@ -221,6 +222,7 @@ void FAvfMediaVideoSampler::ProcessFrame(CVPixelBufferRef Frame, FTimespan Sampl
 
 #if WITH_ENGINE
 	TRefCountPtr<FRHITexture> ShaderResource;
+	const bool bIsPlanar = CVPixelBufferIsPlanar(Frame);
 
 	// We have to support Metal for this object now
 	check(IsMetalPlatform(GMaxRHIShaderPlatform));
@@ -236,7 +238,7 @@ void FAvfMediaVideoSampler::ProcessFrame(CVPixelBufferRef Frame, FTimespan Sampl
 		check(MetalTextureCache);
 		CVMetalTextureCacheFlush(MetalTextureCache, 0);
 		
-		if (CVPixelBufferIsPlanar(Frame))
+		if (bIsPlanar)
 		{
 			// Expecting BiPlanar kCVPixelFormatType_420YpCbCr8BiPlanar Full/Video
 			check(CVPixelBufferGetPlaneCount(Frame) == 2);
@@ -274,17 +276,36 @@ void FAvfMediaVideoSampler::ProcessFrame(CVPixelBufferRef Frame, FTimespan Sampl
 				PlanarOutputRingIndex = 0;
 			}
 
-			TRefCountPtr<FRHITexture>& PooledTarget = PlanarOutputRing[PlanarOutputRingIndex];
-			PlanarOutputRingIndex = (PlanarOutputRingIndex + 1) % PlanarOutputRingSize;
+			const FRHITextureCreateDesc Desc =
+				FRHITextureCreateDesc::Create2D(TEXT("AvfMediaPlanarOutput"), YWidth, YHeight, PF_B8G8R8A8)
+				.SetFlags(ETextureCreateFlags::NoTiling | ETextureCreateFlags::ShaderResource | ETextureCreateFlags::RenderTargetable | ETextureCreateFlags::SRGB);
 
-			if (!PooledTarget.IsValid())
+			// Pick the next ring slot that is unallocated or exclusively owned by the ring (GetRefCount() == 1)
+			// so we never overwrite a texture still referenced by FMediaSamples, UMediaTexture, or RHI commands.
+			for (int32 Attempt = 0; Attempt < PlanarOutputRingSize; ++Attempt)
 			{
-				const FRHITextureCreateDesc Desc =
-					FRHITextureCreateDesc::Create2D(TEXT("AvfMediaPlanarOutput"), YWidth, YHeight, PF_B8G8R8A8)
-					.SetFlags(ETextureCreateFlags::NoTiling | ETextureCreateFlags::ShaderResource | ETextureCreateFlags::RenderTargetable | ETextureCreateFlags::SRGB);
-				PooledTarget = RHICmdList.CreateTexture(Desc);
+				const int32 SlotIndex = (PlanarOutputRingIndex + Attempt) % PlanarOutputRingSize;
+				TRefCountPtr<FRHITexture>& Candidate = PlanarOutputRing[SlotIndex];
+				if (!Candidate.IsValid())
+				{
+					Candidate = RHICmdList.CreateTexture(Desc);
+					ShaderResource = Candidate;
+					PlanarOutputRingIndex = (SlotIndex + 1) % PlanarOutputRingSize;
+					break;
+				}
+				if (Candidate->GetRefCount() == 1)
+				{
+					ShaderResource = Candidate;
+					PlanarOutputRingIndex = (SlotIndex + 1) % PlanarOutputRingSize;
+					break;
+				}
 			}
-			ShaderResource = PooledTarget;
+
+			if (!ShaderResource.IsValid())
+			{
+				// All ring slots are still referenced by downstream consumers; allocate a standalone texture.
+				ShaderResource = RHICmdList.CreateTexture(Desc);
+			}
 			
 			// render video frame into sink texture
 			{
@@ -315,7 +336,23 @@ void FAvfMediaVideoSampler::ProcessFrame(CVPixelBufferRef Frame, FTimespan Sampl
 
 					if (!PlanarVertexBuffer.IsValid())
 					{
-						PlanarVertexBuffer = CreateTempMediaVertexBuffer(RHICmdList);
+						// Use Static usage (not CreateTempMediaVertexBuffer's Volatile usage) because this VB is cached across frames.
+						const FRHIBufferCreateDesc VBCreateDesc =
+							FRHIBufferCreateDesc::CreateVertex<FMediaElementVertex>(TEXT("AvfMediaPlanarVB"), 4)
+							.AddUsage(EBufferUsageFlags::Static)
+							.DetermineInitialState()
+							.SetInitActionInitializer();
+
+						TRHIBufferInitializer<FMediaElementVertex> Vertices = RHICmdList.CreateBufferInitializer(VBCreateDesc);
+						Vertices[0].Position.Set(-1.0f, 1.0f, 1.0f, 1.0f);
+						Vertices[1].Position.Set(1.0f, 1.0f, 1.0f, 1.0f);
+						Vertices[2].Position.Set(-1.0f, -1.0f, 1.0f, 1.0f);
+						Vertices[3].Position.Set(1.0f, -1.0f, 1.0f, 1.0f);
+						Vertices[0].TextureCoordinate.Set(0.0f, 0.0f);
+						Vertices[1].TextureCoordinate.Set(1.0f, 0.0f);
+						Vertices[2].TextureCoordinate.Set(0.0f, 1.0f);
+						Vertices[3].TextureCoordinate.Set(1.0f, 1.0f);
+						PlanarVertexBuffer = Vertices.Finalize();
 					}
 					RHICmdList.SetStreamSource(0, PlanarVertexBuffer, 0);
 					RHICmdList.SetViewport(0, 0, 0.0f, YWidth, YHeight, 1.0f);
@@ -349,7 +386,10 @@ void FAvfMediaVideoSampler::ProcessFrame(CVPixelBufferRef Frame, FTimespan Sampl
 	
 	if(ShaderResource.IsValid())
 	{
-		if (VideoSample->Initialize(ShaderResource, Dim, OutputDim, SampleTime, SampleDuration, Frame))
+		// Only retain Frame for lazy CPU GetBuffer() readback when Frame is already BGRA (non-planar).
+		// Planar NV12 frames are converted to BGRA on the GPU above; retaining an NV12 CVPixelBuffer on a
+		// CharBGRA sample would expose CVPlanarPixelBufferInfo with stride 0 and pin decoder surfaces.
+		if (VideoSample->Initialize(ShaderResource, Dim, OutputDim, SampleTime, SampleDuration, bIsPlanar ? nullptr : Frame))
 		{
 			ProcessOutputSample(VideoSample);
 		}

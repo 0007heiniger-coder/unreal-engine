@@ -18,12 +18,21 @@
 #import <QuartzCore/QuartzCore.h>
 #endif
 
-static int32 GIOSPreferredFrameRate = 0;
+#include <atomic>
+
+static std::atomic<int32> GIOSPreferredFrameRate{ 0 };
+static int32 GIOSPreferredFrameRateRef = 0;
 static FAutoConsoleVariableRef CVarIOSPreferredFrameRate(
 	TEXT("ios.PreferredFrameRate"),
-	GIOSPreferredFrameRate,
+	GIOSPreferredFrameRateRef,
 	TEXT("When > 0 on iOS (e.g. 24 for 24fps video), configures CADisplayLink preferredFrameRateRange (iOS 15+) so ProMotion displays lock natively to the requested cadence while 60Hz displays pace cleanly. 0 uses FrameRateLock (default 0)."),
+	FConsoleVariableDelegate::CreateLambda([](IConsoleVariable* Var)
+	{
+		GIOSPreferredFrameRate.store(Var ? Var->GetInt() : GIOSPreferredFrameRateRef, std::memory_order_relaxed);
+	}),
 	ECVF_Default);
+
+static std::atomic<bool> GFramePacerSuspended{ false };
 
 // Collection of events listening for this trigger.
 static TArray<FEvent*> ListeningEvents;
@@ -80,36 +89,37 @@ namespace IOSDisplayConstants
 		return;
 	}
 
-	const int32 PreferredFPS = __atomic_load_n(&GIOSPreferredFrameRate, __ATOMIC_RELAXED);
+	const int32 PreferredFPS = GIOSPreferredFrameRate.load(std::memory_order_relaxed);
 	AppliedPreferredFPS = PreferredFPS;
 
 	if (PreferredFPS > 0)
 	{
+		const int32 MaxScreenHz = [IOSAppDelegate GetDelegate].ScreenMaxRefreshRate;
+		const int32 EffectiveFPS = (MaxScreenHz > 0) ? FMath::Min(PreferredFPS, MaxScreenHz) : PreferredFPS;
 #if PLATFORM_IOS && !PLATFORM_VISIONOS
-		if (@available(iOS 15.0, *))
+		if (@available(iOS 15.0, tvOS 15.0, *))
 		{
-			const float Pref = static_cast<float>(PreferredFPS);
+			const float Pref = static_cast<float>(EffectiveFPS);
 			// On 120Hz ProMotion displays, cap Max=Pref (e.g. 24Hz = 120/5) so iOS doesn't drift up to 30Hz.
 			// On 60Hz displays, exact divisors (<= 20Hz such as 10/15/20Hz, or 30/60Hz) lock directly to Pref;
 			// only non-divisors between 20 and 30 (like 24Hz) bump Max to 30Hz to avoid dropping to 20Hz.
-			const int32 MaxScreenHz = [IOSAppDelegate GetDelegate].ScreenMaxRefreshRate;
-			const float Max = (MaxScreenHz >= 120 || PreferredFPS <= 20 || PreferredFPS >= 30) ? Pref : 30.0f;
+			const float Max = (MaxScreenHz >= 120 || EffectiveFPS <= 20 || EffectiveFPS >= 30) ? Pref : 30.0f;
 			displayLink.preferredFrameRateRange = CAFrameRateRangeMake(Pref, Max, Pref);
 		}
 		else
 #endif
 		if ([displayLink respondsToSelector:@selector(preferredFramesPerSecond)] == YES)
 		{
-			displayLink.preferredFramesPerSecond = PreferredFPS;
+			displayLink.preferredFramesPerSecond = EffectiveFPS;
 		}
-		FIOSPlatformRHIFramePacer::Pace = static_cast<uint32>(PreferredFPS);
+		FIOSPlatformRHIFramePacer::Pace = static_cast<uint32>(EffectiveFPS);
 		return;
 	}
 
 	const uint32 SafeInterval = FMath::Max<uint32>(1u, FIOSPlatformRHIFramePacer::FrameInterval);
 	const uint32 DefaultPace = FIOSPlatformRHIFramePacer::GetMaxRefreshRate() / SafeInterval;
 #if PLATFORM_IOS && !PLATFORM_VISIONOS
-	if (@available(iOS 15.0, *))
+	if (@available(iOS 15.0, tvOS 15.0, *))
 	{
 		// Explicitly reset iOS 15+ preferredFrameRateRange back to default when ios.PreferredFrameRate returns to 0.
 		displayLink.preferredFrameRateRange = CAFrameRateRangeDefault;
@@ -168,7 +178,7 @@ namespace IOSDisplayConstants
 	{
 		FScopeLock Lock(&HandlersMutex);
 		CADisplayLink* displayLink = (CADisplayLink*)param;
-		const int32 CurrentPreferredFPS = __atomic_load_n(&GIOSPreferredFrameRate, __ATOMIC_RELAXED);
+		const int32 CurrentPreferredFPS = GIOSPreferredFrameRate.load(std::memory_order_relaxed);
 		if (displayLink != nil && AppliedPreferredFPS != CurrentPreferredFPS)
 		{
 			[self applyPreferredFrameRate:displayLink];
@@ -191,7 +201,7 @@ namespace IOSDisplayConstants
 			uint32 NewFrameInterval = VSyncIntervalCVar ? VSyncIntervalCVar->GetValueOnRenderThread() : FIOSPlatformRHIFramePacer::FrameInterval;
 
 			// If changed, update the display link
-			if (NewFrameInterval != FIOSPlatformRHIFramePacer::FrameInterval)
+			if (NewFrameInterval > 0 && NewFrameInterval != FIOSPlatformRHIFramePacer::FrameInterval)
 			{
 				
 				FIOSPlatformRHIFramePacer::FrameInterval = NewFrameInterval;
@@ -320,10 +330,11 @@ int32 FIOSPlatformRHIFramePacer::SetFramePace(int32 InFramePace)
 
 int32 FIOSPlatformRHIFramePacer::GetFramePace()
 {
-	const int32 PreferredFPS = __atomic_load_n(&GIOSPreferredFrameRate, __ATOMIC_RELAXED);
+	const int32 PreferredFPS = GIOSPreferredFrameRate.load(std::memory_order_relaxed);
 	if (PreferredFPS > 0)
 	{
-		return PreferredFPS;
+		const int32 MaxScreenHz = [IOSAppDelegate GetDelegate].ScreenMaxRefreshRate;
+		return (MaxScreenHz > 0) ? FMath::Min(PreferredFPS, MaxScreenHz) : PreferredFPS;
 	}
 
 	int32 CurrentPace = 0;
@@ -342,7 +353,12 @@ int32 FIOSPlatformRHIFramePacer::GetFramePace()
 void FIOSPlatformRHIFramePacer::InitWithEvent(FEvent* TriggeredEvent)
 {
     // Create display link thread
-    FramePacer = [[FIOSFramePacer alloc] init];
+    FIOSFramePacer* NewPacer = [[FIOSFramePacer alloc] init];
+    {
+        FScopeLock Lock(&HandlersMutex);
+        NewPacer->bDisplayLinkPaused = GFramePacerSuspended.load(std::memory_order_acquire) ? YES : NO;
+        FramePacer = NewPacer;
+    }
 #if PLATFORM_IOS && !PLATFORM_VISIONOS && defined(__IPHONE_27_0) && __IPHONE_OS_VERSION_MAX_ALLOWED >= __IPHONE_27_0
     if (@available(iOS 27.0, tvOS 27.0, *))
     {
@@ -382,40 +398,74 @@ void FIOSPlatformRHIFramePacer::RemoveHandler(FIOSFramePacerHandler Handler)
 
 void FIOSPlatformRHIFramePacer::Suspend()
 {
+    // Mark suspended before signaling so any subsequent queued EndDrawingViewport on RHIThread
+    // skips waiting on the paused display link (avoiding deadlock during GPU drain / resign-active).
+    GFramePacerSuspended.store(true, std::memory_order_seq_cst);
+
     // Pause CADisplayLink so the pacer thread stops waking while the engine is suspended,
-    // and trigger listening events so RHIThread never deadlocks waiting on FrameReadyEvent.
-    if (IsEnabled() && FramePacer != nil)
+    // and trigger listening events so an RHIThread already waiting on FrameReadyEvent unblocks.
+    if (IsEnabled())
     {
+        FIOSFramePacer* PacerToSignal = nil;
         {
             FScopeLock Lock(&HandlersMutex);
-            FramePacer->bDisplayLinkPaused = YES;
-            if (FramePacer->ActiveDisplayLink != nil)
+            if (FramePacer != nil)
             {
-                FramePacer->ActiveDisplayLink.paused = YES;
+                FramePacer->bDisplayLinkPaused = YES;
+                if (FramePacer->ActiveDisplayLink != nil)
+                {
+                    FramePacer->ActiveDisplayLink.paused = YES;
+                }
+                PacerToSignal = [FramePacer retain];
             }
         }
-        [FramePacer signal:0];
+        if (PacerToSignal != nil)
+        {
+            [PacerToSignal signal:0];
+            [PacerToSignal release];
+        }
     }
 }
 
 void FIOSPlatformRHIFramePacer::Resume()
 {
-    if (IsEnabled() && FramePacer != nil)
+    GFramePacerSuspended.store(false, std::memory_order_seq_cst);
+
+    if (IsEnabled())
     {
         FScopeLock Lock(&HandlersMutex);
-        FramePacer->bDisplayLinkPaused = NO;
-        if (FramePacer->ActiveDisplayLink != nil)
+        if (FramePacer != nil)
         {
-            FramePacer->ActiveDisplayLink.paused = NO;
+            FramePacer->bDisplayLinkPaused = NO;
+            if (FramePacer->ActiveDisplayLink != nil)
+            {
+                FramePacer->ActiveDisplayLink.paused = NO;
+            }
         }
     }
 }
 
+bool FIOSPlatformRHIFramePacer::IsSuspended()
+{
+    return GFramePacerSuspended.load(std::memory_order_acquire);
+}
+
 void FIOSPlatformRHIFramePacer::Destroy()
 {
-    if( FramePacer != nil )
+    FIOSFramePacer* PacerToRelease = nil;
     {
-        [FramePacer release];
-        FramePacer = nil;
+        FScopeLock Lock(&HandlersMutex);
+        if (FramePacer != nil)
+        {
+            if (FramePacer->ActiveDisplayLink != nil)
+            {
+                [FramePacer->ActiveDisplayLink invalidate];
+                [FramePacer->ActiveDisplayLink release];
+                FramePacer->ActiveDisplayLink = nil;
+            }
+            PacerToRelease = FramePacer;
+            FramePacer = nil;
+        }
     }
+    [PacerToRelease release];
 }

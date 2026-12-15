@@ -435,7 +435,7 @@ void FMetalDevice::EnumerateFeatureSupport()
 void FMetalDevice::EndDrawingViewport(const FRHIPresentArgs& InPresentArgs)
 {
 	// We may be limiting our framerate to the display link
-	if( FrameReadyEvent != nullptr  )
+	if( FrameReadyEvent != nullptr && !FPlatformRHIFramePacer::IsSuspended() )
 	{
 		bool bIgnoreThreadIdleStats = true; // Idle time is already counted by the caller
 		FrameReadyEvent->Wait(MAX_uint32, bIgnoreThreadIdleStats);

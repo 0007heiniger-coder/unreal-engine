@@ -53,7 +53,7 @@ static FAutoConsoleVariableRef CVarAppleSiliconPowerEfficientQoS(
 	{
 		GAppleSiliconPowerEfficientQoS.store(Var ? Var->GetInt() : GAppleSiliconPowerEfficientQoSRef, std::memory_order_relaxed);
 #if PLATFORM_IOS
-		if (GIsGameThreadIdInitialized && FPlatformTLS::GetCurrentThreadId() == GGameThreadId)
+		if (GAppleSiliconThreadQoS.load(std::memory_order_relaxed) != 0 && GIsGameThreadIdInitialized && FPlatformTLS::GetCurrentThreadId() == GGameThreadId)
 		{
 			FIOSPlatformProcess::SetupGameThread();
 		}

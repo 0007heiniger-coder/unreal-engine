@@ -39,6 +39,8 @@
 #include "Async/Fundamental/Scheduler.h"
 #include "Tasks/Pipe.h"
 
+#include <atomic>
+
 DEFINE_LOG_CATEGORY_STATIC(LogTaskGraph, Log, All);
 
 DEFINE_STAT(STAT_FReturnGraphTask);
@@ -131,11 +133,16 @@ static FAutoConsoleVariableRef CVarTaskOversubscriptionRatio(
 	ECVF_ReadOnly
 );
 
-CORE_API int32 GTaskGraphWorkerSpinCycles = 53;
+CORE_API std::atomic<int32> GTaskGraphWorkerSpinCycles{ 53 };
+static int32 GTaskGraphWorkerSpinCyclesRef = 53;
 static FAutoConsoleVariableRef CVarTaskGraphWorkerSpinCycles(
 	TEXT("TaskGraph.WorkerSpinCycles"),
-	GTaskGraphWorkerSpinCycles,
+	GTaskGraphWorkerSpinCyclesRef,
 	TEXT("Number of spin-wait iterations TaskGraph worker threads perform before parking on their wait event (default 53; set to 0 on power-constrained mobile apps to minimize idle worker CPU)."),
+	FConsoleVariableDelegate::CreateLambda([](IConsoleVariable* Var)
+	{
+		GTaskGraphWorkerSpinCycles.store(Var ? Var->GetInt() : GTaskGraphWorkerSpinCyclesRef, std::memory_order_relaxed);
+	}),
 	ECVF_Default);
 
 CORE_API bool GTaskGraphUseDynamicThreadCreation = (PLATFORM_DESKTOP == 1);
