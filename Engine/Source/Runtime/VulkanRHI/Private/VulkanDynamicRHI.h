@@ -164,6 +164,7 @@ public:
 	virtual FTextureReferenceRHIRef RHICreateTextureReference(FRHICommandListBase& RHICmdList, FRHITexture* InReferencedTexture) final override;
 	virtual void RHIUpdateTextureReference(FRHICommandListBase& RHICmdList, FRHITextureReference* TextureRef, FRHITexture* NewTexture) final override;
 	virtual FRHICalcTextureSizeResult RHICalcTexturePlatformSize(FRHITextureDesc const& Desc, uint32 FirstMipIndex) final override;
+	FRHICalcTextureSizeResult CalcTransientTexturePlatformSize(FRHITextureDesc const& Desc);
 	virtual void RHIGetTextureMemoryStats(FTextureMemoryStats& OutStats) final override;
 	virtual bool RHIGetTextureMemoryVisualizeData(FColor* TextureData, int32 SizeX, int32 SizeY, int32 Pitch, int32 PixelSize) final override;
 
@@ -330,6 +331,9 @@ public:
 	void ProcessInterruptQueueUntil(FGraphEvent* GraphEvent);
 	void EnqueueEndOfPipeTask(TUniqueFunction<void()> TaskFunc, TUniqueFunction<void(FVulkanPayload&)> ModifyPayloadCallback = {});
 	void CompletePayload(FVulkanPayload* Payload);
+
+	FDelegateHandle UnloadResourcesDelegateHandle;
+	std::atomic<bool> bPendingMemoryTrim{ false };
 
 	TOptional<uint64> ExternalGPUTime;
 

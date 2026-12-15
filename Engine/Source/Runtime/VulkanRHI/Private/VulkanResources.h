@@ -693,7 +693,8 @@ public:
 		const FRHITextureDesc& InDesc,
 		VkFormat* OutStorageFormat = nullptr,
 		VkFormat* OutViewFormat = nullptr,
-		bool bForceLinearTexture = false);
+		bool bForceLinearTexture = false,
+		bool bIsTransientResource = false);
 
 	void DestroySurface();
 	void InvalidateMappedMemory();

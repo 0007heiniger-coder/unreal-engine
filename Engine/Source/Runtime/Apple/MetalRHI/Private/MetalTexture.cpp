@@ -77,7 +77,7 @@ static bool IsRenderTarget(ETextureCreateFlags Flags)
 	return EnumHasAnyFlags(Flags, TexCreate_RenderTargetable | TexCreate_ResolveTargetable | TexCreate_DepthStencilTargetable | TexCreate_DepthStencilResolveTarget);
 }
 
-static MTL::TextureUsage ConvertDescToUsage(const FRHITextureCreateDesc & InDesc)
+MTL::TextureUsage MetalConvertDescToUsage(const FRHITextureCreateDesc & InDesc)
 {
 	ETextureCreateFlags Flags = InDesc.Flags;
 
@@ -95,7 +95,24 @@ static MTL::TextureUsage ConvertDescToUsage(const FRHITextureCreateDesc & InDesc
 
 	if (InDesc.AliasableFormats.Num() > 0)
 	{
-		Usage |= MTL::TextureUsagePixelFormatView;
+		// Only set TextureUsagePixelFormatView when an aliasable format actually differs from the base format
+		// (or when sRGB toggling is needed); setting it unnecessarily disables Apple Silicon lossless compression.
+		bool bNeedsFormatView = EnumHasAnyFlags(Flags, TexCreate_SRGB);
+		if (!bNeedsFormatView)
+		{
+			for (EPixelFormat AliasFormat : InDesc.AliasableFormats)
+			{
+				if (AliasFormat != InDesc.Format)
+				{
+					bNeedsFormatView = true;
+					break;
+				}
+			}
+		}
+		if (bNeedsFormatView)
+		{
+			Usage |= MTL::TextureUsagePixelFormatView;
+		}
 	}
 	
 	// offline textures are normal shader read textures
@@ -391,7 +408,7 @@ FMetalTextureCreateDesc::FMetalTextureCreateDesc(FMetalDevice& Device, FRHITextu
 	Desc->setMipmapLevelCount(InDesc.NumMips);
 
 	{
-		Desc->setUsage(ConvertDescToUsage(InDesc));
+		Desc->setUsage(MetalConvertDescToUsage(InDesc));
 		
 #if WITH_IOS_SIMULATOR
 		const bool bAppleGPU = false;
@@ -524,7 +541,7 @@ FMetalTextureCreateDesc& FMetalTextureCreateDesc::operator =(FMetalTextureCreate
     return *this;
 }
 
-FMetalSurface::FMetalSurface(FMetalDevice& MetalDevice, FMetalTextureCreateDesc const& CreateDesc)
+FMetalSurface::FMetalSurface(FMetalDevice& MetalDevice, FMetalTextureCreateDesc const& CreateDesc, MTL::Heap* InPlacementHeap, uint64 InPlacementOffset, bool bInTransient)
 	: FRHITexture       (CreateDesc)
 	, Device			(MetalDevice)
 	, FormatKey         (CreateDesc.FormatKey)
@@ -587,7 +604,23 @@ FMetalSurface::FMetalSurface(FMetalDevice& MetalDevice, FMetalTextureCreateDesc 
 		
         const bool bTextureArrayWithAtomics = !bIsBindless && NewCreateDesc.Desc->textureType() == MTL::TextureType2DArray && bAtomicCompatible;
 
-		if (bBufferBacked)
+		if (InPlacementHeap != nullptr && !bBufferBacked && !bTextureArrayWithAtomics)
+		{
+			NewCreateDesc.Desc->setUsage(MetalConvertDescToUsage(CreateDesc));
+			NewCreateDesc.Desc->setStorageMode(InPlacementHeap->storageMode());
+			NewCreateDesc.Desc->setCpuCacheMode(InPlacementHeap->cpuCacheMode());
+			NewCreateDesc.Desc->setHazardTrackingMode(InPlacementHeap->hazardTrackingMode());
+			Texture = NS::TransferPtr(InPlacementHeap->newTexture(NewCreateDesc.Desc.get(), InPlacementOffset));
+			if (!Texture)
+			{
+				// Fall back to standalone device allocation if placement fails (e.g., driver alignment mismatch).
+				NewCreateDesc.Desc->setStorageMode(CreateDesc.Desc->storageMode());
+				NewCreateDesc.Desc->setCpuCacheMode(CreateDesc.Desc->cpuCacheMode());
+				NewCreateDesc.Desc->setHazardTrackingMode(CreateDesc.Desc->hazardTrackingMode());
+				Texture = Device.CreateTexture(this, NewCreateDesc.Desc.get());
+			}
+		}
+		else if (bBufferBacked)
 		{
 			MTL::Device* MTLDevice = Device.GetDevice();
 
@@ -626,7 +659,7 @@ FMetalSurface::FMetalSurface(FMetalDevice& MetalDevice, FMetalTextureCreateDesc 
 				checkf(!EnumHasAllFlags(CreateDesc.Flags, TexCreate_AtomicCompatible), TEXT("Requested buffer backed texture that breaks Metal linear texture limitations: %s"), *NSStringToFString(NewCreateDesc.Desc->description()));
 			}
 
-			NewCreateDesc.Desc->setUsage(ConvertDescToUsage(CreateDesc));
+			NewCreateDesc.Desc->setUsage(MetalConvertDescToUsage(CreateDesc));
 			Texture = Device.CreateTexture(this, NewCreateDesc.Desc.get());
 		}
 		
@@ -736,7 +769,9 @@ FMetalSurface::FMetalSurface(FMetalDevice& MetalDevice, FMetalTextureCreateDesc 
 		FMetalBindlessDescriptorManager* BindlessDescriptorManager = Device.GetBindlessDescriptorManager();
 		check(BindlessDescriptorManager);
 
-		BindlessHandle = BindlessDescriptorManager->AllocateDescriptor(ERHIDescriptorType::TextureSRV);
+		BindlessHandle = ((bInTransient || InPlacementHeap != nullptr) && Texture)
+			? BindlessDescriptorManager->AllocateDescriptor(ERHIDescriptorType::TextureSRV, Texture.get())
+			: BindlessDescriptorManager->AllocateDescriptor(ERHIDescriptorType::TextureSRV);
 	}
 #endif
 }

@@ -3029,6 +3029,15 @@ FShaderBindingTableRHIRef FMetalDynamicRHI::RHICreateShaderBindingTable(FRHIComm
 
 void FMetalDevice::InitializeRayTracing()
 {
+	// libmetalirconverter is weak-linked on iOS so the app can launch when the framework is unavailable.
+	if (!FMetalDynamicRHI::IsMetalShaderConverterAvailable())
+	{
+		UE_LOG(LogMetal, Display, TEXT("libmetalirconverter is unavailable at runtime; skipping Metal ray tracing initialization."));
+		RayTracingCompactionRequestHandler = nullptr;
+		RayTracingPipelineCache = nullptr;
+		return;
+	}
+
 	// Explicitly request a pointer to the DeviceContext since the CompactionHandler
 	// is initialized before the global getter is setup.
 	RayTracingCompactionRequestHandler = new FMetalRayTracingCompactionRequestHandler(*this);
@@ -3039,7 +3048,10 @@ void FMetalDevice::InitializeRayTracing()
 
 void FMetalDevice::UpdateRayTracing(FMetalRHICommandContext& Context)
 {
-	RayTracingCompactionRequestHandler->Update(Context);
+	if (RayTracingCompactionRequestHandler)
+	{
+		RayTracingCompactionRequestHandler->Update(Context);
+	}
 }
 
 void FMetalDevice::CleanUpRayTracing()

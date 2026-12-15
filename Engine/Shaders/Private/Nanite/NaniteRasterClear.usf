@@ -2,15 +2,23 @@
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
 #include "../Common.ush"
+#include "/Engine/Shared/NaniteDefinitions.h"
 
 #if RASTER_CLEAR_DEPTH
 	RWTexture2D<uint> OutDepthBuffer;
 #else
 	RWTexture2D<UlongType> OutVisBuffer64;
+	#if PLATFORM_NANITE_VISBUFFER_ATOMICS32
+		RWTexture2D<uint> OutDepthBuffer;
+		RWTexture2D<uint> OutVisIdBuffer32;
+	#endif
 #endif
 #if RASTER_CLEAR_DEBUG
 	RWTexture2D<UlongType> OutDbgBuffer64;
 	RWTexture2D<uint> OutDbgBuffer32;
+	#if PLATFORM_NANITE_VISBUFFER_ATOMICS32
+		RWTexture2D<uint> OutDbgIdBuffer32;
+	#endif
 #endif
 
 uint4 ClearRect;
@@ -21,10 +29,17 @@ void ClearPixelPos(uint2 PixelPos)
 	OutDepthBuffer[PixelPos.xy] = 0u;
 #else
 	OutVisBuffer64[PixelPos.xy] = PackUlongType(uint2(0u, 0u));
+	#if PLATFORM_NANITE_VISBUFFER_ATOMICS32
+		OutDepthBuffer[PixelPos.xy] = 0u;
+		OutVisIdBuffer32[PixelPos.xy] = 0u;
+	#endif
 #endif
 #if RASTER_CLEAR_DEBUG
 	OutDbgBuffer64[PixelPos.xy] = PackUlongType(uint2(0u, 0u));
 	OutDbgBuffer32[PixelPos.xy] = 0u;
+	#if PLATFORM_NANITE_VISBUFFER_ATOMICS32
+		OutDbgIdBuffer32[PixelPos.xy] = 0u;
+	#endif
 #endif
 }
 

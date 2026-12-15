@@ -1,0 +1,35 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include "../Common.ush"
+#include "/Engine/Shared/NaniteDefinitions.h"
+
+Texture2D<uint>			InDepthBuffer;
+Texture2D<uint>			InVisIdBuffer32;
+RWTexture2D<UlongType>	OutVisBuffer64;
+
+#if VISUALIZE
+Texture2D<uint>			InDbgIdBuffer32;
+RWTexture2D<UlongType>	OutDbgBuffer64;
+#endif
+
+uint4 PackRect;
+
+[numthreads(8, 8, 1)]
+void RasterPackCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	const uint2 PixelPos = PackRect.xy + DispatchThreadId.xy;
+	if (any(PixelPos >= PackRect.zw))
+	{
+		return;
+	}
+
+	const uint DepthInt = InDepthBuffer.Load(int3(PixelPos, 0));
+	const uint VisId    = InVisIdBuffer32.Load(int3(PixelPos, 0));
+	OutVisBuffer64[PixelPos] = PackUlongType(uint2(VisId, DepthInt));
+
+#if VISUALIZE
+	const uint DbgId = InDbgIdBuffer32.Load(int3(PixelPos, 0));
+	OutDbgBuffer64[PixelPos] = PackUlongType(uint2(DbgId, DepthInt));
+#endif
+}

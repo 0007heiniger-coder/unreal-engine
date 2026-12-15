@@ -224,10 +224,20 @@ static void GetVkStageAndAccessFlags(ERHIAccess RHIAccess, FRHITransitionInfo::E
 	switch (RHIAccess)
 	{
 		case ERHIAccess::Discard:
-			// FIXME: Align with Unknown for now, this could perhaps be less brutal
-			StageFlags = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-			AccessFlags = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
-			Layout = bIsSourceState ? VK_IMAGE_LAYOUT_UNDEFINED : SRVLayout;
+			if (bIsSourceState)
+			{
+				// Preserves full aliasing memory visibility for prior reads and writes across transient reuse.
+				StageFlags = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+				AccessFlags = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+				Layout = VK_IMAGE_LAYOUT_UNDEFINED;
+			}
+			else
+			{
+				// Releasing a resource at end-of-lifetime requires no downstream visibility stall.
+				StageFlags = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+				AccessFlags = 0;
+				Layout = SRVLayout;
+			}
 			return;
 
 		case ERHIAccess::Unknown:
@@ -528,9 +538,23 @@ VkImageLayout FVulkanPipelineBarrier::GetDepthOrStencilLayout(ERHIAccess Access)
 	return Layout;
 }
 
-static void GetDepthOrStencilStageAndAccessFlags(ERHIAccess Access, VkPipelineStageFlags& StageFlags, VkAccessFlags& AccessFlags)
+static void GetDepthOrStencilStageAndAccessFlags(ERHIAccess Access, VkPipelineStageFlags& StageFlags, VkAccessFlags& AccessFlags, bool bIsSourceState)
 {
-	if (Access == ERHIAccess::Unknown || Access == ERHIAccess::Discard)
+	if (Access == ERHIAccess::Discard)
+	{
+		if (bIsSourceState)
+		{
+			StageFlags = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+			AccessFlags = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+		}
+		else
+		{
+			StageFlags = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+			AccessFlags = 0;
+		}
+		return;
+	}
+	if (Access == ERHIAccess::Unknown)
 	{
 		StageFlags = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
 		AccessFlags = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
@@ -692,7 +716,7 @@ struct FImageBarrierExtraData
 {
 	FVulkanTexture* BaseTexture = nullptr;
 	bool IsAliasingBarrier = false;
-	uint8 PlaneSlice = 0;
+	uint16 PlaneSlice = 0;
 	ERHIAccess PlaneAccess = ERHIAccess::Unknown;
 };
 
@@ -859,8 +883,8 @@ void ConvertTransitionToBarriers(FVulkanCommandListContext& Context, const FVulk
 			// if we use separate transitions, then just feed them in as they are
 			SrcLayout = FVulkanPipelineBarrier::GetDepthOrStencilLayout(ResourceState.AccessBefore);
 			DstLayout = FVulkanPipelineBarrier::GetDepthOrStencilLayout(ResourceState.AccessAfter);
-			GetDepthOrStencilStageAndAccessFlags(ResourceState.AccessBefore, SrcStageMask, SrcAccessFlags);
-			GetDepthOrStencilStageAndAccessFlags(ResourceState.AccessAfter, DstStageMask, DstAccessFlags);
+			GetDepthOrStencilStageAndAccessFlags(ResourceState.AccessBefore, SrcStageMask, SrcAccessFlags, true);
+			GetDepthOrStencilStageAndAccessFlags(ResourceState.AccessAfter, DstStageMask, DstAccessFlags, false);
 		}
 		else
 		{
@@ -919,6 +943,25 @@ void ConvertTransitionToBarriers(FVulkanCommandListContext& Context, const FVulk
 				MemoryBarrier.srcStageMask |= SrcStageMask;
 				MemoryBarrier.dstStageMask |= DstStageMask;
 			}
+			else if (Texture != nullptr && Texture->IsDepthOrStencilAspect())
+			{
+				const VkImageAspectFlags FullAspect = Texture->GetFullAspectMask();
+				if (Info.PlaneSlice == FRHISubresourceRange::kAllSubresources)
+				{
+					if (VKHasAnyFlags(FullAspect, VK_IMAGE_ASPECT_DEPTH_BIT))
+					{
+						Texture->AllPlanesTrackedAccess[0] = ResourceState.AccessAfter;
+					}
+					if (VKHasAnyFlags(FullAspect, VK_IMAGE_ASPECT_STENCIL_BIT))
+					{
+						Texture->AllPlanesTrackedAccess[1] = ResourceState.AccessAfter;
+					}
+				}
+				else if (Info.PlaneSlice < 2)
+				{
+					Texture->AllPlanesTrackedAccess[Info.PlaneSlice] = ResourceState.AccessAfter;
+				}
+			}
 		}
 		else if (Buffer != nullptr)
 		{
@@ -942,7 +985,13 @@ void ConvertTransitionToBarriers(FVulkanCommandListContext& Context, const FVulk
 		}
 		else if (Texture != nullptr)
 		{
-			const VkImageAspectFlags AspectFlags = bIsDepthStencil ? GetDepthStencilAspectMask(Info.PlaneSlice) : Texture->GetFullAspectMask();
+			const VkImageAspectFlags AspectFlags = bIsDepthStencil
+				? (GetDepthStencilAspectMask(Info.PlaneSlice) & Texture->GetFullAspectMask())
+				: Texture->GetFullAspectMask();
+			if (AspectFlags == 0)
+			{
+				continue;
+			}
 
 			ImageBarrierType& ImageBarrier = OutBarriers.ImageBarriers.AddZeroed_GetRef();
 			ImageBarrier.sType = bIsLegacyBarrier ? VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER : VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2;
@@ -1126,15 +1175,17 @@ static void MergePlanes(VkImageMemoryBarrier* ImageBarriers, const FImageBarrier
 
 			const VkImageAspectFlagBits OtherAspectMask = (VkImageAspectFlagBits)(Texture->GetFullAspectMask() ^ ImageBarrier.subresourceRange.aspectMask);
 			VkImageMemoryBarrier* OtherAspectImageBarrier = nullptr;
-			for (int32 OtherBarrierIndex = 0; OtherBarrierIndex < RemainingCount; ++OtherBarrierIndex)
+			for (int32 OtherBarrierIndex = 1; OtherBarrierIndex < RemainingCount; ++OtherBarrierIndex)
 			{
 				VkImageMemoryBarrier& OtherImageBarrier = ImageBarriers[OtherBarrierIndex];
 				FVulkanTexture* OtherTexture = RemainingExtras[OtherBarrierIndex].BaseTexture;
-				if ((OtherTexture->Image == ImageBarrier.image) && (OtherImageBarrier.subresourceRange.aspectMask == OtherAspectMask))
+				if ((OtherTexture->Image == ImageBarrier.image)
+					&& (OtherImageBarrier.subresourceRange.aspectMask == OtherAspectMask)
+					&& (ImageBarrier.subresourceRange.baseMipLevel == OtherImageBarrier.subresourceRange.baseMipLevel)
+					&& (ImageBarrier.subresourceRange.levelCount == OtherImageBarrier.subresourceRange.levelCount)
+					&& (ImageBarrier.subresourceRange.baseArrayLayer == OtherImageBarrier.subresourceRange.baseArrayLayer)
+					&& (ImageBarrier.subresourceRange.layerCount == OtherImageBarrier.subresourceRange.layerCount))
 				{
-					check(ImageBarrier.subresourceRange.baseArrayLayer == OtherImageBarrier.subresourceRange.baseArrayLayer);
-					check(ImageBarrier.subresourceRange.baseMipLevel == OtherImageBarrier.subresourceRange.baseMipLevel);
-
 					OtherAspectImageBarrier = &OtherImageBarrier;
 
 					break;
@@ -1146,13 +1197,15 @@ static void MergePlanes(VkImageMemoryBarrier* ImageBarriers, const FImageBarrier
 			{
 				OtherAspectOldLayout = OtherAspectImageBarrier->oldLayout;
 				OtherAspectNewLayout = OtherAspectImageBarrier->newLayout;
+				ImageBarrier.srcAccessMask |= OtherAspectImageBarrier->srcAccessMask;
+				ImageBarrier.dstAccessMask |= OtherAspectImageBarrier->dstAccessMask;
 
 				// Make it invalid so that it gets removed when we reach it
 				OtherAspectImageBarrier->subresourceRange.aspectMask = 0;
 			}
 			else
 			{
-				ERHIAccess OtherPlaneAccess = Texture->AllPlanesTrackedAccess[ImageBarrier.subresourceRange.aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT ? 0 : 1];
+				ERHIAccess OtherPlaneAccess = Texture->AllPlanesTrackedAccess[ImageBarrier.subresourceRange.aspectMask == VK_IMAGE_ASPECT_DEPTH_BIT ? 1 : 0];
 
 				OtherAspectOldLayout = OtherAspectNewLayout = FVulkanPipelineBarrier::GetDepthOrStencilLayout(OtherPlaneAccess);
 			}
@@ -1214,7 +1267,22 @@ void ProcessTransitionLegacy(FVulkanCommandListContext& Context, TArrayView<cons
 
 			if (RemainingExtras->BaseTexture->IsDepthOrStencilAspect())
 			{
-				RemainingExtras->BaseTexture->AllPlanesTrackedAccess[RemainingExtras->PlaneSlice] = RemainingExtras->PlaneAccess;
+				const VkImageAspectFlags FullAspect = RemainingExtras->BaseTexture->GetFullAspectMask();
+				if (RemainingExtras->PlaneSlice == FRHISubresourceRange::kAllSubresources)
+				{
+					if (VKHasAnyFlags(FullAspect, VK_IMAGE_ASPECT_DEPTH_BIT))
+					{
+						RemainingExtras->BaseTexture->AllPlanesTrackedAccess[0] = RemainingExtras->PlaneAccess;
+					}
+					if (VKHasAnyFlags(FullAspect, VK_IMAGE_ASPECT_STENCIL_BIT))
+					{
+						RemainingExtras->BaseTexture->AllPlanesTrackedAccess[1] = RemainingExtras->PlaneAccess;
+					}
+				}
+				else if (RemainingExtras->PlaneSlice < 2)
+				{
+					RemainingExtras->BaseTexture->AllPlanesTrackedAccess[RemainingExtras->PlaneSlice] = RemainingExtras->PlaneAccess;
+				}
 			}
 
 			if ((RemainingBarriers->image != VK_NULL_HANDLE) && (RemainingBarriers->subresourceRange.aspectMask != 0))

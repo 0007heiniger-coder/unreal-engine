@@ -355,9 +355,19 @@ bool UseGlobalDistanceField(const FDistanceFieldAOParameters& Parameters)
 	return UseGlobalDistanceField() && Parameters.GlobalMaxOcclusionDistance > 0;
 }
 
+int32 GGlobalDistanceFieldCoverageBufferAtomics = 1;
+FAutoConsoleVariableRef CVarGlobalDistanceFieldCoverageBufferAtomics(
+	TEXT("r.GlobalDistanceField.CoverageBufferAtomics"),
+	GGlobalDistanceFieldCoverageBufferAtomics,
+	TEXT("Enables an exact R32 buffer-atomic coverage page mask path on platforms without 3D volume texture atomics (e.g. Metal SM5)."),
+	ECVF_RenderThreadSafe
+);
+
 static bool SupportsGlobalDistanceFieldCoverage(EShaderPlatform Platform)
 {
-	return RHISupportsVolumeTextureAtomics(Platform);
+	return RHISupportsVolumeTextureAtomics(Platform)
+		|| (GGlobalDistanceFieldCoverageBufferAtomics != 0
+			&& (IsMetalMobilePlatform(Platform) || IsMetalMobileSM5Platform(Platform) || IsAndroidPlatform(Platform)));
 }
 
 FGlobalDistanceFieldParameters2 SetupGlobalDistanceFieldParameters(const FGlobalDistanceFieldParameterData& ParameterData)
@@ -1218,28 +1228,35 @@ static void ComputeUpdateRegionsAndUpdateViewState(
 
 					uint32 NumCulledPrimitiveModifiedBounds = 0;
 
-					Clipmap.UpdateBounds.Empty(PrimitiveModifiedBounds.Num() / 2);
+					Clipmap.UpdateBounds.Empty(bUsePartialUpdates ? FMath::Min(PrimitiveModifiedBounds.Num() / 2, 1024) : 1);
 
-					for (int32 BoundsIndex = 0; BoundsIndex < PrimitiveModifiedBounds.Num(); BoundsIndex++)
+					if (bUsePartialUpdates || GGlobalDistanceFieldDebugDrawModifiedPrimitives)
 					{
-						const FBox ModifiedBounds = PrimitiveModifiedBounds[BoundsIndex];
-
-						if (ModifiedBounds.ComputeSquaredDistanceToBox(ClipmapBounds) < ClipmapInfluenceRadius * ClipmapInfluenceRadius)
+						for (int32 BoundsIndex = 0; BoundsIndex < PrimitiveModifiedBounds.Num(); BoundsIndex++)
 						{
-							++NumCulledPrimitiveModifiedBounds;
+							const FBox ModifiedBounds = PrimitiveModifiedBounds[BoundsIndex];
 
-							Clipmap.UpdateBounds.Add(FClipmapUpdateBounds(ModifiedBounds.GetCenter(), ModifiedBounds.GetExtent(), true));
-							
-							if (GGlobalDistanceFieldDebugDrawModifiedPrimitives)
+							if (ModifiedBounds.ComputeSquaredDistanceToBox(ClipmapBounds) < ClipmapInfluenceRadius * ClipmapInfluenceRadius)
 							{
-								const uint8 MarkerHue = ((ClipmapIndex * 10 + BoundsIndex) * 10) & 0xFF;
-								const uint8 MarkerSaturation = 0xFF;
-								const uint8 MarkerValue = 0xFF;
+								++NumCulledPrimitiveModifiedBounds;
 
-								FLinearColor MarkerColor = FLinearColor::MakeFromHSV8(MarkerHue, MarkerSaturation, MarkerValue);
-								MarkerColor.A = 0.5f;
-	
-								DrawWireBox(&ViewPDI, ModifiedBounds, MarkerColor, SDPG_World);
+								Clipmap.UpdateBounds.Add(FClipmapUpdateBounds(ModifiedBounds.GetCenter(), ModifiedBounds.GetExtent(), true));
+								
+								if (GGlobalDistanceFieldDebugDrawModifiedPrimitives)
+								{
+									const uint8 MarkerHue = ((ClipmapIndex * 10 + BoundsIndex) * 10) & 0xFF;
+									const uint8 MarkerSaturation = 0xFF;
+									const uint8 MarkerValue = 0xFF;
+
+									FLinearColor MarkerColor = FLinearColor::MakeFromHSV8(MarkerHue, MarkerSaturation, MarkerValue);
+									MarkerColor.A = 0.5f;
+		
+									DrawWireBox(&ViewPDI, ModifiedBounds, MarkerColor, SDPG_World);
+								}
+								else if (NumCulledPrimitiveModifiedBounds >= 1024)
+								{
+									break;
+								}
 							}
 						}
 					}
@@ -1699,7 +1716,9 @@ class FCompositeObjectsIntoPagesCS : public FGlobalShader
 		RDG_BUFFER_ACCESS(ComposeIndirectArgBuffer, ERHIAccess::IndirectArgs)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, ComposeTileBuffer)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, HeightfieldMarkedPageBuffer)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<uint>, PageTableCombinedTexture)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture3D<uint>, RWPageTableCombinedTexture)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, RWCoveragePageMaskBuffer)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<uint>, ParentPageTableLayerTexture)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, CullGridObjectHeader)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, CullGridObjectArray)
@@ -1728,10 +1747,40 @@ class FCompositeObjectsIntoPagesCS : public FGlobalShader
 	{
 		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
 		OutEnvironment.SetDefine(TEXT("THREADGROUP_SIZE"), GetGroupSize().X);
+		const FPermutationDomain PermutationVector(Parameters.PermutationId);
+		const bool bUseCoverageMaskBuffer = PermutationVector.Get<FCompositeCoverageAtlas>() && !RHISupportsVolumeTextureAtomics(Parameters.Platform);
+		OutEnvironment.SetDefine(TEXT("USE_COVERAGE_MASK_BUFFER"), bUseCoverageMaskBuffer ? 1 : 0);
 	}
 };
 
 IMPLEMENT_GLOBAL_SHADER(FCompositeObjectsIntoPagesCS, "/Engine/Private/DistanceField/GlobalDistanceFieldCompositeObjects.usf", "CompositeObjectsIntoPagesCS", SF_Compute);
+
+class FApplyCoveragePageMaskCS : public FGlobalShader
+{
+	DECLARE_GLOBAL_SHADER(FApplyCoveragePageMaskCS);
+	SHADER_USE_PARAMETER_STRUCT(FApplyCoveragePageMaskCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		RDG_BUFFER_ACCESS(IndirectArgBuffer, ERHIAccess::IndirectArgs)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, ComposeTileBuffer)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<uint>, CoveragePageMaskBuffer)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture3D<uint>, RWPageTableCombinedTexture)
+		SHADER_PARAMETER_STRUCT_INCLUDE(FGlobalDistanceFieldUpdateParameters, GlobalDistanceFieldUpdateParameters)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+	{
+		return ShouldCompileDistanceFieldAOShaders(Parameters.Platform) && !RHISupportsVolumeTextureAtomics(Parameters.Platform);
+	}
+
+	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
+	{
+		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
+		OutEnvironment.SetDefine(TEXT("THREADGROUP_SIZE"), 1);
+	}
+};
+
+IMPLEMENT_GLOBAL_SHADER(FApplyCoveragePageMaskCS, "/Engine/Private/DistanceField/GlobalDistanceFieldCompositeObjects.usf", "ApplyCoveragePageMaskCS", SF_Compute);
 
 class FInitPageFreeListCS : public FGlobalShader
 {
@@ -2910,16 +2959,39 @@ void UpdateGlobalDistanceFieldCache(
 		{
 			const FRDGTextureUAVRef PageAtlasTextureUAV = PageAtlasTexture ? GraphBuilder.CreateUAV(PageAtlasTexture, ERDGUnorderedAccessViewFlags::SkipBarrier) : nullptr;
 			const FRDGTextureUAVRef CoverageAtlasTextureUAV = CoverageAtlasTexture ? GraphBuilder.CreateUAV(CoverageAtlasTexture, ERDGUnorderedAccessViewFlags::SkipBarrier) : nullptr;
-			const FRDGTextureUAVRef PageTableCombinedTextureUAV = GraphBuilder.CreateUAV(PageTableCombinedTexture && ParentPageTableLayerTexture ? PageTableCombinedTexture : PageTableLayerTexture, ERDGUnorderedAccessViewFlags::SkipBarrier);
+			FRDGTextureRef PageTableTargetTexture = (PageTableCombinedTexture && ParentPageTableLayerTexture) ? PageTableCombinedTexture : PageTableLayerTexture;
+			const bool bUseCoverageMaskBuffer = CoverageAtlasTexture != nullptr && !RHISupportsVolumeTextureAtomics(View.GetShaderPlatform());
+			const FRDGTextureUAVRef PageTableCombinedTextureUAV = bUseCoverageMaskBuffer ? nullptr : GraphBuilder.CreateUAV(PageTableTargetTexture, ERDGUnorderedAccessViewFlags::SkipBarrier);
 
-			for (const FGlobalDistanceFieldPackedClipmap& PackedClipmap : PackedClipmaps)
+			TArray<FRDGBufferRef, TInlineAllocator<GlobalDistanceField::MaxClipmaps>> CoveragePageMaskBuffers;
+			if (bUseCoverageMaskBuffer)
 			{
+				CoveragePageMaskBuffers.SetNumZeroed(PackedClipmaps.Num());
+				for (int32 ClipmapIdx = 0; ClipmapIdx < PackedClipmaps.Num(); ++ClipmapIdx)
+				{
+					const FGlobalDistanceFieldPackedClipmap& PackedClipmap = PackedClipmaps[ClipmapIdx];
+					if (Scene->DistanceFieldSceneData.NumObjectsInBuffer > 0 || PackedClipmap.UpdateRegionHeightfield.ComponentDescriptions.Num() > 0)
+					{
+						FRDGBufferRef MaskBuffer = GraphBuilder.CreateBuffer(
+							FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), FMath::Max<uint32>(1u, PackedClipmap.PageGridSize)),
+							TEXT("GlobalDistanceField.CoveragePageMask"));
+						AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(MaskBuffer, PF_R32_UINT), 0);
+						CoveragePageMaskBuffers[ClipmapIdx] = MaskBuffer;
+					}
+				}
+			}
+
+			for (int32 ClipmapIdx = 0; ClipmapIdx < PackedClipmaps.Num(); ++ClipmapIdx)
+			{
+				const FGlobalDistanceFieldPackedClipmap& PackedClipmap = PackedClipmaps[ClipmapIdx];
 				if (Scene->DistanceFieldSceneData.NumObjectsInBuffer > 0 || PackedClipmap.UpdateRegionHeightfield.ComponentDescriptions.Num() > 0)
 				{
 					FCompositeObjectsIntoPagesCS::FParameters* PassParameters = GraphBuilder.AllocParameters<FCompositeObjectsIntoPagesCS::FParameters>();
 					PassParameters->RWPageAtlasTexture = PageAtlasTextureUAV;
 					PassParameters->RWCoverageAtlasTexture = CoverageAtlasTextureUAV;
+					PassParameters->PageTableCombinedTexture = bUseCoverageMaskBuffer ? PageTableTargetTexture : nullptr;
 					PassParameters->RWPageTableCombinedTexture = PageTableCombinedTextureUAV;
+					PassParameters->RWCoveragePageMaskBuffer = bUseCoverageMaskBuffer ? GraphBuilder.CreateUAV(CoveragePageMaskBuffers[ClipmapIdx], PF_R32_UINT) : nullptr;
 					PassParameters->ComposeIndirectArgBuffer = PackedClipmap.PageComposeIndirectArgBuffer;
 					PassParameters->ComposeTileBuffer = GraphBuilder.CreateSRV(PackedClipmap.PageComposeTileBuffer, PF_R32_UINT);
 					PassParameters->ParentPageTableLayerTexture = ParentPageTableLayerTexture;
@@ -2943,6 +3015,34 @@ void UpdateGlobalDistanceFieldCache(
 						PassParameters,
 						PackedClipmap.PageComposeIndirectArgBuffer,
 						0);
+				}
+			}
+
+			if (bUseCoverageMaskBuffer)
+			{
+				const FRDGTextureUAVRef MergePageTableUAV = GraphBuilder.CreateUAV(PageTableTargetTexture, ERDGUnorderedAccessViewFlags::SkipBarrier);
+				auto MergeComputeShader = View.ShaderMap->GetShader<FApplyCoveragePageMaskCS>();
+
+				for (int32 ClipmapIdx = 0; ClipmapIdx < PackedClipmaps.Num(); ++ClipmapIdx)
+				{
+					if (CoveragePageMaskBuffers[ClipmapIdx] != nullptr)
+					{
+						const FGlobalDistanceFieldPackedClipmap& PackedClipmap = PackedClipmaps[ClipmapIdx];
+						FApplyCoveragePageMaskCS::FParameters* MergeParameters = GraphBuilder.AllocParameters<FApplyCoveragePageMaskCS::FParameters>();
+						MergeParameters->IndirectArgBuffer = PackedClipmap.BuildObjectGridIndirectArgBuffer;
+						MergeParameters->ComposeTileBuffer = GraphBuilder.CreateSRV(PackedClipmap.PageComposeTileBuffer, PF_R32_UINT);
+						MergeParameters->CoveragePageMaskBuffer = GraphBuilder.CreateSRV(CoveragePageMaskBuffers[ClipmapIdx], PF_R32_UINT);
+						MergeParameters->RWPageTableCombinedTexture = MergePageTableUAV;
+						MergeParameters->GlobalDistanceFieldUpdateParameters = PackedClipmap.UpdateParameters;
+
+						FComputeShaderUtils::AddPass(
+							GraphBuilder,
+							RDG_EVENT_NAME("ApplyCoveragePageMask Clipmap:%d", PackedClipmap.Index),
+							MergeComputeShader,
+							MergeParameters,
+							PackedClipmap.BuildObjectGridIndirectArgBuffer,
+							0);
+					}
 				}
 			}
 		}

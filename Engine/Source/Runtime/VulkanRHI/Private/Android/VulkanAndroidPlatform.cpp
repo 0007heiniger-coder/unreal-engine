@@ -129,7 +129,15 @@ int32 FVulkanAndroidPlatform::AFBCWorkaroundOption = 0;
 int32 FVulkanAndroidPlatform::ASTCWorkaroundOption = 0;
 bool FVulkanAndroidPlatform::bRequiresDepthStencilFullWrite = false;
 bool FVulkanAndroidPlatform::bRequiresMergedRenderPassDepthStencilLayout = false;
+bool FVulkanAndroidPlatform::bRequiresDisableDepthStencilCompression = false;
 bool FVulkanAndroidPlatform::bRequiresWaitingForFrameCompletionEvent = false;
+bool FVulkanAndroidPlatform::bSupportsNullPixelShader = false;
+
+static TAutoConsoleVariable<int32> CVarAndroidVulkanAllowNullPixelShader(
+	TEXT("r.Vulkan.Android.AllowNullPixelShader"),
+	1,
+	TEXT("Allow null pixel shaders on depth-only passes on modern Adreno 6xx+, Mali Valhall+, and Xclipse Android GPUs for 2x depth-only raster rate."),
+	ECVF_ReadOnly);
 
 #define CHECK_VK_ENTRYPOINTS(Type,Func) if (VulkanDynamicAPI::Func == NULL) { bFoundAllEntryPoints = false; UE_LOGF(LogRHI, Warning, "Failed to find entry point for %ls", TEXT(#Func)); }
 
@@ -944,6 +952,42 @@ void FVulkanAndroidPlatform::SetupRequiresMergedDepthStencilLayoutWorkaround(con
 			bRequiresMergedRenderPassDepthStencilLayout = true;
 			UE_LOGF(LogRHI, Display, "Enabling workaround that avoids usage of dedicated stencil layout via VkAttachmentDescriptionStencilLayout.");
 		}
+	}
+}
+
+void FVulkanAndroidPlatform::SetupSupportsNullPixelShader(const FVulkanDevice& Device)
+{
+	bSupportsNullPixelShader = false;
+	if (CVarAndroidVulkanAllowNullPixelShader.GetValueOnAnyThread() == 0 || GMaxRHIFeatureLevel < ERHIFeatureLevel::SM5)
+	{
+		return;
+	}
+
+	const EGpuVendorId VendorId = Device.GetVendorId();
+	const FString GPUFamily = FAndroidMisc::GetGPUFamily();
+	if (VendorId == EGpuVendorId::Qualcomm)
+	{
+		// Adreno 6xx/7xx/8xx handle depth-only pipelines with no fragment shader cleanly.
+		if (GPUFamily.Contains(TEXT(" 6")) || GPUFamily.Contains(TEXT(" 7")) || GPUFamily.Contains(TEXT(" 8")))
+		{
+			bSupportsNullPixelShader = true;
+		}
+	}
+	else if (VendorId == EGpuVendorId::Arm)
+	{
+		// ARM Mali Valhall (r32p1 / r36p0 on Mali-G78 / Mali-G710) breaks Early-Z DepthPrepass or faults CSF
+		// when depth-only pipelines omit a fragment stage. Keep null PS disabled on ARM Mali.
+		bSupportsNullPixelShader = false;
+	}
+	else if (VendorId == EGpuVendorId::SamsungAMD || VendorId == EGpuVendorId::Amd)
+	{
+		// Samsung Xclipse (RDNA-based) natively supports null fragment shaders.
+		bSupportsNullPixelShader = true;
+	}
+
+	if (bSupportsNullPixelShader)
+	{
+		UE_LOGF(LogRHI, Display, "Enabling Vulkan null pixel shader optimization for depth-only passes (%ls).", *GPUFamily);
 	}
 }
 
@@ -2168,11 +2212,36 @@ bool FAndroidVulkanFramePacer::SupportsFramePace(int32 QueryFramePace)
 	return SupportsFramePaceInternal(QueryFramePace, TempRefreshRate, TempSyncInterval);
 }
 
+void FVulkanAndroidPlatform::PreCreateDevice(const FVulkanDevice& InDevice)
+{
+	SetupRequiresMergedDepthStencilLayoutWorkaround(InDevice);
+}
+
 void FVulkanAndroidPlatform::PostInitGPU(const FVulkanDevice& InDevice)
 {
 	SetupImageMemoryRequirementWorkaround(InDevice);
 	SetupRequiresDepthStencilFullWriteWorkaround(InDevice);
 	SetupRequiresMergedDepthStencilLayoutWorkaround(InDevice);
+	SetupSupportsNullPixelShader(InDevice);
+
+	// Disable faulty combined D24S8/D32S8 AFBC on ARM Mali GPUs prior to G710 (e.g. Mali-G78 on Pixel 6) when running SM5.
+	bRequiresDisableDepthStencilCompression = false;
+	if (InDevice.GetVendorId() == EGpuVendorId::Arm && GMaxRHIFeatureLevel >= ERHIFeatureLevel::SM5)
+	{
+		const FString GPUFamily = FAndroidMisc::GetGPUFamily();
+		const bool bIsPreG710Mali = GPUFamily.Contains(TEXT("Mali-G78"))
+			|| GPUFamily.Contains(TEXT("Mali-G77"))
+			|| GPUFamily.Contains(TEXT("Mali-G68"))
+			|| GPUFamily.Contains(TEXT("Mali-G57"))
+			|| GPUFamily.Contains(TEXT("Mali-G76"))
+			|| GPUFamily.Contains(TEXT("Mali-G72"))
+			|| GPUFamily.Contains(TEXT("Mali-G52"));
+		if (bIsPreG710Mali)
+		{
+			bRequiresDisableDepthStencilCompression = true;
+			UE_LOGF(LogRHI, Display, "Enabling spec-validated depth-stencil compression opt-out on pre-G710 Mali GPU (%ls) to avoid D32S8 AFBC corruption.", *GPUFamily);
+		}
+	}
 
 	// The Vulkan specification does not provide concrete guidance on anisotropic filtering for 3D textures, 
 	// and on some Android GPUs this results in undefined behavior

@@ -20,6 +20,9 @@ public:
 	/** Call once per frame to trim elements from the pool. */
 	RENDERCORE_API void TickPoolElements();
 
+	/** Immediately release all currently unreferenced pooled buffers (e.g. on critical/background memory pressure). */
+	RENDERCORE_API void FreeUnusedResources();
+
 	RENDERCORE_API TRefCountPtr<FRDGPooledBuffer> FindFreeBuffer(FRHICommandListBase& RHICmdList, const FRDGBufferDesc& Desc, const TCHAR* InDebugName, ERDGPooledBufferAlignment Alignment = ERDGPooledBufferAlignment::Page);
 
 	TRefCountPtr<FRDGPooledBuffer> FindFreeBuffer(const FRDGBufferDesc& Desc, const TCHAR* InDebugName, ERDGPooledBufferAlignment Alignment = ERDGPooledBufferAlignment::Page)

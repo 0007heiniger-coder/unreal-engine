@@ -304,7 +304,8 @@ void FVulkanTexture::GenerateImageCreateInfo(
 	const FRHITextureDesc& InDesc,
 	VkFormat* OutStorageFormat,
 	VkFormat* OutViewFormat,
-	bool bForceLinearTexture)
+	bool bForceLinearTexture,
+	bool bIsTransientResource)
 {
 	const VkPhysicalDeviceProperties& DeviceProperties = InDevice.GetDeviceProperties();
 	const FPixelFormatInfo& FormatInfo = GPixelFormats[InDesc.Format];
@@ -325,6 +326,10 @@ void FVulkanTexture::GenerateImageCreateInfo(
 	checkf(TextureFormat != VK_FORMAT_UNDEFINED, TEXT("PixelFormat %d, is not supported for images"), (int32)InDesc.Format);
 	VkImageCreateInfo& ImageCreateInfo = OutImageCreateInfo.ImageCreateInfo;
 	ZeroVulkanStruct(ImageCreateInfo, VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
+	if (bIsTransientResource)
+	{
+		ImageCreateInfo.flags |= VK_IMAGE_CREATE_ALIAS_BIT;
+	}
 
 	const VkImageViewType ResourceType = UETextureDimensionToVkImageViewType(InDesc.Dimension);
 	switch(ResourceType)
@@ -378,7 +383,10 @@ void FVulkanTexture::GenerateImageCreateInfo(
 	ImageCreateInfo.arrayLayers = InDesc.ArraySize * LayerCount;
 	check(ImageCreateInfo.arrayLayers <= DeviceProperties.limits.maxImageArrayLayers);
 
-	ImageCreateInfo.flags = (ResourceType == VK_IMAGE_VIEW_TYPE_CUBE || ResourceType == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY) ? VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT : 0;
+	if (ResourceType == VK_IMAGE_VIEW_TYPE_CUBE || ResourceType == VK_IMAGE_VIEW_TYPE_CUBE_ARRAY)
+	{
+		ImageCreateInfo.flags |= VK_IMAGE_CREATE_CUBE_COMPATIBLE_BIT;
+	}
 
 	if (EnumHasAnyFlags(UEFlags, TexCreate_ReservedResource))
 	{
@@ -534,7 +542,9 @@ void FVulkanTexture::GenerateImageCreateInfo(
 
 	if (!VKHasAnyFlags(FormatFlags, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))
 	{
-		ensure((ImageCreateInfo.usage & VK_IMAGE_USAGE_STORAGE_BIT) == 0 || bHasUAVFormat);
+		ensureMsgf((ImageCreateInfo.usage & VK_IMAGE_USAGE_STORAGE_BIT) == 0 || bHasUAVFormat,
+			TEXT("VulkanTexture: Format %s (VkFormat %d, %dx%d) lacks VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT for UAV texture"),
+			GPixelFormats[InDesc.Format].Name, (int32)ImageCreateInfo.format, InDesc.Extent.X, InDesc.Extent.Y);
 		if (bHasUAVFormat)
 		{
 			ImageCreateInfo.flags |= VK_IMAGE_CREATE_EXTENDED_USAGE_BIT;
@@ -569,15 +579,66 @@ void FVulkanTexture::GenerateImageCreateInfo(
 		ImageCreateInfo.usage &= ~VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 	}
 
-	if (GVulkanDepthStencilForceStorageBit && EnumHasAnyFlags(UEFlags, TexCreate_DepthStencilTargetable) && (TextureFormat != VK_FORMAT_D16_UNORM && TextureFormat != VK_FORMAT_D32_SFLOAT))
-	{
-		ImageCreateInfo.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
-	}
-
 	ZeroVulkanStruct(OutImageCreateInfo.CompressionControl, VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT);
 	OutImageCreateInfo.CompressionFixedRateFlags = 0;
 
-	if (EnumHasAnyFlags(InDesc.Flags, TexCreate_LossyCompression | TexCreate_LossyCompressionLowBitrate) && InDevice.GetOptionalExtensions().HasEXTImageCompressionControl)
+	const bool bDisableCombinedDepthStencilCompression =
+		(GVulkanDepthStencilForceStorageBit != 0 || FVulkanPlatform::RequiresDisableDepthStencilCompression())
+		&& EnumHasAnyFlags(UEFlags, TexCreate_DepthStencilTargetable)
+		&& (TextureFormat != VK_FORMAT_D16_UNORM && TextureFormat != VK_FORMAT_D32_SFLOAT)
+		&& !EnumHasAnyFlags(UEFlags, TexCreate_Memoryless)
+		&& !VKHasAnyFlags(ImageCreateInfo.usage, VK_IMAGE_USAGE_TRANSIENT_ATTACHMENT_BIT);
+
+	bool bAppliedDepthStencilCompressionOptOut = false;
+	if (bDisableCombinedDepthStencilCompression && InDevice.GetOptionalExtensions().HasEXTImageCompressionControl)
+	{
+		VkImageCompressionControlEXT& CompressionControl = OutImageCreateInfo.CompressionControl;
+		CompressionControl = VkImageCompressionControlEXT{ VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT };
+		CompressionControl.flags = VK_IMAGE_COMPRESSION_DISABLED_EXT;
+
+		VkImageCompressionPropertiesEXT ImageCompressionProperties{ VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_PROPERTIES_EXT };
+		VkImageFormatProperties2 ImageFormatProperties{ VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2 };
+		ImageFormatProperties.pNext = &ImageCompressionProperties;
+
+		VkPhysicalDeviceImageFormatInfo2 ImageFormatInfo{ VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2 };
+		ImageFormatInfo.pNext = &CompressionControl;
+		ImageFormatInfo.format = ImageCreateInfo.format;
+		ImageFormatInfo.type = ImageCreateInfo.imageType;
+		ImageFormatInfo.tiling = ImageCreateInfo.tiling;
+		ImageFormatInfo.usage = ImageCreateInfo.usage;
+		ImageFormatInfo.flags = ImageCreateInfo.flags;
+
+		if (VulkanRHI::vkGetPhysicalDeviceImageFormatProperties2(InDevice.GetPhysicalHandle(), &ImageFormatInfo, &ImageFormatProperties) == VK_SUCCESS)
+		{
+			CompressionControl.pNext = ImageCreateInfo.pNext;
+			ImageCreateInfo.pNext = &CompressionControl;
+			bAppliedDepthStencilCompressionOptOut = true;
+		}
+	}
+
+	if (bDisableCombinedDepthStencilCompression && !bAppliedDepthStencilCompressionOptOut)
+	{
+		const bool bMultisampleStorageValid = (ImageCreateInfo.samples == VK_SAMPLE_COUNT_1_BIT)
+			|| (InDevice.GetPhysicalDeviceFeatures().Core_1_0.shaderStorageImageMultisample != VK_FALSE);
+		if (bMultisampleStorageValid && VKHasAnyFlags(FormatFlags, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT))
+		{
+			VkImageFormatProperties StorageImageFormatProperties{};
+			if (VulkanRHI::vkGetPhysicalDeviceImageFormatProperties(
+					InDevice.GetPhysicalHandle(),
+					ImageCreateInfo.format,
+					ImageCreateInfo.imageType,
+					ImageCreateInfo.tiling,
+					ImageCreateInfo.usage | VK_IMAGE_USAGE_STORAGE_BIT,
+					ImageCreateInfo.flags,
+					&StorageImageFormatProperties) == VK_SUCCESS)
+			{
+				ImageCreateInfo.usage |= VK_IMAGE_USAGE_STORAGE_BIT;
+				bAppliedDepthStencilCompressionOptOut = true;
+			}
+		}
+	}
+
+	if (!bAppliedDepthStencilCompressionOptOut && EnumHasAnyFlags(InDesc.Flags, TexCreate_LossyCompression | TexCreate_LossyCompressionLowBitrate) && InDevice.GetOptionalExtensions().HasEXTImageCompressionControl)
 	{
 		VkImageCompressionControlEXT& CompressionControl = OutImageCreateInfo.CompressionControl;
 		CompressionControl = VkImageCompressionControlEXT{ VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT };
@@ -1810,6 +1871,7 @@ FVulkanTexture::FVulkanTexture(FVulkanDevice& InDevice, const FRHITextureCreateD
 	, ImageOwnerType(EImageOwnerType::LocalOwner)
 {
 	VULKAN_TRACK_OBJECT_CREATE(FVulkanTexture, this);
+	FMemory::Memzero(MemoryRequirements);
 
 	if (EnumHasAnyFlags(InCreateDesc.Flags, TexCreate_CPUReadback))
 	{
@@ -1846,13 +1908,37 @@ FVulkanTexture::FVulkanTexture(FVulkanDevice& InDevice, const FRHITextureCreateD
 		return;
 	}
 
+	const bool bIsTransientImage = (InTransientHeapAllocation != nullptr && InTransientHeapAllocation->IsValid());
 	FImageCreateInfo ImageCreateInfo;
-	FVulkanTexture::GenerateImageCreateInfo(ImageCreateInfo, InDevice, InCreateDesc, &StorageFormat, &ViewFormat);
+	FVulkanTexture::GenerateImageCreateInfo(ImageCreateInfo, InDevice, InCreateDesc, &StorageFormat, &ViewFormat, false, bIsTransientImage);
 
 	VERIFYVULKANRESULT(VulkanRHI::vkCreateImage(InDevice.GetHandle(), &ImageCreateInfo.ImageCreateInfo, VULKAN_CPU_ALLOCATOR, &Image));
 
-	// Fetch image size
-	VulkanRHI::vkGetImageMemoryRequirements(InDevice.GetHandle(), Image, &MemoryRequirements);
+	// Fetch image size (and dedicated allocation requirements when transient aliasing is active)
+	bool bRequiresDedicatedAllocation = false;
+#if VULKAN_SUPPORTS_DEDICATED_ALLOCATION
+	if (InTransientHeapAllocation != nullptr && InTransientHeapAllocation->IsValid())
+	{
+		VkImageMemoryRequirementsInfo2KHR ImageMemReqsInfo;
+		ZeroVulkanStruct(ImageMemReqsInfo, VK_STRUCTURE_TYPE_IMAGE_MEMORY_REQUIREMENTS_INFO_2_KHR);
+		ImageMemReqsInfo.image = Image;
+
+		VkMemoryDedicatedRequirementsKHR DedicatedReqs;
+		ZeroVulkanStruct(DedicatedReqs, VK_STRUCTURE_TYPE_MEMORY_DEDICATED_REQUIREMENTS_KHR);
+
+		VkMemoryRequirements2 ImageMemReqs2;
+		ZeroVulkanStruct(ImageMemReqs2, VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2_KHR);
+		ImageMemReqs2.pNext = &DedicatedReqs;
+
+		VulkanRHI::vkGetImageMemoryRequirements2(InDevice.GetHandle(), &ImageMemReqsInfo, &ImageMemReqs2);
+		MemoryRequirements = ImageMemReqs2.memoryRequirements;
+		bRequiresDedicatedAllocation = (DedicatedReqs.requiresDedicatedAllocation != VK_FALSE);
+	}
+	else
+#endif
+	{
+		VulkanRHI::vkGetImageMemoryRequirements(InDevice.GetHandle(), Image, &MemoryRequirements);
+	}
 
 	VULKAN_SET_DEBUG_NAME(InDevice, VK_OBJECT_TYPE_IMAGE, Image, TEXT("%s:(FVulkanTexture*)0x%p"), InCreateDesc.DebugName ? InCreateDesc.DebugName : TEXT("?"), this);
 
@@ -1916,11 +2002,19 @@ FVulkanTexture::FVulkanTexture(FVulkanDevice& InDevice, const FRHITextureCreateD
 	}
 	else
 	{
-		if (bIsTransientResource)
+		bool bUseTransientAllocation = false;
+		if (bIsTransientResource && !bMemoryless)
 		{
-			check(!bMemoryless);
-			check(InTransientHeapAllocation->Offset % MemoryRequirements.alignment == 0);
-			check(InTransientHeapAllocation->Size >= MemoryRequirements.size);
+			const FVulkanTransientHeap* TransientHeap = static_cast<const FVulkanTransientHeap*>(InTransientHeapAllocation->Heap);
+			const uint32 HeapMemoryTypeIndex = TransientHeap ? TransientHeap->GetMemoryTypeIndex() : UINT32_MAX;
+			const bool bMemoryTypeCompatible = (HeapMemoryTypeIndex < 32u) && ((MemoryRequirements.memoryTypeBits & (1u << HeapMemoryTypeIndex)) != 0);
+			const bool bAlignmentOk = (MemoryRequirements.alignment == 0) || ((InTransientHeapAllocation->Offset % MemoryRequirements.alignment) == 0);
+			const bool bSizeOk = (InTransientHeapAllocation->Size >= MemoryRequirements.size);
+			bUseTransientAllocation = bMemoryTypeCompatible && !bRequiresDedicatedAllocation && bAlignmentOk && bSizeOk;
+		}
+
+		if (bUseTransientAllocation)
+		{
 			Allocation = FVulkanTransientHeap::GetVulkanAllocation(*InTransientHeapAllocation);
 		}
 		else
@@ -1930,9 +2024,9 @@ FVulkanTexture::FVulkanTexture(FVulkanDevice& InDevice, const FRHITextureCreateD
 			extern int32 GVulkanEnableDedicatedImageMemory;
 			// Per https://developer.nvidia.com/what%E2%80%99s-your-vulkan-memory-type
 			VkDeviceSize SizeToBeConsideredForDedicated = 12 * 1024 * 1024;
-			if ((bRenderTarget || MemoryRequirements.size >= SizeToBeConsideredForDedicated) && !bMemoryless && GVulkanEnableDedicatedImageMemory)
+			if ((bRequiresDedicatedAllocation || ((bRenderTarget || MemoryRequirements.size >= SizeToBeConsideredForDedicated) && GVulkanEnableDedicatedImageMemory)) && !bMemoryless)
 			{
-				constexpr bool bForceDedicated = false;  // it should be considered for dedicated, but don't force it and let driver decide
+				const bool bForceDedicated = bRequiresDedicatedAllocation;
 				if (!InDevice.GetMemoryManager().AllocateDedicatedImageMemory(Allocation, this, Image, MemoryFlags, MetaType, bExternal, bForceDedicated, __FILE__, __LINE__))
 				{
 					checkNoEntry();
@@ -1978,6 +2072,7 @@ FVulkanTexture::FVulkanTexture(FVulkanDevice& InDevice, const FRHITextureCreateD
 	, ImageOwnerType(EImageOwnerType::ExternalOwner)
 {
 	VULKAN_TRACK_OBJECT_CREATE(FVulkanTexture, this);
+	FMemory::Memzero(MemoryRequirements);
 
 	{
 		StorageFormat = UEToVkTextureFormat(InCreateDesc.Format, false);
@@ -2069,6 +2164,7 @@ FVulkanTexture::FVulkanTexture(FVulkanDevice& InDevice, const FRHITextureCreateD
 	, ImageOwnerType(EImageOwnerType::ExternalOwner)
 {
 	VULKAN_TRACK_OBJECT_CREATE(FVulkanTexture, this);
+	FMemory::Memzero(MemoryRequirements);
 
 	check(HardwareBuffer);
 	AHardwareBuffer_acquire(HardwareBuffer);
@@ -2376,6 +2472,7 @@ FVulkanTexture::FVulkanTexture(FVulkanDevice& InDevice, const FRHITextureCreateD
 	, ImageOwnerType(EImageOwnerType::Aliased)
 {
 	VULKAN_TRACK_OBJECT_CREATE(FVulkanTexture, this);
+	FMemory::Memzero(MemoryRequirements);
 
 	{
 		StorageFormat = UEToVkTextureFormat(InCreateDesc.Format, false);
@@ -2540,15 +2637,13 @@ void FVulkanDynamicRHI::RHIBindDebugLabelName(FRHICommandListBase& RHICmdList, F
 #endif
 }
 
-FDynamicRHI::FRHICalcTextureSizeResult FVulkanDynamicRHI::RHICalcTexturePlatformSize(FRHITextureDesc const& Desc, uint32 FirstMipIndex)
+static FDynamicRHI::FRHICalcTextureSizeResult CalcVulkanTexturePlatformSizeInternal(FVulkanDevice& Device, FRHITextureDesc const& Desc, bool bIsTransientResource)
 {
-	// FIXME: this function ignores FirstMipIndex!
-
 	// Zero out the members which don't affect the size since we'll use this as a key in the map of already computed sizes.
 	FRHITextureDesc CleanDesc = Desc;
 	CleanDesc.UAVFormat = PF_Unknown;
 	CleanDesc.ClearValue = FClearValueBinding::None;
-	CleanDesc.ExtData = 0;
+	CleanDesc.ExtData = bIsTransientResource ? 1u : 0u;
 
 	// Adjust number of mips as UTexture can request non-valid # of mips
 	CleanDesc.NumMips = (uint8)FMath::Min(FMath::FloorLog2(FMath::Max(CleanDesc.Extent.X, FMath::Max(CleanDesc.Extent.Y, (int32)CleanDesc.Depth))) + 1, (uint32)CleanDesc.NumMips);
@@ -2568,11 +2663,11 @@ FDynamicRHI::FRHICalcTextureSizeResult FVulkanDynamicRHI::RHICalcTexturePlatform
 
 	// Create temporary image to measure the memory requirements.
 	FVulkanTexture::FImageCreateInfo TmpCreateInfo;
-	FVulkanTexture::GenerateImageCreateInfo(TmpCreateInfo, *Device, CleanDesc, nullptr, nullptr, false);
+	FVulkanTexture::GenerateImageCreateInfo(TmpCreateInfo, Device, CleanDesc, nullptr, nullptr, false, bIsTransientResource);
 
 	VkMemoryRequirements OutMemReq;
 
-	if (Device->GetOptionalExtensions().HasKHRMaintenance4)
+	if (Device.GetOptionalExtensions().HasKHRMaintenance4)
 	{
 		VkDeviceImageMemoryRequirements ImageMemReq;
 		ZeroVulkanStruct(ImageMemReq, VK_STRUCTURE_TYPE_DEVICE_IMAGE_MEMORY_REQUIREMENTS);
@@ -2582,15 +2677,15 @@ FDynamicRHI::FRHICalcTextureSizeResult FVulkanDynamicRHI::RHICalcTexturePlatform
 		VkMemoryRequirements2 MemReq2;
 		ZeroVulkanStruct(MemReq2, VK_STRUCTURE_TYPE_MEMORY_REQUIREMENTS_2);
 
-		VulkanRHI::vkGetDeviceImageMemoryRequirementsKHR(Device->GetHandle(), &ImageMemReq, &MemReq2);
+		VulkanRHI::vkGetDeviceImageMemoryRequirementsKHR(Device.GetHandle(), &ImageMemReq, &MemReq2);
 		OutMemReq = MemReq2.memoryRequirements;
 	}
 	else
 	{
 		VkImage TmpImage;
-		VERIFYVULKANRESULT(VulkanRHI::vkCreateImage(Device->GetHandle(), &TmpCreateInfo.ImageCreateInfo, VULKAN_CPU_ALLOCATOR, &TmpImage));
-		VulkanRHI::vkGetImageMemoryRequirements(Device->GetHandle(), TmpImage, &OutMemReq);
-		VulkanRHI::vkDestroyImage(Device->GetHandle(), TmpImage, VULKAN_CPU_ALLOCATOR);
+		VERIFYVULKANRESULT(VulkanRHI::vkCreateImage(Device.GetHandle(), &TmpCreateInfo.ImageCreateInfo, VULKAN_CPU_ALLOCATOR, &TmpImage));
+		VulkanRHI::vkGetImageMemoryRequirements(Device.GetHandle(), TmpImage, &OutMemReq);
+		VulkanRHI::vkDestroyImage(Device.GetHandle(), TmpImage, VULKAN_CPU_ALLOCATOR);
 	}
 
 	{
@@ -2599,6 +2694,17 @@ FDynamicRHI::FRHICalcTextureSizeResult FVulkanDynamicRHI::RHICalcTexturePlatform
 	}
 
 	return { (uint64)OutMemReq.size, (uint32)OutMemReq.alignment };
+}
+
+FDynamicRHI::FRHICalcTextureSizeResult FVulkanDynamicRHI::RHICalcTexturePlatformSize(FRHITextureDesc const& Desc, uint32 FirstMipIndex)
+{
+	// FIXME: this function ignores FirstMipIndex!
+	return CalcVulkanTexturePlatformSizeInternal(*Device, Desc, false);
+}
+
+FDynamicRHI::FRHICalcTextureSizeResult FVulkanDynamicRHI::CalcTransientTexturePlatformSize(FRHITextureDesc const& Desc)
+{
+	return CalcVulkanTexturePlatformSizeInternal(*Device, Desc, true);
 }
 
 void FVulkanCommandListContext::RHICopyTexture(FRHITexture* SourceTexture, FRHITexture* DestTexture, const FRHICopyTextureInfo& CopyInfo)

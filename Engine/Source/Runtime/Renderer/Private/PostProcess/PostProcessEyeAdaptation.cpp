@@ -1587,7 +1587,8 @@ void FViewInfo::UpdatePreExposure()
 
 		// This computation must match FinalLinearColor in PostProcessTonemap.usf.
 		const float FinalPreExposure = SceneColorTint * GlobalExposure * VignetteMask * LocalExposure;
-		ensure(FinalPreExposure > 0.0f);
+		ensureMsgf(FinalPreExposure > 0.0f, TEXT("FinalPreExposure=%f (SceneColorTint=%f GlobalExposure=%f VignetteMask=%f LocalExposure=%f ExposureMethod=%d FixedExposure=%f)"),
+			FinalPreExposure, SceneColorTint, GlobalExposure, VignetteMask, LocalExposure, (int32)ExposureMethod, FixedExposure);
 
 		// Apply the computed PreExposure to view and view state.
 		PreExposure = FinalPreExposure;

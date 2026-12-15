@@ -1403,8 +1403,10 @@ static bool CompileWithShaderConductor(
 	CrossCompiler::FShaderConductorOptions Options(Input.Environment.CompilerFlags);
 	Options.TargetEnvironment = InternalState.GetMinimumTargetEnvironment();
 
-	// VK_EXT_scalar_block_layout is required by raytracing and by Nanite (so expect it to be present in SM6/Vulkan_1_3)
-	Options.bDisableScalarBlockLayout = !(InternalState.IsRayTracingShader() || InternalState.IsSM6());
+	// VK_EXT_scalar_block_layout is required by raytracing and by Nanite (SM6/Vulkan_1_3 or TWOPASS32 mobile SM5 Nanite)
+	bool bUseNaniteVisBufferAtomics32 = false;
+	Input.Environment.GetCompileArgument(TEXT("PLATFORM_NANITE_VISBUFFER_ATOMICS32"), bUseNaniteVisBufferAtomics32);
+	Options.bDisableScalarBlockLayout = !(InternalState.IsRayTracingShader() || InternalState.IsSM6() || bUseNaniteVisBufferAtomics32);
 
 	if (InternalState.IsRayTracingShader() || InternalState.IsSM6())
 	{
@@ -1484,6 +1486,7 @@ static void ModifyCompilerInput(FSpirvShaderCompilerInternalState& InternalState
 		// Only use relaxed precision on mobile platforms
 		if (InternalState.IsAndroid())
 		{
+			Input.Environment.SetDefine(TEXT("VULKAN_PROFILE_SM5_ANDROID"), 1);
 			Input.Environment.SetDefine(TEXT("PLATFORM_SUPPORTS_RELAXED_PRECISION"), 1);
 		}
 	}

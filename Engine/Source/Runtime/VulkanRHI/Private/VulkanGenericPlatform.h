@@ -147,6 +147,12 @@ public:
 	// Does the platform require to avoid VkAttachmentDescriptionStencilLayout in favor of merged depth-stencil layouts
 	static bool RequiresMergedDepthStencilLayout() { return false; }
 
+	// Does the platform require disabling framebuffer compression (e.g. AFBC) on combined depth-stencil images
+	static bool RequiresDisableDepthStencilCompression() { return false; }
+
+	// Called after physical device properties are populated and before logical VkDevice/queue creation
+	static void PreCreateDevice(const FVulkanDevice& InDevice) {}
+
 	// Checks if the PSO cache matches the expected vulkan device properties
 	static bool PSOBinaryCacheMatches(FVulkanDevice* Device, const TArray<uint8>& DeviceCache);
 

@@ -57,6 +57,23 @@ FAutoConsoleVariableRef CVarLumenSurfaceCacheFeedbackUniqueElements(
 	ECVF_Scalability | ECVF_RenderThreadSafe
 );
 
+bool Lumen::IsSurfaceCacheFeedbackEnabled(EShaderPlatform ShaderPlatform)
+{
+	if (GLumenSurfaceCacheFeedback == 0)
+	{
+		return false;
+	}
+#if PLATFORM_IOS && !PLATFORM_TVOS
+	// iOS < 18 Apple A14 (METAL_SM5_IOS bindful) hits kIOGPUCommandBufferCallbackErrorPageFault in
+	// BuildCardUpdateContext when surface cache feedback allocates hi-res pages; iOS 18+ is unaffected.
+	if (ShaderPlatform == SP_METAL_SM5_IOS && FPlatformMisc::IOSVersionCompare(18, 0, 0) < 0)
+	{
+		return false;
+	}
+#endif
+	return true;
+}
+
 uint32 Lumen::GetFeedbackBufferTileSize()
 {
 	return FMath::RoundUpToPowerOfTwo(FMath::Clamp(GLumenSurfaceCacheFeedbackTileSize, 1, 256));
@@ -407,7 +424,7 @@ void FDeferredShadingSceneRenderer::BeginGatheringLumenSurfaceCacheFeedback(FRDG
 	const FPerViewPipelineState& ViewPipelineState = GetViewPipelineState(View);
 	const bool bLumenActive = ViewPipelineState.DiffuseIndirectMethod == EDiffuseIndirectMethod::Lumen || ViewPipelineState.ReflectionsMethod == EReflectionsMethod::Lumen;
 
-	if (bLumenActive && GLumenSurfaceCacheFeedback != 0 && !LumenWorldCache::IsEnabled(ViewFamily))
+	if (bLumenActive && Lumen::IsSurfaceCacheFeedbackEnabled(View.GetShaderPlatform()) && !LumenWorldCache::IsEnabled(ViewFamily))
 	{
 		FLumenSceneData& LumenSceneData = *Scene->GetLumenSceneData(View);
 
@@ -439,7 +456,7 @@ void FDeferredShadingSceneRenderer::FinishGatheringLumenSurfaceCacheFeedback(FRD
 	const FPerViewPipelineState& ViewPipelineState = GetViewPipelineState(View);
 	const bool bLumenActive = ViewPipelineState.DiffuseIndirectMethod == EDiffuseIndirectMethod::Lumen || ViewPipelineState.ReflectionsMethod == EReflectionsMethod::Lumen;
 
-	if (bLumenActive && GLumenSurfaceCacheFeedback != 0)
+	if (bLumenActive && Lumen::IsSurfaceCacheFeedbackEnabled(View.GetShaderPlatform()))
 	{
 		FLumenSceneData& LumenSceneData = *Scene->GetLumenSceneData(View);
 

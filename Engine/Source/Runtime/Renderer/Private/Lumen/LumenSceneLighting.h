@@ -134,13 +134,16 @@ class FCopyCardCaptureLightingToAtlasPS : public FGlobalShader
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, RadiosityCardCaptureAtlas)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<UNORM float>, RadiosityNumFramesAccumulatedCardCaptureAtlas)
 		SHADER_PARAMETER_RDG_BUFFER_SRV(Buffer<uint4>, TileShadowDownsampleFactorAtlasForResampling)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(Buffer<uint4>, CardCaptureRectBuffer)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(Buffer<uint4>, SurfaceCacheRectBuffer)
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<uint4>, RWTileShadowDownsampleFactorAtlas)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<UNORM float>, RWRadiosityNumFramesAccumulatedAtlas)
 	END_SHADER_PARAMETER_STRUCT()
 
 	class FIndirectLighting : SHADER_PERMUTATION_BOOL("INDIRECT_LIGHTING");
 	class FResample : SHADER_PERMUTATION_BOOL("RESAMPLE");
-	using FPermutationDomain = TShaderPermutationDomain<FIndirectLighting, FResample>;
+	class FScratchOutput : SHADER_PERMUTATION_BOOL("SCRATCH_OUTPUT");
+	using FPermutationDomain = TShaderPermutationDomain<FIndirectLighting, FResample, FScratchOutput>;
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{

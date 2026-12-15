@@ -542,6 +542,11 @@ class FReflectionCompactTracesCS : public FGlobalShader
 	{
 		FPermutationDomain PermutationVector(Parameters.PermutationId);
 
+		if (IsAndroidPlatform(Parameters.Platform) && PermutationVector.Get<FThreadGroupSize>() > 512)
+		{
+			return false;
+		}
+
 		if (!UE::ShaderPermutationUtils::ShouldCompileWithWaveSize(Parameters, PermutationVector.Get<FWaveOpWaveSize>()))
 		{
 			return false;
@@ -562,7 +567,7 @@ class FReflectionCompactTracesCS : public FGlobalShader
 		return FGlobalShader::ShouldPrecachePermutation(Parameters);
 	}
 
-	static uint32 GetThreadGroupSize(uint32 GroupSizeInTracingTiles)
+	static uint32 GetThreadGroupSize(uint32 GroupSizeInTracingTiles, EShaderPlatform Platform = GMaxRHIShaderPlatform)
 	{
 		if (GroupSizeInTracingTiles == 1)
 		{
@@ -572,8 +577,9 @@ class FReflectionCompactTracesCS : public FGlobalShader
 		{
 			return 128;
 		}
-		else if (GroupSizeInTracingTiles <= 4)
+		else if (GroupSizeInTracingTiles <= 4 || IsAndroidPlatform(Platform))
 		{
+			// Mobile Vulkan GPUs (e.g. Mali-G78/G710) often cap maxComputeWorkGroupInvocations at 512 (or 256).
 			return 256;
 		}
 		else if (GroupSizeInTracingTiles <= 8)
@@ -903,7 +909,7 @@ FCompactedReflectionTraceParameters LumenReflections::CompactTraces(
 	FRDGBufferRef CompactedTraceTexelAllocator = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateBufferDesc(sizeof(uint32), 1), TEXT("Lumen.Reflections.CompactedTraceTexelAllocator"));
 	const int32 NumCompactedTraceTexelDataElements = ReflectionTracingParameters.ReflectionTracingBufferSize.X * ReflectionTracingParameters.ReflectionTracingBufferSize.Y * ClosureCount;
 	FRDGBufferRef CompactedTraceTexelData = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateBufferDesc(sizeof(uint32), NumCompactedTraceTexelDataElements), TEXT("Lumen.Reflections.CompactedTraceTexelData"));
-	const uint32 CompactionThreadGroupSize = FReflectionCompactTracesCS::GetThreadGroupSize(GLumenReflectionTraceCompactionGroupSizeInTiles);
+	const uint32 CompactionThreadGroupSize = FReflectionCompactTracesCS::GetThreadGroupSize(GLumenReflectionTraceCompactionGroupSizeInTiles, View.GetShaderPlatform());
 	FRDGBufferRef ReflectionCompactionIndirectArgs = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateIndirectDesc<FRHIDispatchIndirectParameters>(1), TEXT("Lumen.Reflections.CompactionIndirectArgs"));
 
 	{

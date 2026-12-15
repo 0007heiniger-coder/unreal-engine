@@ -72,6 +72,7 @@ class FGenericDataDrivenShaderPlatformInfo
 	uint32 bSupportsUnrestrictedHalfFloatBuffers : 1;
 	uint32 bSupportsPrimitiveShaders : 1;
 	uint32 bSupportsUInt64ImageAtomics : 1;
+	uint32 bSupportsNaniteVisBufferAtomics32 : 1;
 	uint32 bRequiresVendorExtensionsForAtomics : 1;
 	uint32 bSupportsNanite : 1;
 	uint32 bSupportsLumenGI : 1;
@@ -544,6 +545,12 @@ public:
 	{
 		check(IsValid(Platform));
 		return Infos[Platform].bSupportsUInt64ImageAtomics;
+	}
+
+	static inline const bool GetSupportsNaniteVisBufferAtomics32(const FStaticShaderPlatform Platform)
+	{
+		check(IsValid(Platform));
+		return Infos[Platform].bSupportsNaniteVisBufferAtomics32;
 	}
 
 	static inline const bool GetRequiresVendorExtensionsForAtomics(const FStaticShaderPlatform Platform)

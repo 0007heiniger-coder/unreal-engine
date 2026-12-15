@@ -138,9 +138,9 @@ bool SupportsPixelShaderMotionVectorWorldOffset(EShaderPlatform ShaderPlatform)
 
 bool SupportsTranslucentClippedDepth(EShaderPlatform ShaderPlatform)
 {
-	// Translucent clipped depth requires atomics on uint64. So holds the same requirement of Nanite.
+	// Translucent clipped depth requires native 64-bit image atomics.
 	static FShaderPlatformCachedIniValue<int32> PerPlatformCVar(TEXT("r.Velocity.OutputTranslucentClippedDepth.Supported"));
-	return FDataDrivenShaderPlatformInfo::GetSupportsNanite(ShaderPlatform) && (PerPlatformCVar.Get(ShaderPlatform) != 0);
+	return FDataDrivenShaderPlatformInfo::GetSupportsUInt64ImageAtomics(ShaderPlatform) && (PerPlatformCVar.Get(ShaderPlatform) != 0);
 }
 
 // Use template to allow shader pipeline binding for better performance on some platforms
@@ -443,7 +443,7 @@ TRDGUniformBufferRef<FVelocityClippedDepthUniformParameters> BindTranslucentVelo
 	}
 	else
 	{
-		const EPixelFormat DummpyPixelFormat = GPixelFormats[PF_R64_UINT].Supported ? PF_R64_UINT : PF_R32G32_UINT;
+		const EPixelFormat DummpyPixelFormat = (!NaniteUsesVisBufferAtomics32(ShaderPlatform) && GPixelFormats[PF_R64_UINT].Supported) ? PF_R64_UINT : PF_R32G32_UINT;
 		VelocityClippedDepthUniformParameters.RWVelocity = CreateDummyVelocityUAV(GraphBuilder, DummpyPixelFormat);
 	}
 

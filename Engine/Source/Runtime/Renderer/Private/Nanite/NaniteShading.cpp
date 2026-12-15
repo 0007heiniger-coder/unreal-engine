@@ -1938,13 +1938,9 @@ void DispatchBasePass(
 
 	const uint32 IndirectArgsStride = sizeof(FUint32Vector4);
 
-	FRDGBufferRef MultiViewIndices = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), 1), TEXT("Nanite.DummyMultiViewIndices"));
-	FRDGBufferRef MultiViewRectScaleOffsets = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(FVector4f), 1), TEXT("Nanite.DummyMultiViewRectScaleOffsets"));
-	FRDGBufferRef ViewsBuffer = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(FVector4f), 1), TEXT("Nanite.PackedViews"));
-
-	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(MultiViewIndices), 0);
-	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(MultiViewRectScaleOffsets), 0);
-	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(ViewsBuffer), 0);
+	FRDGBufferRef MultiViewIndices = GSystemTextures.GetDefaultStructuredBuffer<uint32>(GraphBuilder);
+	FRDGBufferRef MultiViewRectScaleOffsets = GSystemTextures.GetDefaultStructuredBuffer<FVector4f>(GraphBuilder);
+	FRDGBufferRef ViewsBuffer = GSystemTextures.GetDefaultStructuredBuffer<FVector4f>(GraphBuilder);
 
 	const FNaniteVisibilityQuery* VisibilityQuery = RasterResults.VisibilityQuery;
 	const EShaderPlatform ShaderPlatform = Scene.GetShaderPlatform();

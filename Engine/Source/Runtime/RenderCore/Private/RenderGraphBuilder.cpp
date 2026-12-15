@@ -534,9 +534,22 @@ bool FRDGBuilder::IsTransient(FRDGTextureRef Texture) const
 		return false;
 	}
 
-	if (EnumHasAnyFlags(Texture->Desc.Flags, ETextureCreateFlags::Shared))
+	if (EnumHasAnyFlags(Texture->Desc.Flags, ETextureCreateFlags::Shared | ETextureCreateFlags::Memoryless))
 	{
 		return false;
+	}
+
+	if (IsMetalPlatform(GMaxRHIShaderPlatform))
+	{
+		if (Texture->Desc.NumSamples > 1 || EnumHasAnyFlags(Texture->Desc.Flags, ETextureCreateFlags::NoTiling | ETextureCreateFlags::Presentable))
+		{
+			return false;
+		}
+		const bool bAtomicCompatible = EnumHasAnyFlags(Texture->Desc.Flags, ETextureCreateFlags::AtomicCompatible | ETextureCreateFlags::Atomic64Compatible);
+		if (bAtomicCompatible && !GRHIGlobals.bSupportsBindless)
+		{
+			return false;
+		}
 	}
 
 	return IsTransientInternal(Texture, EnumHasAnyFlags(Texture->Desc.Flags, ETextureCreateFlags::FastVRAM));

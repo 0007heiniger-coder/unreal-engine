@@ -72,8 +72,8 @@ bool FIOSTargetPlatformSettings::GetIsDistanceField() const
 		GetConfigSystem()->GetBool(TEXT("/Script/Engine.RendererSettings"), TEXT("r.DistanceFields"), bDistanceField.GetValue(), GEngineIni);
 #endif
 		
-		// If we support Mobile SM6, force distance fields on
-		if (SupportsMetalMobileSM6())
+		// If we support Mobile SM5 or SM6 (Lumen SWRT / deferred), force distance fields on
+		if (SupportsMetalMobileSM6() || SupportsMetalMobileSM5())
 		{
 			bDistanceField.GetValue() = true;
 		}

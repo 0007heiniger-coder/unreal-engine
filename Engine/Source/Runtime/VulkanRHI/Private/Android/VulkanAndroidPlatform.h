@@ -18,11 +18,11 @@
 #define VULKAN_ENABLE_LRU_CACHE						1
 #define VULKAN_SUPPORTS_GOOGLE_DISPLAY_TIMING		1
 #define VULKAN_PURGE_SHADER_MODULES					0
-#define VULKAN_SUPPORTS_DEDICATED_ALLOCATION		0
+#define VULKAN_SUPPORTS_DEDICATED_ALLOCATION		1
 #define VULKAN_SUPPORTS_ASTC_DECODE_MODE			1
 #define VULKAN_SUPPORTS_SCALAR_BLOCK_LAYOUT			1
-#define VULKAN_SUPPORTS_TRANSIENT_RESOURCE_ALLOCATOR 0
-#define VULKAN_SUPPORTS_DRIVER_PROPERTIES			0
+#define VULKAN_SUPPORTS_TRANSIENT_RESOURCE_ALLOCATOR 1
+#define VULKAN_SUPPORTS_DRIVER_PROPERTIES			1
 #define VULKAN_SUPPORTS_DESCRIPTOR_INDEXING			1
 #define VULKAN_SUPPORTS_RAY_TRACING_POSITION_FETCH	0
 
@@ -210,7 +210,8 @@ public:
 	static bool RequiresWaitingForFrameCompletionEvent() { return bRequiresWaitingForFrameCompletionEvent; }
 	
 	// Does the platform allow a nullptr Pixelshader on the pipeline
-	static bool SupportsNullPixelShader() { return false; }
+	static bool SupportsNullPixelShader() { return bSupportsNullPixelShader; }
+	static void SetupSupportsNullPixelShader(const FVulkanDevice& Device);
 
 	// Does the platform require depth to be written on stencil clear
 	static bool RequiresDepthStencilFullWrite() { return bRequiresDepthStencilFullWrite; }
@@ -219,6 +220,11 @@ public:
 	// Does the platform require to avoid VkAttachmentDescriptionStencilLayout in favor of merged depth-stencil layouts
 	static bool RequiresMergedDepthStencilLayout() { return bRequiresMergedRenderPassDepthStencilLayout; }
 	static void SetupRequiresMergedDepthStencilLayoutWorkaround(const FVulkanDevice& Device);
+
+	// Does the platform require disabling framebuffer compression (AFBC) on combined depth-stencil images
+	static bool RequiresDisableDepthStencilCompression() { return bRequiresDisableDepthStencilCompression; }
+
+	static void PreCreateDevice(const FVulkanDevice& InDevice);
 
 	static bool FramePace(FVulkanDevice& Device, void* WindowHandle, VkSwapchainKHR Swapchain, uint32 PresentID, VkPresentInfoKHR& Info);
 
@@ -301,7 +307,9 @@ protected:
 
 	static bool bRequiresDepthStencilFullWrite;
 	static bool bRequiresMergedRenderPassDepthStencilLayout;
+	static bool bRequiresDisableDepthStencilCompression;
 	static bool bRequiresWaitingForFrameCompletionEvent;
+	static bool bSupportsNullPixelShader;
 
 	static FAutoConsoleVariableRef CVarVulkanRequiresWaitingForFrameCompletionEvent;
 };

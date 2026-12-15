@@ -17,7 +17,9 @@ BEGIN_SHADER_PARAMETER_STRUCT(FRasterParameters,)
 	SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<uint>,			OutDepthBuffer)
 	SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2DArray<uint>,	OutDepthBufferArray)
 	SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<UlongType>,	OutVisBuffer64)
+	SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<uint>,			OutVisIdBuffer32)
 	SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<UlongType>,	OutDbgBuffer64)
+	SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<uint>,			OutDbgIdBuffer32)
 	SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<uint>,			OutDbgBuffer32)
 END_SHADER_PARAMETER_STRUCT()
 
@@ -67,7 +69,9 @@ struct FRasterContext
 
 	FRDGTextureRef		DepthBuffer;
 	FRDGTextureRef		VisBuffer64;
+	FRDGTextureRef		VisIdBuffer32;
 	FRDGTextureRef		DbgBuffer64;
+	FRDGTextureRef		DbgIdBuffer32;
 	FRDGTextureRef		DbgBuffer32;
 
 	TRDGUniformBufferRef<FAVBOITExtinctionPassUniformParameters> ExtinctionPassUniformBuffer = nullptr;
@@ -77,6 +81,8 @@ struct FRasterContext
 	bool				bCustomPass : 1;
 	bool				bEnableAssemblyMeta : 1;
 	bool 				bAllowTessellation : 1;
+	bool				bAtomics32 : 1;
+	bool				bClearedTarget : 1;
 };
 
 struct FRasterResults

@@ -646,7 +646,8 @@ namespace VulkanRHI
 
 inline bool UseVulkanDescriptorCache()
 {
-	// Descriptor cache path for WriteAccelerationStructure() is not implemented, so disable if RT is enabled
+	// FVulkanDescriptorSetCache is single-threaded (no mutex on CachedPools/SetsCache) and omits
+	// WriteAccelerationStructure(), so keep it restricted to ES3_1 where parallel RHI & RT are inactive.
 	return GMaxRHIFeatureLevel <= ERHIFeatureLevel::ES3_1;
 }
 

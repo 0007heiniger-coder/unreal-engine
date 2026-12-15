@@ -152,6 +152,8 @@ public:
 #endif
 
 	virtual FRHICalcTextureSizeResult RHICalcTexturePlatformSize(FRHITextureDesc const& Desc, uint32 FirstMipIndex) final override;
+	FRHICalcTextureSizeResult CalcTransientTexturePlatformSize(FRHITextureDesc const& Desc);
+	static bool IsMetalShaderConverterAvailable();
 	virtual uint64 RHIGetMinimumAlignmentForBufferBackedSRV(EPixelFormat Format) final override;
 	virtual void RHIGetTextureMemoryStats(FTextureMemoryStats& OutStats) final override;
 	virtual bool RHIGetTextureMemoryVisualizeData(FColor* TextureData,int32 SizeX,int32 SizeY,int32 Pitch,int32 PixelSize) final override;
@@ -246,6 +248,7 @@ public:
 	virtual void 				RHIRunOnQueue(TFunction<void(MTL::CommandQueue*)>&& CodeToRun, bool bWaitForSubmission) final override;
 	
 	virtual FTextureRHIRef		RHICreateTexture2DFromCVMetalTexture(EPixelFormat Format, ETextureCreateFlags TexCreateFlags, const FClearValueBinding& ClearValueBinding, CVMetalTextureRef Resource) final override;
+	virtual IRHITransientResourceAllocator* RHICreateTransientResourceAllocator() final override;
 	
 	template <typename ...Args>
 	void DeferredDelete(Args&&... InArgs)
@@ -306,7 +309,7 @@ private:
 	TArray<FMetalDeferredDeleteObject> ObjectsToDelete;
 
 #if METAL_USE_METAL_SHADER_CONVERTER
-    struct IRCompiler* CompilerInstance;
+    struct IRCompiler* CompilerInstance = nullptr;
 #endif
 	
 	friend class FMetalThread;
@@ -317,6 +320,7 @@ private:
 
 	FDelegateHandle MemoryTrimDelegateHandle;
 	std::atomic<bool> bPendingDrainUnusedPools{false};
+	TUniquePtr<class FMetalTransientHeapCache> TransientHeapCache;
 };
 
 ENUM_CLASS_FLAGS(FMetalDynamicRHI::EQueueStatus);

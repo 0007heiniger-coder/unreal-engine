@@ -29,7 +29,8 @@ public:
 	explicit FMetalTransitionData(ERHIPipeline                         InSrcPipelines,
 								  ERHIPipeline                         InDstPipelines,
 								  ERHITransitionCreateFlags            InCreateFlags,
-								  TArrayView<const FRHITransitionInfo> InInfos);
+								  TArrayView<const FRHITransitionInfo> InInfos,
+								  TArrayView<const FRHITransientAliasingInfo> InAliasingInfos = {});
 
 	// The default destructor is sufficient.
 	~FMetalTransitionData() = default;
@@ -49,7 +50,8 @@ private:
 	ERHIPipeline              SrcPipelines   = ERHIPipeline::Num;
 	ERHIPipeline              DstPipelines   = ERHIPipeline::Num;
 	ERHITransitionCreateFlags CreateFlags    = ERHITransitionCreateFlags::None;
-	bool                      bCrossPipeline = false;
-	FMetalTransitionInfoArray Infos          = {};
+	bool                      bCrossPipeline   = false;
+	bool                      bHasAliasingInfo = false;
+	FMetalTransitionInfoArray Infos            = {};
 	TRefCountPtr<FMetalFence> Fence          = nullptr;
 };

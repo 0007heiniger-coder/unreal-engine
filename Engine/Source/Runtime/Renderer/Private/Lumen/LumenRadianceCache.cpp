@@ -976,16 +976,17 @@ public:
 		return DoesPlatformSupportLumenGI(Parameters.Platform);
 	}
 
-	static uint32 GetGroupSize()
+	static uint32 GetGroupSize(EShaderPlatform Platform)
 	{
-		// Group size affects sorting window, the larger the group the more coherency can be extracted
-		return 1024;
+		// Group size affects sorting window, the larger the group the more coherency can be extracted.
+		// Clamp to 256 on Android to stay within mobile maxComputeWorkGroupInvocations limits (e.g. 512 on Mali-G78/G710).
+		return IsAndroidPlatform(Platform) ? 256 : 1024;
 	}
 
 	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
 	{
 		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
-		OutEnvironment.SetDefine(TEXT("SORT_TILES_THREADGROUP_SIZE"), GetGroupSize());
+		OutEnvironment.SetDefine(TEXT("SORT_TILES_THREADGROUP_SIZE"), GetGroupSize(Parameters.Platform));
 	}
 };
 
@@ -2606,7 +2607,7 @@ void UpdateRadianceCaches(
 					PassParameters->RWTraceProbesIndirectArgs = GraphBuilder.CreateUAV(FRDGBufferUAVDesc(TraceProbesIndirectArgs[RadianceCacheIndex], PF_R32_UINT));
 					PassParameters->RWSortProbeTraceTilesIndirectArgs = GraphBuilder.CreateUAV(FRDGBufferUAVDesc(SortProbeTraceTilesIndirectArgs[RadianceCacheIndex], PF_R32_UINT));
 					PassParameters->ProbeTraceTileAllocator = GraphBuilder.CreateSRV(FRDGBufferSRVDesc(ProbeTraceTileAllocator[RadianceCacheIndex], PF_R32_UINT));
-					PassParameters->SortTraceTilesGroupSize = FSortProbeTraceTilesCS::GetGroupSize();
+					PassParameters->SortTraceTilesGroupSize = FSortProbeTraceTilesCS::GetGroupSize(View.GetShaderPlatform());
 					auto ComputeShader = View.ShaderMap->GetShader<FSetupTraceFromProbesCS>(0);
 
 					const FIntVector GroupSize = FIntVector(1);

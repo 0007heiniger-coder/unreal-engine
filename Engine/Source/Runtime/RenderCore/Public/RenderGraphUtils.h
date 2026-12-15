@@ -48,6 +48,9 @@ class FShaderParametersMetadata;
 // Callback to modify pass parameters just prior to dispatch, used for indirect dispatches where the group count callback cannot be used for this purpose.
 using FRDGDispatchLateParamCallback = TFunction<void()>;
 
+/** Immediately releases unreferenced buffers in GRenderGraphResourcePool (for critical/background memory pressure). */
+RENDERCORE_API void RDGFreeUnusedBufferPoolResources();
+
 /** Returns whether the resource was produced by a prior pass. */
 inline bool HasBeenProduced(FRDGViewableResource* Resource)
 {

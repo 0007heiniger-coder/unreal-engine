@@ -382,10 +382,22 @@ class FBuildCardsUpdateListCS : public FGlobalShader
 	END_SHADER_PARAMETER_STRUCT()
 
 	class FSurfaceCacheFeedback : SHADER_PERMUTATION_BOOL("SURFACE_CACHE_FEEDBACK");
-	using FPermutationDomain = TShaderPermutationDomain<FSurfaceCacheFeedback>;
+	class FWaveOps : SHADER_PERMUTATION_BOOL("LUMEN_WAVE_OPS");
+	using FPermutationDomain = TShaderPermutationDomain<FSurfaceCacheFeedback, FWaveOps>;
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
+		FPermutationDomain PermutationVector(Parameters.PermutationId);
+		if (PermutationVector.Get<FWaveOps>() && !RHISupportsWaveOperations(Parameters.Platform))
+		{
+			return false;
+		}
+		if (!PermutationVector.Get<FWaveOps>()
+			&& FDataDrivenShaderPlatformInfo::GetSupportsWaveOperations(Parameters.Platform) == ERHIFeatureSupport::RuntimeGuaranteed
+			&& !IsAndroidPlatform(Parameters.Platform))
+		{
+			return false;
+		}
 		return DoesPlatformSupportLumenGI(Parameters.Platform);
 	}
 
@@ -395,6 +407,12 @@ class FBuildCardsUpdateListCS : public FGlobalShader
 		OutEnvironment.SetDefine(TEXT("THREADGROUP_SIZE"), GetGroupSize());
 		OutEnvironment.SetDefine(TEXT("USE_LUMEN_CARD_DATA_BUFFER"), 1);
 		OutEnvironment.SetDefine(TEXT("USE_RW_LUMEN_CARD_PAGE_DATA_BUFFER"), 1);
+
+		FPermutationDomain PermutationVector(Parameters.PermutationId);
+		if (PermutationVector.Get<FWaveOps>())
+		{
+			OutEnvironment.CompilerFlags.Add(CFLAG_WaveOperations);
+		}
 	}
 
 	static int32 GetGroupSize()
@@ -710,6 +728,10 @@ void Lumen::BuildCardUpdateContext(
 
 		FBuildCardsUpdateListCS::FPermutationDomain PermutationVector;
 		PermutationVector.Set<FBuildCardsUpdateListCS::FSurfaceCacheFeedback>(bUseFeedback);
+		const bool bUseCardsWaveOps =
+			(FDataDrivenShaderPlatformInfo::GetSupportsWaveOperations(Views[0].GetShaderPlatform()) == ERHIFeatureSupport::RuntimeGuaranteed && !IsAndroidPlatform(Views[0].GetShaderPlatform()))
+			|| Lumen::UseWaveOps(Views[0].GetShaderPlatform());
+		PermutationVector.Set<FBuildCardsUpdateListCS::FWaveOps>(bUseCardsWaveOps);
 		auto ComputeShader = Views[0].ShaderMap->GetShader<FBuildCardsUpdateListCS>(PermutationVector);
 
 		const FIntVector GroupSize(FMath::DivideAndRoundUp<int32>(LumenSceneData.GetNumCardPages(), FBuildCardsUpdateListCS::GetGroupSize()), 1, 1);

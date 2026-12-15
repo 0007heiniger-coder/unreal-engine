@@ -32,6 +32,12 @@ bool FAndroidTargetPlatformSettings::GetIsDistanceField() const
 		}
 		
 		GetConfigSystem()->GetBool(TEXT("/Script/Engine.RendererSettings"), TEXT("r.DistanceFields"), bDistanceField.GetValue(), GEngineIni);
+
+		// If we support Mobile Vulkan SM5 (Lumen SWRT / deferred), force distance fields on
+		if (SupportsVulkanSM5())
+		{
+			bDistanceField.GetValue() = true;
+		}
 #endif
 	}
 	return bDistanceField.GetValue();

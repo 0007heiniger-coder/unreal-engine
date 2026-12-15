@@ -26,6 +26,7 @@
 #include "RenderUtils.h"
 #if PLATFORM_IOS
 #include "IOS/IOSAppDelegate.h"
+#include <dlfcn.h>
 #elif PLATFORM_MAC
 #include "Mac/MacApplication.h"
 #include "Mac/MacGPUDescriptor.h"
@@ -45,6 +46,7 @@
 #include "MetalBindlessDescriptors.h"
 #include "DataDrivenShaderPlatformInfo.h"
 #include "MetalResourceCollection.h"
+#include "MetalTransientResourceAllocator.h"
 #include "RHICore.h"
  
 #if METAL_RHI_RAYTRACING
@@ -56,6 +58,18 @@ DEFINE_LOG_CATEGORY(LogMetal)
 bool GIsMetalInitialized = false;
 
 FMetalBufferFormat GMetalBufferFormats[PF_MAX];
+
+static TAutoConsoleVariable<int32> CVarMetalEnableTransientResourceAllocator(
+	TEXT("r.Metal.EnableTransientResourceAllocator"),
+	0,
+	TEXT("Enable Metal placement-heap RDG transient texture allocator for cross-pass memory aliasing on iOS/macOS."),
+	ECVF_ReadOnly);
+
+static TAutoConsoleVariable<int32> CVarIOSAllowSM6FallbackToSM5(
+	TEXT("r.Metal.IOS.AllowSM6FallbackToSM5"),
+	1,
+	TEXT("When an iOS project targets SM6 and SM5, allow devices that cannot run SM6 (e.g. Apple7/Apple8) to fall back to SM5 instead of skipping directly to ES3.1."),
+	ECVF_ReadOnly);
 
 static TAutoConsoleVariable<int32> CVarUseIOSRHIThread(
 													TEXT("r.Metal.IOSRHIThread"),
@@ -256,17 +270,18 @@ FMetalDynamicRHI::FMetalDynamicRHI(ERHIFeatureLevel::Type RequestedFeatureLevel)
 	
 	bool bSupportsSM6 = false;
 	bool bSupportsBindless = false;
+	const bool bHasMetalShaderConverter = IsMetalShaderConverterAvailable();
 	
 	// Only MacOS 15.0+ can use SM6 with MSC
 	if (@available(macOS 15.0, iOS 18.0, *))
 	{
 		// A M2+ Mac Apple GPU is required for SM6 Apple8, on iOS we need Apple9 or above
 #if PLATFORM_MAC
-		bSupportsSM6 = MTLDevice->supportsFamily(MTL::GPUFamilyApple8);
+		bSupportsSM6 = bHasMetalShaderConverter && MTLDevice->supportsFamily(MTL::GPUFamilyApple8);
 #else
-		bSupportsSM6 = MTLDevice->supportsFamily(MTL::GPUFamilyApple9);
+		bSupportsSM6 = bHasMetalShaderConverter && MTLDevice->supportsFamily(MTL::GPUFamilyApple9);
 #endif
-		bSupportsBindless = MTLDevice->supportsFamily(MTL::GPUFamilyApple7); 
+		bSupportsBindless = bHasMetalShaderConverter && MTLDevice->supportsFamily(MTL::GPUFamilyApple7); 
 	}
 	
 #if PLATFORM_IOS
@@ -318,8 +333,10 @@ FMetalDynamicRHI::FMetalDynamicRHI(ERHIFeatureLevel::Type RequestedFeatureLevel)
 	GConfig->GetBool(IOSSettingsSection, TEXT("bSupportsMetalMobileSM6"), bProjectSupportsMetalMobileSM6, GEngineIni);
 	GConfig->GetBool(IOSSettingsSection, TEXT("bSupportsMetal"),          bProjectSupportsMetal,          GEngineIni);
 
+	const bool bSupportsApple7SM5 = MTLDevice && MTLDevice->supportsFamily(MTL::GPUFamilyApple7);
 	const bool bRequestedSM6 = (RequestedFeatureLevel == ERHIFeatureLevel::SM6) || (!bRequestedFeatureLevel && FParse::Param(FCommandLine::Get(), TEXT("metalmobilesm6")));
-	const bool bRequestedSM5 = (RequestedFeatureLevel == ERHIFeatureLevel::SM5) || (!bRequestedFeatureLevel && FParse::Param(FCommandLine::Get(), TEXT("metalmobilesm5")));
+	const bool bRequestedSM5 = (RequestedFeatureLevel == ERHIFeatureLevel::SM5) || (!bRequestedFeatureLevel && FParse::Param(FCommandLine::Get(), TEXT("metalmobilesm5")))
+		|| (bRequestedSM6 && !bSupportsSM6 && bSupportsApple7SM5 && CVarIOSAllowSM6FallbackToSM5.GetValueOnAnyThread() != 0);
 	const bool bForceES3_1   = FParse::Param(FCommandLine::Get(), TEXT("es31"));
 
 	// Resolve the concrete shader platform for each feature level on this compile target.
@@ -343,8 +360,9 @@ FMetalDynamicRHI::FMetalDynamicRHI(ERHIFeatureLevel::Type RequestedFeatureLevel)
 		ValidateTargetedRHIFeatureLevelExists(SM6Platform);
 		GMaxRHIShaderPlatform = SM6Platform;
 		GMaxRHIFeatureLevel   = ERHIFeatureLevel::SM6;
+		GRHIGlobals.SupportsNative16BitOps = true;
 	}
-	else if (SM5Platform != SP_NumPlatforms && bProjectSupportsMetalMobileSM5 && bRequestedSM5 && !bForceES3_1
+	else if (SM5Platform != SP_NumPlatforms && bProjectSupportsMetalMobileSM5 && bRequestedSM5 && !bForceES3_1 && bSupportsApple7SM5
 		&& (UE::RHICore::GetBindlessConfigurationOnStartup(SM5Platform) == ERHIBindlessConfiguration::Disabled || bSupportsBindless))
 	{
 		ValidateTargetedRHIFeatureLevelExists(SM5Platform);
@@ -636,8 +654,7 @@ FMetalDynamicRHI::FMetalDynamicRHI(ERHIFeatureLevel::Type RequestedFeatureLevel)
 	// https://developer.apple.com/documentation/metal/mtlcomputepipelinedescriptor/2966560-maxtotalthreadsperthreadgroup?language=objc
 	GMaxWorkGroupInvocations = 512;
 #else
-	//@todo investigate gpufam4
-	GMaxComputeSharedMemory = 1 << 14;
+	GMaxComputeSharedMemory = FMath::Min<uint32>(32768u, static_cast<uint32>(MTLDevice->maxThreadgroupMemoryLength()));
 #if PLATFORM_TVOS
 	GRHISupportsBaseVertexIndex = false;
 	GRHISupportsFirstInstance = false; // Supported on macOS & iOS but not tvOS.
@@ -667,8 +684,8 @@ FMetalDynamicRHI::FMetalDynamicRHI(ERHIFeatureLevel::Type RequestedFeatureLevel)
 	// https://developer.apple.com/documentation/metal/mtlcomputepipelinedescriptor/2966560-maxtotalthreadsperthreadgroup?language=objc
 	GMaxWorkGroupInvocations = MTLDevice->supportsFeatureSet(MTL::FeatureSet_iOS_GPUFamily4_v1) ? 512 : 256;
 #endif
-	GMaxTextureDimensions = 8192;
-	GMaxCubeTextureDimensions = 8192;
+	GMaxTextureDimensions = MTLDevice->supportsFamily(MTL::GPUFamilyApple3) ? 16384 : 8192;
+	GMaxCubeTextureDimensions = GMaxTextureDimensions;
 	GMaxTextureArrayLayers = 2048;
 	GMaxShadowDepthBufferSizeX = GMaxTextureDimensions;
 	GMaxShadowDepthBufferSizeY = GMaxTextureDimensions;
@@ -1112,7 +1129,7 @@ FMetalDynamicRHI::FMetalDynamicRHI(ERHIFeatureLevel::Type RequestedFeatureLevel)
 #endif
 
 #if METAL_RHI_RAYTRACING
-	if(Device->SupportsFeature(EMetalFeaturesRayTracing))
+	if(Device->SupportsFeature(EMetalFeaturesRayTracing) && Device->GetRayTracingPipelineCache() != nullptr)
 	{
 		if (!FParse::Param(FCommandLine::Get(), TEXT("noraytracing")))
 		{
@@ -1153,7 +1170,7 @@ FMetalDynamicRHI::FMetalDynamicRHI(ERHIFeatureLevel::Type RequestedFeatureLevel)
 	GIsMetalInitialized = true;
 
 #if METAL_USE_METAL_SHADER_CONVERTER
-	CompilerInstance = IRCompilerCreate();
+	CompilerInstance = IsMetalShaderConverterAvailable() ? IRCompilerCreate() : nullptr;
 #endif
 
 #if PLATFORM_SUPPORTS_BINDLESS_RENDERING
@@ -1171,7 +1188,7 @@ FMetalDynamicRHI::~FMetalDynamicRHI()
 
 	if (MemoryTrimDelegateHandle.IsValid())
 	{
-		FCoreDelegates::GetMemoryTrimDelegate().Remove(MemoryTrimDelegateHandle);
+		FCoreDelegates::ApplicationShouldUnloadResourcesDelegate.Remove(MemoryTrimDelegateHandle);
 		MemoryTrimDelegateHandle.Reset();
 	}
 	
@@ -1183,9 +1200,31 @@ FMetalDynamicRHI::~FMetalDynamicRHI()
 
 	// Ask all initialized FRenderResources to release their RHI resources.
 	FRenderResource::ReleaseRHIForAllResources();	
+	TransientHeapCache.Reset();
 	
 #if METAL_USE_METAL_SHADER_CONVERTER
-    IRCompilerDestroy(CompilerInstance);
+	if (CompilerInstance != nullptr && IsMetalShaderConverterAvailable())
+	{
+		IRCompilerDestroy(CompilerInstance);
+		CompilerInstance = nullptr;
+	}
+#endif
+}
+
+bool FMetalDynamicRHI::IsMetalShaderConverterAvailable()
+{
+#if METAL_USE_METAL_SHADER_CONVERTER
+#if PLATFORM_IOS
+	static const bool bAvailable =
+		(dlsym(RTLD_DEFAULT, "IRCompilerCreate") != nullptr)
+		&& (dlsym(RTLD_DEFAULT, "IRCompilerDestroy") != nullptr)
+		&& (dlsym(RTLD_DEFAULT, "IRRootSignatureCreateFromDescriptor") != nullptr);
+	return bAvailable;
+#else
+	return true;
+#endif
+#else
+	return false;
 #endif
 }
 
@@ -1195,6 +1234,51 @@ FDynamicRHI::FRHICalcTextureSizeResult FMetalDynamicRHI::RHICalcTexturePlatformS
 	Result.Size = Desc.CalcMemorySizeEstimate(FirstMipIndex);
 	Result.Align = 0;
 	return Result;
+}
+
+FDynamicRHI::FRHICalcTextureSizeResult FMetalDynamicRHI::CalcTransientTexturePlatformSize(FRHITextureDesc const& Desc)
+{
+	FDynamicRHI::FRHICalcTextureSizeResult Result;
+	const bool bRequiresBufferBacking = EnumHasAnyFlags(Desc.Flags, TexCreate_NoTiling)
+		|| (!IsMetalBindlessEnabled() && EnumHasAnyFlags(Desc.Flags, TexCreate_AtomicCompatible | ETextureCreateFlags::Atomic64Compatible));
+	if (Device
+		&& Device->GetDevice()
+		&& Desc.IsValid()
+		&& Desc.Format != PF_Unknown
+		&& GPixelFormats[Desc.Format].Supported
+		&& Desc.NumSamples == 1
+		&& !bRequiresBufferBacking
+		&& !EnumHasAnyFlags(Desc.Flags, TexCreate_Memoryless | TexCreate_CPUReadback | TexCreate_Presentable))
+	{
+		MTL_SCOPED_AUTORELEASE_POOL;
+		FRHITextureCreateDesc FullDesc(Desc, ERHIAccess::Unknown, TEXT("CalcTransientSize"));
+		FMetalTextureCreateDesc MetalDesc(*Device, FullDesc);
+		if (MetalDesc.Desc && MetalDesc.MTLFormat != MTL::PixelFormatInvalid)
+		{
+			MetalDesc.Desc->setStorageMode(MTL::StorageModePrivate);
+			MetalDesc.Desc->setCpuCacheMode(MTL::CPUCacheModeDefaultCache);
+			MetalDesc.Desc->setHazardTrackingMode(MTL::HazardTrackingModeTracked);
+			const MTL::SizeAndAlign SizeAndAlign = Device->GetDevice()->heapTextureSizeAndAlign(MetalDesc.Desc.get());
+			if (SizeAndAlign.size > 0)
+			{
+				Result.Size = SizeAndAlign.size;
+				Result.Align = SizeAndAlign.align;
+				return Result;
+			}
+		}
+	}
+	Result.Size = Desc.CalcMemorySizeEstimate(0);
+	Result.Align = 0;
+	return Result;
+}
+
+IRHITransientResourceAllocator* FMetalDynamicRHI::RHICreateTransientResourceAllocator()
+{
+	if (TransientHeapCache)
+	{
+		return new FMetalTransientResourceAllocator(*TransientHeapCache);
+	}
+	return nullptr;
 }
 
 uint64 FMetalDynamicRHI::RHIGetMinimumAlignmentForBufferBackedSRV(EPixelFormat Format)
@@ -1207,7 +1291,16 @@ void FMetalDynamicRHI::Init()
 	FRenderResource::InitPreRHIResources();
 	GIsRHIInitialized = true;
 
-	MemoryTrimDelegateHandle = FCoreDelegates::GetMemoryTrimDelegate().AddLambda([this]()
+	// Eagerly create the Metal transient placement heap cache on SM5+ (avoiding 32 MiB minimum heap overhead on ES3.1
+	// and eliminating render-thread lazy init vs RHI-thread GarbageCollect races).
+	const bool bSupportsPlacementHeaps = Device && (Device->SupportsFeature(EMetalFeaturesHeaps) || (Device->GetDevice() && Device->GetDevice()->supportsFamily(MTL::GPUFamilyApple5)));
+	if (GMaxRHIFeatureLevel >= ERHIFeatureLevel::SM5 && CVarMetalEnableTransientResourceAllocator.GetValueOnAnyThread() != 0 && bSupportsPlacementHeaps)
+	{
+		TransientHeapCache.Reset(FMetalTransientHeapCache::Create(*Device));
+	}
+
+	// Subscribe to the pressure-gated unload delegate instead of GetMemoryTrimDelegate() (which fires on every GC purge).
+	MemoryTrimDelegateHandle = FCoreDelegates::ApplicationShouldUnloadResourcesDelegate.AddLambda([this]()
 	{
 		bPendingDrainUnusedPools.store(true, std::memory_order_release);
 	});
@@ -1233,6 +1326,10 @@ void FMetalDynamicRHI::RHIEndFrame(const FRHIEndFrameArgs& Args)
 	// increment the internal frame counter
 	Device->IncrementFrameRHIThread();
     Device->GarbageCollect();
+	if (TransientHeapCache)
+	{
+		TransientHeapCache->GarbageCollect();
+	}
 
 	// Close the previous frame's timing and start a new one
 	auto Lambda = [this, OldTiming = MoveTemp(CurrentTimingPerQueue)]()

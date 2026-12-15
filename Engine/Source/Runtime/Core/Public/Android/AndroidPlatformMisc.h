@@ -238,6 +238,11 @@ public:
 	static CORE_API FString GetVulkanVersion();
 	static CORE_API FString GetVKQualityRecommendation();
 	static CORE_API FString GetVulkanDeviceNameString();
+	static CORE_API bool HasVulkanScalarBlockLayout();
+	static CORE_API bool HasVulkanInt64Atomics();
+	static CORE_API bool HasVulkanImageInt64Atomics();
+	static CORE_API uint32 GetVulkanSubgroupMinSize();
+	static CORE_API bool IsVulkanSM5Capable();
 
 	static CORE_API bool IsExternalMemoryAndroidHardwareBufferExtensionLoaded();
 	typedef TFunction<void(void* NewNativeHandle)> ReInitWindowCallbackType;

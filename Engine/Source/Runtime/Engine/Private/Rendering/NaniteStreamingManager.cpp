@@ -71,6 +71,14 @@ static FAutoConsoleVariableRef CVarNaniteStreamingNumInitialRootPages(
 	ECVF_RenderThreadSafe | ECVF_ReadOnly
 );
 
+static int32 GNaniteStreamingInitialPoolSize = 0;
+static FAutoConsoleVariableRef CVarNaniteStreamingInitialPoolSize(
+	TEXT("r.Nanite.Streaming.InitialStreamingPoolSize"),
+	GNaniteStreamingInitialPoolSize,
+	TEXT("When > 0 and less than r.Nanite.Streaming.StreamingPoolSize, starts the Nanite streaming pool at this size (in MB) and doubles on demand up to StreamingPoolSize before quality scaling activates (0 = allocate StreamingPoolSize upfront)."),
+	ECVF_RenderThreadSafe
+);
+
 static int32 GNaniteStreamingDynamicallyGrowAllocations = 1;
 static FAutoConsoleVariableRef CVarNaniteStreamingDynamicallyGrowAllocations(
 	TEXT("r.Nanite.Streaming.DynamicallyGrowAllocations"),
@@ -690,13 +698,32 @@ void FStreamingManager::UpdatePageConfiguration()
 	// Leave some room for root pages to grow into. If it ends up not being enough, it will still crash like before.
 	const uint32 RootPageReserveInMB = FMath::Min(256u, MaxPoolSizeInMB / 2u);
 	const uint32 RequestedPoolSizeInMB = (uint32)FMath::Max(GNaniteStreamingPoolSize, 0);
-	const uint32 StreamingPoolSizeInMB = FMath::Min(RequestedPoolSizeInMB, MaxPoolSizeInMB - RootPageReserveInMB);
+	const uint32 MaxAllowedPoolSizeInMB = FMath::Min(RequestedPoolSizeInMB, MaxPoolSizeInMB - RootPageReserveInMB);
 
-	if (StreamingPoolSizeInMB != RequestedPoolSizeInMB && GNaniteStreamingPoolSize != PrevStreamingPoolSize)
+	uint32 StreamingPoolSizeInMB = MaxAllowedPoolSizeInMB;
+	if (GNaniteStreamingInitialPoolSize > 0 && GNaniteStreamingPoolResize != 0 && MaxAllowedPoolSizeInMB > 0)
+	{
+		const uint32 InitialPoolMB = FMath::Clamp((uint32)GNaniteStreamingInitialPoolSize, 16u, MaxAllowedPoolSizeInMB);
+		if (DynamicStreamingPoolSizeInMB == 0)
+		{
+			DynamicStreamingPoolSizeInMB = InitialPoolMB;
+		}
+		else
+		{
+			DynamicStreamingPoolSizeInMB = FMath::Clamp(DynamicStreamingPoolSizeInMB, InitialPoolMB, MaxAllowedPoolSizeInMB);
+		}
+		StreamingPoolSizeInMB = DynamicStreamingPoolSizeInMB;
+	}
+	else
+	{
+		DynamicStreamingPoolSizeInMB = 0;
+	}
+
+	if (MaxAllowedPoolSizeInMB != RequestedPoolSizeInMB && GNaniteStreamingPoolSize != PrevStreamingPoolSize)
 	{
 		UE_LOG(LogNaniteStreaming, Warning, TEXT("r.Nanite.Streaming.StreamingPoolSize clamped from %dMB to %dMB. "
 			"Graphics hardware max buffer size: %dMB. The remainder is reserved for root pages."),
-			GNaniteStreamingPoolSize, StreamingPoolSizeInMB, MaxPoolSizeInMB);
+			GNaniteStreamingPoolSize, MaxAllowedPoolSizeInMB, MaxPoolSizeInMB);
 	}
 	PrevStreamingPoolSize = GNaniteStreamingPoolSize;
 
@@ -2634,6 +2661,7 @@ void FStreamingManager::InstallReadyPages( uint32 NumReadyOrSkippedPages )
 FRDGBuffer* FStreamingManager::ResizePoolAllocationIfNeeded(FRDGBuilder& GraphBuilder)
 {
 	const uint32 OldMaxStreamingPages = MaxStreamingPages;
+	const uint32 OldAllocatedRootPages = StatNumAllocatedRootPages;
 
 	ClusterPageData.Allocator.Consolidate();
 	const uint32 NumRootPages = (uint32)ClusterPageData.Allocator.GetMaxSize();
@@ -2763,7 +2791,8 @@ FRDGBuffer* FStreamingManager::ResizePoolAllocationIfNeeded(FRDGBuilder& GraphBu
 			ResourcesPendingRootClasInstallation.Reset();
 		}
 		
-		const uint32 RootPagesDataSize = NumRootPages * NANITE_ROOT_PAGE_GPU_SIZE;
+		const uint32 RootPagesToCopy = FMath::Min(NumRootPages, OldAllocatedRootPages);
+		const uint32 RootPagesDataSize = RootPagesToCopy * NANITE_ROOT_PAGE_GPU_SIZE;
 		if (bReservedResource)
 		{
 			// Reserved resource path: Move root pages without using temporary memory and commit/decommit physical pages as needed.
@@ -2771,14 +2800,20 @@ FRDGBuffer* FStreamingManager::ResizePoolAllocationIfNeeded(FRDGBuilder& GraphBu
 			{
 				// Smaller allocation: Move root pages down then resize
 				ClusterPageDataBuffer = GraphBuilder.RegisterExternalBuffer(ClusterPageData.DataBuffer);
-				AddPass_Memmove(GraphBuilder, GraphBuilder.CreateUAV(ClusterPageDataBuffer), MaxStreamingPages * NANITE_STREAMING_PAGE_GPU_SIZE, OldMaxStreamingPages * NANITE_STREAMING_PAGE_GPU_SIZE, RootPagesDataSize);				
+				if (RootPagesDataSize > 0)
+				{
+					AddPass_Memmove(GraphBuilder, GraphBuilder.CreateUAV(ClusterPageDataBuffer), MaxStreamingPages * NANITE_STREAMING_PAGE_GPU_SIZE, OldMaxStreamingPages * NANITE_STREAMING_PAGE_GPU_SIZE, RootPagesDataSize);
+				}
 				ClusterPageDataBuffer = ResizeByteAddressBufferIfNeededWithCurrentLLMTag(GraphBuilder, ClusterPageData.DataBuffer, AllocatedPagesSize, TEXT("Nanite.StreamingManager.ClusterPageData"));
 			}
 			else if (MaxStreamingPages > OldMaxStreamingPages)
 			{
 				// Larger allocation: Resize then move allocation
 				ClusterPageDataBuffer = ResizeByteAddressBufferIfNeededWithCurrentLLMTag(GraphBuilder, ClusterPageData.DataBuffer, AllocatedPagesSize, TEXT("Nanite.StreamingManager.ClusterPageData"));
-				AddPass_Memmove(GraphBuilder, GraphBuilder.CreateUAV(ClusterPageDataBuffer), MaxStreamingPages * NANITE_STREAMING_PAGE_GPU_SIZE, OldMaxStreamingPages * NANITE_STREAMING_PAGE_GPU_SIZE, RootPagesDataSize);
+				if (RootPagesDataSize > 0)
+				{
+					AddPass_Memmove(GraphBuilder, GraphBuilder.CreateUAV(ClusterPageDataBuffer), MaxStreamingPages * NANITE_STREAMING_PAGE_GPU_SIZE, OldMaxStreamingPages * NANITE_STREAMING_PAGE_GPU_SIZE, RootPagesDataSize);
+				}
 			}
 		}
 		else
@@ -2792,7 +2827,10 @@ FRDGBuffer* FStreamingManager::ResizePoolAllocationIfNeeded(FRDGBuilder& GraphBu
 
 			FRDGBuffer* OldClusterPageDataBuffer = GraphBuilder.RegisterExternalBuffer(ClusterPageData.DataBuffer);
 			ClusterPageDataBuffer = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateByteAddressDesc(AllocatedPagesSize), TEXT("Nanite.StreamingManager.ClusterPageData"));
-			AddCopyBufferPass(GraphBuilder, ClusterPageDataBuffer, MaxStreamingPages * NANITE_STREAMING_PAGE_GPU_SIZE, OldClusterPageDataBuffer, OldMaxStreamingPages * NANITE_STREAMING_PAGE_GPU_SIZE, RootPagesDataSize);
+			if (RootPagesDataSize > 0)
+			{
+				AddCopyBufferPass(GraphBuilder, ClusterPageDataBuffer, MaxStreamingPages * NANITE_STREAMING_PAGE_GPU_SIZE, OldClusterPageDataBuffer, OldMaxStreamingPages * NANITE_STREAMING_PAGE_GPU_SIZE, RootPagesDataSize);
+			}
 			ClusterPageData.DataBuffer = GraphBuilder.ConvertToExternalBuffer(ClusterPageDataBuffer);
 		}
 		
@@ -3753,12 +3791,32 @@ void FStreamingManager::SelectHighestPriorityPagesAndUpdateLRU(uint32 MaxSelecte
 
 	StatStreamingPoolPercentage = MaxStreamingPages ? NumUniqueRequests / float(MaxStreamingPages) * 100.0f : 0.0f;
 
+	// Dynamically double the Nanite streaming pool before quality scaling kicks in (100% visual parity)
+	bool bCanGrowStreamingPool = false;
+	if (GNaniteStreamingInitialPoolSize > 0 && GNaniteStreamingPoolResize != 0 && DynamicStreamingPoolSizeInMB > 0)
+	{
+		const uint32 MaxPoolSizeInMB = GetMaxPagePoolSizeInMB();
+		const uint32 LiveRootPages = FMath::Max<uint32>(StatNumAllocatedRootPages, (uint32)ClusterPageData.Allocator.GetMaxSize());
+		const uint32 LiveRootPagesInMB = (uint32)FMath::DivideAndRoundUp(uint64(LiveRootPages) << NANITE_ROOT_PAGE_GPU_SIZE_BITS, 1048576ull);
+		const uint32 RootPageReserveInMB = FMath::Max(FMath::Min(256u, MaxPoolSizeInMB / 2u), LiveRootPagesInMB);
+		const uint32 RemainingPoolSizeInMB = (MaxPoolSizeInMB > RootPageReserveInMB) ? (MaxPoolSizeInMB - RootPageReserveInMB) : 0u;
+		const uint32 MaxAllowedPoolSizeInMB = FMath::Min((uint32)FMath::Max(GNaniteStreamingPoolSize, 0), RemainingPoolSizeInMB);
+		bCanGrowStreamingPool = (DynamicStreamingPoolSizeInMB < MaxAllowedPoolSizeInMB);
+		if (bCanGrowStreamingPool && StatStreamingPoolPercentage >= 60.0f)
+		{
+			const uint32 GrownPoolMB = FMath::Min(DynamicStreamingPoolSizeInMB * 2u, MaxAllowedPoolSizeInMB);
+			UE_LOG(LogNaniteStreaming, Display, TEXT("Growing Nanite streaming pool dynamically from %uMB to %uMB (cap=%uMB, load=%.1f%%)"),
+				DynamicStreamingPoolSizeInMB, GrownPoolMB, MaxAllowedPoolSizeInMB, StatStreamingPoolPercentage);
+			DynamicStreamingPoolSizeInMB = GrownPoolMB;
+		}
+	}
+
 	FQualityScalingSettings QualityScaleSettings;
 	QualityScaleSettings.LowThresholdPercentage = GNaniteStreamingQualityScaleMinPoolPercentage;
 	QualityScaleSettings.HighThresholdPercentage = GNaniteStreamingQualityScaleMaxPoolPercentage;
 	QualityScaleSettings.MinScale = FMath::Clamp(GNaniteStreamingQualityScaleMinQuality, 0.1f, 1.0f);
 
-	QualityScaleFactor = QualityScalingManager->Update(StatStreamingPoolPercentage, QualityScaleSettings);
+	QualityScaleFactor = QualityScalingManager->Update(bCanGrowStreamingPool ? 0.0f : StatStreamingPoolPercentage, QualityScaleSettings);
 
 	{
 		SCOPE_CYCLE_COUNTER(STAT_NaniteStreaming_Heapify);

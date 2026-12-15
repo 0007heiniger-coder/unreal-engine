@@ -1546,7 +1546,17 @@ void FMetalCompileShaderMSC::DoCompileMetalShader(
 		IRCompilerSetStageInGenerationMode(CompilerInstance, IRStageInCodeGenerationModeUseSeparateStageInFunction);
 		IRCompilerSetCompatibilityFlags(CompilerInstance, (IRCompatibilityFlags)(IRCompatibilityFlagBoundsCheck | IRCompatibilityFlagPositionInvariance | IRCompatibilityFlagSampleNanToZero | IRCompatibilityFlagTexWriteRoundingRTZ));
 		IRCompilerSetMinimumGPUFamily(CompilerInstance, IRGPUFamilyMetal3);
-		IRCompilerSetMinimumDeploymentTarget(CompilerInstance, IROperatingSystem_macOS, "15.0.0");
+		if (FMetalCompilerToolchain::Get()->IsMobile((EShaderPlatform)Input.Target.Platform))
+		{
+			// METAL_SM6_IOS requires Metal 3.2 (iOS 18.0) for globally coherent texture atomics (e.g. TSR DilateVelocityCS),
+			// matching the runtime @available(iOS 18.0, *) gate in MetalRHI.cpp.
+			const char* IOSDeploymentTarget = ((EShaderPlatform)Input.Target.Platform == SP_METAL_SM6_IOS) ? "18.0.0" : "17.0.0";
+			IRCompilerSetMinimumDeploymentTarget(CompilerInstance, IROperatingSystem_iOS, IOSDeploymentTarget);
+		}
+		else
+		{
+			IRCompilerSetMinimumDeploymentTarget(CompilerInstance, IROperatingSystem_macOS, "15.0.0");
+		}
 		
 #if PLATFORM_SUPPORTS_GEOMETRY_SHADERS
 		IRCompilerEnableGeometryAndTessellationEmulation(CompilerInstance, Input.Environment.CompilerFlags.Contains(CFLAG_VertexToGeometryShader));

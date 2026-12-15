@@ -5,6 +5,9 @@
 
 #include "../Common.ush"
 #include "/Engine/Shared/NaniteDefinitions.h"
+#if PLATFORM_NANITE_VISBUFFER_ATOMICS32
+#include "/Engine/Public/RootConstants.ush"
+#endif
 #if VIRTUAL_TEXTURE_TARGET
 #include "../VirtualShadowMaps/VirtualShadowMapPageAccessCommon.ush"
 #endif
@@ -12,10 +15,23 @@
 RWTexture2D<uint>		OutDepthBuffer;
 RWTexture2DArray<uint>	OutDepthBufferArray;
 RWTexture2D<UlongType>	OutVisBuffer64;
+#if PLATFORM_NANITE_VISBUFFER_ATOMICS32
+RWTexture2D<uint>		OutVisIdBuffer32;
+#endif
 
 #if VISUALIZE
 RWTexture2D<UlongType>	OutDbgBuffer64;
 RWTexture2D<uint>		OutDbgBuffer32;
+#if PLATFORM_NANITE_VISBUFFER_ATOMICS32
+RWTexture2D<uint>		OutDbgIdBuffer32;
+#endif
+#endif
+
+#if PLATFORM_NANITE_VISBUFFER_ATOMICS32
+bool IsNaniteAtomics32IdPass()
+{
+	return GetRootConstant1() == NANITE_ATOMICS32_PHASE_ID;
+}
 #endif
 
 void WritePixel(
@@ -30,6 +46,29 @@ void WritePixel(
 #elif COMPILER_SUPPORTS_UINT64_IMAGE_ATOMICS
 	const UlongType Pixel = PackUlongType(uint2(PixelValue, DepthInt));
 	ImageInterlockedMaxUInt64(OutBuffer, PixelPos, Pixel);
+#elif PLATFORM_NANITE_VISBUFFER_ATOMICS32
+	const uint Phase = GetRootConstant1();
+	if (Phase == NANITE_ATOMICS32_PHASE_DEPTH_FIRST)
+	{
+		InterlockedMax(OutDepthBuffer[PixelPos], DepthInt);
+	}
+	else if (Phase == NANITE_ATOMICS32_PHASE_DEPTH_OVERLAY)
+	{
+		uint PrevDepth;
+		InterlockedMax(OutDepthBuffer[PixelPos], DepthInt, PrevDepth);
+		if (DepthInt > PrevDepth)
+		{
+			uint UnusedPrevId;
+			InterlockedExchange(OutVisIdBuffer32[PixelPos], 0u, UnusedPrevId);
+		}
+	}
+	else
+	{
+		if (OutDepthBuffer[PixelPos] == DepthInt)
+		{
+			InterlockedMax(OutVisIdBuffer32[PixelPos], PixelValue);
+		}
+	}
 #else
 	#error UNKNOWN_ATOMIC_PLATFORM
 #endif
@@ -59,6 +98,14 @@ struct FVisBufferPixel
 		return OutDepthBuffer[ Position ] < DepthInt;
 #elif COMPILER_SUPPORTS_UINT64_IMAGE_ATOMICS
 		return UnpackUlongType( OutVisBuffer64[ Position ] ).y < DepthInt;
+#elif PLATFORM_NANITE_VISBUFFER_ATOMICS32
+		if (IsNaniteAtomics32IdPass())
+		{
+			return OutDepthBuffer[ Position ] <= DepthInt;
+		}
+		uint CurDepth;
+		InterlockedOr( OutDepthBuffer[ Position ], 0u, CurDepth );
+		return CurDepth < DepthInt;
 #else
 		#error UNKNOWN_ATOMIC_PLATFORM
 		return false;
@@ -68,6 +115,12 @@ struct FVisBufferPixel
 	void WriteOverdraw()
 	{
 	#if VISUALIZE
+		#if PLATFORM_NANITE_VISBUFFER_ATOMICS32 && !DEPTH_ONLY && !VIRTUAL_TEXTURE_TARGET
+		if (IsNaniteAtomics32IdPass())
+		{
+			return;
+		}
+		#endif
 		#if VIRTUAL_TEXTURE_TARGET
 		// For VSM output we store this in an extra array item of the page pool
 		InterlockedAdd(OutDepthBufferArray[uint3(PhysicalPosition.xy, 2)], VisualizeValues.y);
@@ -86,6 +139,36 @@ struct FVisBufferPixel
 
 #if VIRTUAL_TEXTURE_TARGET
 		InterlockedMax( OutDepthBufferArray[ PhysicalPosition ], DepthInt );
+#elif PLATFORM_NANITE_VISBUFFER_ATOMICS32 && !DEPTH_ONLY
+		const uint Phase = GetRootConstant1();
+		if (Phase == NANITE_ATOMICS32_PHASE_DEPTH_FIRST)
+		{
+			InterlockedMax( OutDepthBuffer[ Position ], DepthInt );
+		}
+		else if (Phase == NANITE_ATOMICS32_PHASE_DEPTH_OVERLAY)
+		{
+			uint PrevDepth;
+			InterlockedMax( OutDepthBuffer[ Position ], DepthInt, PrevDepth );
+			if (DepthInt > PrevDepth)
+			{
+				uint UnusedPrevId;
+				InterlockedExchange( OutVisIdBuffer32[ Position ], 0u, UnusedPrevId );
+			#if VISUALIZE
+				uint UnusedPrevDbgId;
+				InterlockedExchange( OutDbgIdBuffer32[ Position ], 0u, UnusedPrevDbgId );
+			#endif
+			}
+		}
+		else
+		{
+			if (OutDepthBuffer[ Position ] == DepthInt)
+			{
+				InterlockedMax( OutVisIdBuffer32[ Position ], Value );
+			#if VISUALIZE
+				InterlockedMax( OutDbgIdBuffer32[ Position ], VisualizeValues.x );
+			#endif
+			}
+		}
 #else
 		WritePixel( OutVisBuffer64, Value, Position, DepthInt );
 

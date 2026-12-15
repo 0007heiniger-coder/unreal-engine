@@ -154,6 +154,13 @@ static TAutoConsoleVariable<int32> CVarVSMReservedResource(
 	ECVF_RenderThreadSafe
 );
 
+static TAutoConsoleVariable<int32> CVarVSMInitialPhysicalPages(
+	TEXT("r.Shadow.Virtual.InitialPhysicalPages"),
+	0,
+	TEXT("When > 0 and less than r.Shadow.Virtual.MaxPhysicalPages, starts the VSM physical page pool at this page count and dynamically doubles on demand up to MaxPhysicalPages before applying resolution bias (0 = allocate MaxPhysicalPages upfront)."),
+	ECVF_RenderThreadSafe
+);
+
 TAutoConsoleVariable<float> CVarVSMDynamicResolutionMaxLodBias(
 	TEXT("r.Shadow.Virtual.DynamicRes.MaxResolutionLodBias"),
 	2.0f,
@@ -683,10 +690,34 @@ void FVirtualShadowMapArrayCacheManager::InitExtension(FScene& InScene)
 			// Goes negative on underflow
 			int32 LastFreePhysicalPages = Message.Read<int32>(0);
 			const float LastGlobalResolutionLodBias = FMath::AsFloat(Message.Read<uint32>(0U));
+			const uint32 FeedbackMaxPhysicalPages = Message.Read<uint32>(MaxPhysicalPages);
+
+			// Ignore stale readbacks emitted before the latest physical page pool resize so they cannot
+			// trigger cascaded pool doublings, false resolution LOD bias, or false overflow warnings.
+			if (FeedbackMaxPhysicalPages != MaxPhysicalPages)
+			{
+				return;
+			}
 		
 			CSV_CUSTOM_STAT(VSM, FreePages, LastFreePhysicalPages, ECsvCustomStatOp::Set);
 
+			// Grow physical page pool on demand before applying any resolution LOD bias (100% visual parity).
+			// Wait for the resized pool to take effect and drain stale in-flight GPU feedback frames (8-frame cooldown)
+			// so queued readbacks from the smaller pool do not trigger cascaded doublings.
+			const uint32 CurrentFrameNumber = Scene.GetFrameNumberRenderThread();
+			const bool bCanGrowPhysicalPool = (DynamicMaxPhysicalPages > 0) && (DynamicMaxPhysicalPages < RequestedMaxPhysicalPagesCap);
+			const bool bPoolSettled = (DynamicMaxPhysicalPages == (int32)MaxPhysicalPages) && (CurrentFrameNumber >= LastDynamicPoolGrowthFrame + 8);
+			if (bCanGrowPhysicalPool && bPoolSettled && LastFreePhysicalPages < FMath::Max<int32>(16, (int32)MaxPhysicalPages / 8))
+			{
+				const int32 NewDynamicPages = FMath::Min(DynamicMaxPhysicalPages * 2, RequestedMaxPhysicalPagesCap);
+				UE_LOGF(LogRenderer, Display, "Growing Shadow.Virtual.PhysicalPagePool dynamically from %d to %d pages (cap=%d, free=%d, frame=%u)",
+					DynamicMaxPhysicalPages, NewDynamicPages, RequestedMaxPhysicalPagesCap, LastFreePhysicalPages, CurrentFrameNumber);
+				DynamicMaxPhysicalPages = NewDynamicPages;
+				LastDynamicPoolGrowthFrame = CurrentFrameNumber;
+			}
+
 			// Dynamic resolution
+			if (!bCanGrowPhysicalPool)
 			{
 				// Could be cvars if needed, but not clearly something that needs to be tweaked currently
 				// NOTE: Should react more quickly when reducing resolution than when increasing again
@@ -724,7 +755,7 @@ void FVirtualShadowMapArrayCacheManager::InitExtension(FScene& InScene)
 			}
 
 #if !UE_BUILD_SHIPPING
-			if (LastFreePhysicalPages < 0)
+			if (LastFreePhysicalPages < 0 && !bCanGrowPhysicalPool)
 			{
 				uint32 PagePoolOverflowTypeIndex = (uint32)FMath::Log2((double)VSM_STAT_OVERFLOW_FLAG_PAGE_POOL);
 				LastOverflowTimes[PagePoolOverflowTypeIndex] = float(FPlatformTime::Seconds() - GStartTime);
@@ -1144,6 +1175,29 @@ void FVirtualShadowMapArrayCacheManager::SetPhysicalPoolSize(FRDGBuilder& GraphB
 	}
 }
 
+int32 FVirtualShadowMapArrayCacheManager::GetDynamicMaxPhysicalPages(int32 CapMaxPhysicalPages, int32 MinPhysicalPages, uint32 PhysicalPagesX)
+{
+	RequestedMaxPhysicalPagesCap = CapMaxPhysicalPages;
+	const int32 InitialPages = CVarVSMInitialPhysicalPages.GetValueOnRenderThread();
+	if (InitialPages <= 0 || InitialPages >= CapMaxPhysicalPages)
+	{
+		DynamicMaxPhysicalPages = 0;
+		return CapMaxPhysicalPages;
+	}
+
+	if (DynamicMaxPhysicalPages <= 0)
+	{
+		const uint32 InitialRows = FMath::DivideAndRoundUp((uint32)FMath::Clamp(InitialPages, MinPhysicalPages, CapMaxPhysicalPages), PhysicalPagesX);
+		DynamicMaxPhysicalPages = FMath::Clamp((int32)(InitialRows * PhysicalPagesX), MinPhysicalPages, CapMaxPhysicalPages);
+	}
+	else
+	{
+		DynamicMaxPhysicalPages = FMath::Clamp(DynamicMaxPhysicalPages, MinPhysicalPages, CapMaxPhysicalPages);
+	}
+
+	return DynamicMaxPhysicalPages;
+}
+
 void FVirtualShadowMapArrayCacheManager::FreePhysicalPool(FRDGBuilder& GraphBuilder)
 {
 	if (PhysicalPagePool)
@@ -1192,6 +1246,18 @@ void FVirtualShadowMapArrayCacheManager::Invalidate(FRDGBuilder& GraphBuilder)
 {
 	PrevBuffers = FVirtualShadowMapArrayFrameData();
 	//UE_LOGF(LogRenderer, Display, "Virtual shadow map cache invalidated.");
+}
+
+void FVirtualShadowMapArrayCacheManager::ReleasePhysicalPoolsOnMemoryPressure()
+{
+	const bool bHadPools = PhysicalPagePool.IsValid() || PhysicalPageMetaData.IsValid() || HZBPhysicalPagePoolArray.IsValid();
+	if (bHadPools)
+	{
+		PhysicalPagePool = nullptr;
+		PhysicalPageMetaData = nullptr;
+		HZBPhysicalPagePoolArray = nullptr;
+		PrevBuffers = FVirtualShadowMapArrayFrameData();
+	}
 }
 
 bool FVirtualShadowMapArrayCacheManager::IsCacheEnabled()

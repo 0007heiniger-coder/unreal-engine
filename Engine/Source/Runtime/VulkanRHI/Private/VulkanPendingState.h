@@ -55,7 +55,7 @@ public:
 		}
 	}
 
-	void PrepareForDispatch(FVulkanCommandListContext& Context);
+	bool PrepareForDispatch(FVulkanCommandListContext& Context);
 
 	inline const FVulkanComputeShader* GetCurrentShader() const
 	{

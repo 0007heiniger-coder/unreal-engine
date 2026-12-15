@@ -1321,6 +1321,8 @@ private:
 
 	// Virtual surface cache page table
 	FIntPoint PhysicalAtlasSize = FIntPoint(0, 0);
+	int32 DynamicAtlasSizeInPages = 0;
+	bool bNeedsAtlasGrowth = false;
 	ESurfaceCacheCompression PhysicalAtlasCompression;
 	FLumenSurfaceCacheAllocator SurfaceCacheAllocator;
 

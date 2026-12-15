@@ -73,10 +73,16 @@ FGraphicsPipelineStateRHIRef FMetalDynamicRHI::RHICreateGraphicsPipelineState(co
 				struct FThreadLocalIRCompiler
 				{
 					IRCompiler* Compiler = nullptr;
-					FThreadLocalIRCompiler() { Compiler = IRCompilerCreate(); }
+					FThreadLocalIRCompiler()
+					{
+						if (FMetalDynamicRHI::IsMetalShaderConverterAvailable())
+						{
+							Compiler = IRCompilerCreate();
+						}
+					}
 					~FThreadLocalIRCompiler()
 					{
-						if (Compiler != nullptr)
+						if (Compiler != nullptr && FMetalDynamicRHI::IsMetalShaderConverterAvailable())
 						{
 							IRCompilerDestroy(Compiler);
 							Compiler = nullptr;
@@ -188,7 +194,7 @@ void FMetalDynamicRHI::RHIUnlockStagingBuffer(FRHIStagingBuffer* StagingBuffer)
 void FMetalDynamicRHI::RHICreateTransition(FRHITransition* Transition, const FRHITransitionCreateInfo& CreateInfo)
 {
 	// Construct the data in-place on the transition instance
-	new (Transition->GetPrivateData<FMetalTransitionData>()) FMetalTransitionData(CreateInfo.SrcPipelines, CreateInfo.DstPipelines, CreateInfo.Flags, CreateInfo.TransitionInfos);
+	new (Transition->GetPrivateData<FMetalTransitionData>()) FMetalTransitionData(CreateInfo.SrcPipelines, CreateInfo.DstPipelines, CreateInfo.Flags, CreateInfo.TransitionInfos, CreateInfo.AliasingInfos);
 }
 
 void FMetalDynamicRHI::RHIReleaseTransition(FRHITransition* Transition)

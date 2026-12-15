@@ -1,0 +1,25 @@
+{
+	"FileVersion": 3,
+	"EngineAssociation": "",
+	"Category": "",
+	"Description": "UE 5.9 Mobile Parity Benchmark (Nanite + Lumen + VSM on SM5/SM6 Mobile & Desktop)",
+	"Modules": [
+		{
+			"Name": "MobileParityBench",
+			"Type": "Runtime",
+			"LoadingPhase": "Default",
+			"AdditionalDependencies": [
+				"Engine"
+			]
+		},
+		{
+			"Name": "MobileParityBenchEditor",
+			"Type": "Editor",
+			"LoadingPhase": "Default",
+			"AdditionalDependencies": [
+				"Engine",
+				"UnrealEd"
+			]
+		}
+	]
+}

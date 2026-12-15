@@ -315,11 +315,13 @@ void EmitDepthTargets(
 	const bool bEmitVelocity = VelocityBuffer != nullptr;
 	const bool bClearVelocity = bEmitVelocity && !HasBeenProduced(VelocityBuffer);
 
+	const bool bUseComputeDepthExport = UseComputeDepthExport();
+	const ETextureCreateFlags ShadingMaskFlags = TexCreate_RenderTargetable | TexCreate_ShaderResource | (bUseComputeDepthExport ? TexCreate_UAV : TexCreate_None);
 	FRDGTextureDesc ShadingMaskDesc = FRDGTextureDesc::Create2D(
 		SceneTexturesExtent,
 		PF_R32_UINT,
 		FClearValueBinding::Transparent,
-		TexCreate_RenderTargetable | TexCreate_ShaderResource | TexCreate_UAV);
+		ShadingMaskFlags);
 
 	RasterResults.ShadingMask = GraphBuilder.CreateTexture(ShadingMaskDesc, TEXT("Nanite.ShadingMask"));
 
@@ -328,7 +330,7 @@ void EmitDepthTargets(
 
 	const FIntRect ViewRect = bDrawSceneViewsInOneNanitePass ? View.GetFamilyViewRect() : View.ViewRect;
 
-	if (UseComputeDepthExport())
+	if (bUseComputeDepthExport)
 	{
 		// NOTE: We intentionally skip calling AddClearRenderTargetPass on the ShadingMask here, since we will explicitly
 		// write all pixels during the export depth pass below
@@ -395,9 +397,18 @@ void EmitDepthTargets(
 	}
 	else
 	{
-		// Can't use ERenderTargetLoadAction::EClear to clear here because it needs to be the same for all render targets.
-		AddClearRenderTargetPass(GraphBuilder, RasterResults.ShadingMask);
-		if (bClearVelocity)
+		// Fuse ShadingMask (and Velocity when unproduced) clears into the EmitSceneDepth render pass on single-view full-extent
+		// passes to eliminate separate TBDR clear + store + reload round-trips.
+		const bool bFullExtentView = (ViewRect.Min == FIntPoint::ZeroValue) && (ViewRect.Max == SceneTexturesExtent);
+		const bool bSupportsPerAttachmentClear = IsVulkanPlatform(ShaderPlatform) || IsMetalPlatform(ShaderPlatform);
+		const bool bCanFuseShadingMaskClear = bFullExtentView && (!bEmitVelocity || bClearVelocity || bSupportsPerAttachmentClear);
+		const bool bCanFuseVelocityClear = bFullExtentView && bClearVelocity && bCanFuseShadingMaskClear;
+
+		if (!bCanFuseShadingMaskClear)
+		{
+			AddClearRenderTargetPass(GraphBuilder, RasterResults.ShadingMask);
+		}
+		if (bClearVelocity && !bCanFuseVelocityClear)
 		{
 			AddClearRenderTargetPass(GraphBuilder, VelocityBuffer);
 		}
@@ -426,8 +437,8 @@ void EmitDepthTargets(
 			PassParameters->HierarchyBuffer					= Nanite::GStreamingManager.GetHierarchySRV(GraphBuilder);
 			PassParameters->MeshPassIndex					= ENaniteMeshPass::BasePass;
 			PassParameters->RegularMaterialRasterBinCount	= Scene.NaniteRasterPipelines[ENaniteMeshPass::BasePass].GetRegularBinCount();
-			PassParameters->RenderTargets[0]				= FRenderTargetBinding(RasterResults.ShadingMask, ERenderTargetLoadAction::ELoad);
-			PassParameters->RenderTargets[1]				= bEmitVelocity ? FRenderTargetBinding(VelocityBuffer, ERenderTargetLoadAction::ELoad) : FRenderTargetBinding();
+			PassParameters->RenderTargets[0]				= FRenderTargetBinding(RasterResults.ShadingMask, bCanFuseShadingMaskClear ? ERenderTargetLoadAction::EClear : ERenderTargetLoadAction::ELoad);
+			PassParameters->RenderTargets[1]				= bEmitVelocity ? FRenderTargetBinding(VelocityBuffer, bCanFuseVelocityClear ? ERenderTargetLoadAction::EClear : ERenderTargetLoadAction::ELoad) : FRenderTargetBinding();
 			PassParameters->RenderTargets.DepthStencil		= FDepthStencilBinding(SceneDepth, ERenderTargetLoadAction::ELoad, FExclusiveDepthStencil::DepthWrite_StencilWrite);
 
 			FPixelShaderUtils::AddFullscreenPass(

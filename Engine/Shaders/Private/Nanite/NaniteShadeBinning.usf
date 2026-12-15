@@ -618,6 +618,7 @@ struct FScatterQuadsTask
 		const uint BlockThreadIndex = WaveLaneIndex & 3u;
 		const uint BlockFirstThread = WaveLaneIndex & 28u;
 
+#if VARIABLE_SHADING_RATE
 		BRANCH
 		if(bWaveQuadVRS && WaveActiveAnyTrue(ShadingRate != D3D12_SHADING_RATE_1X1))
 		{
@@ -654,6 +655,7 @@ struct FScatterQuadsTask
 				OutputWriteMask = (OutputWriteMask & 0x0505u) | ((OutputWriteMask << 3) & 0x5050u);
 			}
 		}
+#endif
 
 		const bool bWriteQuad		= (OutputWriteMask != 0u);
 		const bool bWriteFullTile	= (bFullTile && bWriteQuad);

@@ -391,6 +391,27 @@ FVulkanRenderTargetLayout::FVulkanRenderTargetLayout(FVulkanDevice& InDevice, co
 		CurrDesc.storeOp = RenderTargetStoreActionToVulkan(GetStoreAction(GetDepthActions(RPInfo.DepthStencilRenderTarget.Action)));
 		CurrDesc.stencilStoreOp = RenderTargetStoreActionToVulkan(GetStoreAction(GetStencilActions(RPInfo.DepthStencilRenderTarget.Action)));
 
+		// On TBDR GPUs, avoid full-resolution Depth/Stencil tile writeback when the pass only reads depth or stencil.
+		if (InDevice.GetOptionalExtensions().HasEXTLoadStoreOpNone &&
+			!FVulkanPlatform::RequiresDepthStencilFullWrite() &&
+			!FVulkanPlatform::RequiresMergedDepthStencilLayout() &&
+			RPInfo.DepthStencilRenderTarget.ResolveTarget == nullptr &&
+			RPInfo.SubpassHint != ESubpassHint::CustomResolveSubpass)
+		{
+			if (!RPInfo.DepthStencilRenderTarget.ExclusiveDepthStencil.IsDepthWrite() &&
+				CurrDesc.loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR &&
+				CurrDesc.storeOp == VK_ATTACHMENT_STORE_OP_STORE)
+			{
+				CurrDesc.storeOp = VK_ATTACHMENT_STORE_OP_NONE;
+			}
+			if (!RPInfo.DepthStencilRenderTarget.ExclusiveDepthStencil.IsStencilWrite() &&
+				CurrDesc.stencilLoadOp != VK_ATTACHMENT_LOAD_OP_CLEAR &&
+				CurrDesc.stencilStoreOp == VK_ATTACHMENT_STORE_OP_STORE)
+			{
+				CurrDesc.stencilStoreOp = VK_ATTACHMENT_STORE_OP_NONE;
+			}
+		}
+
 		if (EnumHasAnyFlags(TextureDesc.Flags, TexCreate_Memoryless))
 		{
 			ensure(CurrDesc.storeOp == VK_ATTACHMENT_STORE_OP_DONT_CARE);
@@ -420,6 +441,7 @@ FVulkanRenderTargetLayout::FVulkanRenderTargetLayout(FVulkanDevice& InDevice, co
 			// Unused image aspects with a LoadOp but undefined layout should just remain untouched
 			if (!RPInfo.DepthStencilRenderTarget.ExclusiveDepthStencil.IsUsingDepth() &&
 				InDevice.GetOptionalExtensions().HasEXTLoadStoreOpNone &&
+				!FVulkanPlatform::RequiresMergedDepthStencilLayout() &&
 				(CurrDesc.loadOp == VK_ATTACHMENT_LOAD_OP_LOAD))
 			{
 				CurrDesc.loadOp = VK_ATTACHMENT_LOAD_OP_NONE_KHR;
@@ -433,6 +455,7 @@ FVulkanRenderTargetLayout::FVulkanRenderTargetLayout(FVulkanDevice& InDevice, co
 			// Unused image aspects with a LoadOp but undefined layout should just remain untouched
 			if (!RPInfo.DepthStencilRenderTarget.ExclusiveDepthStencil.IsUsingStencil() &&
 				InDevice.GetOptionalExtensions().HasEXTLoadStoreOpNone &&
+				!FVulkanPlatform::RequiresMergedDepthStencilLayout() &&
 				(CurrDesc.stencilLoadOp == VK_ATTACHMENT_LOAD_OP_LOAD))
 			{
 				CurrDesc.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_NONE_KHR;

@@ -336,13 +336,18 @@ FVulkanPendingComputeState::~FVulkanPendingComputeState()
 	}
 }
 
-void FVulkanPendingComputeState::PrepareForDispatch(FVulkanCommandListContext& Context)
+bool FVulkanPendingComputeState::PrepareForDispatch(FVulkanCommandListContext& Context)
 {
 #if VULKAN_ENABLE_AGGRESSIVE_STATS
 	SCOPE_CYCLE_COUNTER(STAT_VulkanDispatchCallPrepareTime);
 #endif
 
 	check(CurrentState);
+	if (!Device.SupportsShaderObjects() && (!CurrentPipeline || CurrentPipeline->GetHandle() == VK_NULL_HANDLE))
+	{
+		UE_LOGF(LogVulkanRHI, Error, "Skipping compute dispatch due to null VkPipeline handle.");
+		return false;
+	}
 
 	const uint8 UniformBlockConsumer = (uint8)FVulkanCommandListContext::EUniformBlockConsumer::Dispatch;
 	if (Context.bUniformBlockOffsetsDirty[UniformBlockConsumer])
@@ -371,6 +376,8 @@ void FVulkanPendingComputeState::PrepareForDispatch(FVulkanCommandListContext& C
 			CurrentState->BindDescriptorSets(Context.GetCommandBuffer().GetHandle());
 		}
 	}
+
+	return true;
 }
 
 FVulkanPendingGfxState::~FVulkanPendingGfxState()

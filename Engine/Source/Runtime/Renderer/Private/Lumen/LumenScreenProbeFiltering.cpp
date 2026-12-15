@@ -166,6 +166,12 @@ class FScreenProbeCompositeTracesWithScatterCS : public FGlobalShader
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
+		FPermutationDomain PermutationVector(Parameters.PermutationId);
+		if (IsAndroidPlatform(Parameters.Platform) && PermutationVector.Get<FThreadGroupSize>() > 16)
+		{
+			// 32x32=1024 invocations exceeds Mali-G78/G710 maxComputeWorkGroupInvocations (512).
+			return false;
+		}
 		return DoesPlatformSupportLumenGI(Parameters.Platform);
 	}
 
@@ -462,7 +468,12 @@ void FilterScreenProbes(
 	FRDGTextureRef ScreenProbeExtraAO = GraphBuilder.CreateTexture(ScreenProbeHitDistanceDesc, TEXT("Lumen.ScreenProbeGather.ScreenProbeExtraAO"));
 
 	{
-		const uint32 CompositeScatterThreadGroupSize = FScreenProbeCompositeTracesWithScatterCS::GetThreadGroupSize(FMath::Max(ScreenProbeParameters.ScreenProbeGatherOctahedronResolution, ScreenProbeParameters.ScreenProbeTracingOctahedronResolution));
+		uint32 CompositeScatterThreadGroupSize = FScreenProbeCompositeTracesWithScatterCS::GetThreadGroupSize(FMath::Max(ScreenProbeParameters.ScreenProbeGatherOctahedronResolution, ScreenProbeParameters.ScreenProbeTracingOctahedronResolution));
+		if (IsAndroidPlatform(View.GetShaderPlatform()) && CompositeScatterThreadGroupSize > 16)
+		{
+			// 32x32=1024 exceeds Mali's 512-invocation limit; LumenScreenProbeFiltering.usf loops in 16x16 strides.
+			CompositeScatterThreadGroupSize = 16;
+		}
 		ensureMsgf(CompositeScatterThreadGroupSize != MAX_uint32, TEXT("Missing permutation for FScreenProbeCompositeTracesWithScatterCS"));
 		FScreenProbeCompositeTracesWithScatterCS::FParameters* PassParameters = GraphBuilder.AllocParameters<FScreenProbeCompositeTracesWithScatterCS::FParameters>();
 		PassParameters->RWScreenProbeRadiance = GraphBuilder.CreateUAV(FRDGTextureUAVDesc(ScreenProbeRadiance));

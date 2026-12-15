@@ -203,7 +203,15 @@ EPixelFormat Lumen::GetDirectLightingAtlasFormat()
 
 EPixelFormat Lumen::GetIndirectLightingAtlasFormat()
 {
-	return Lumen::GetLightingDataFormat();
+	const EPixelFormat Format = Lumen::GetLightingDataFormat();
+	// LumenRadiosity temporal accumulation performs typed UAV RMW on RWRadiosityAtlas;
+	// promote ONLY the indirect lighting atlas to PF_FloatRGBA when PF_FloatR11G11B10 lacks TypedUAVLoad
+	// (avoids doubling VRAM across all ~15 other Lumen lighting textures on Metal/iOS).
+	if (Format == PF_FloatR11G11B10 && !UE::PixelFormat::HasCapabilities(Format, EPixelFormatCapabilities::UAV | EPixelFormatCapabilities::TypedUAVLoad))
+	{
+		return PF_FloatRGBA;
+	}
+	return Format;
 }
 
 class FLumenGatheredLight
@@ -755,13 +763,25 @@ class FLumenDirectLightingShadowMaskFromLightAttenuationCS : public FGlobalShade
 	class FLightType : SHADER_PERMUTATION_ENUM_CLASS("LIGHT_TYPE", ELumenLightType);
 	class FCloudTransmittance : SHADER_PERMUTATION_BOOL("USE_CLOUD_TRANSMITTANCE");
 	class FLightFunctionAtlas : SHADER_PERMUTATION_BOOL("USE_LIGHT_FUNCTION_ATLAS");
-	using FPermutationDomain = TShaderPermutationDomain<FThreadGroupSize32, FCompactShadowTraces, FLightType, FCloudTransmittance, FLightFunctionAtlas>;
+	class FWaveOps : SHADER_PERMUTATION_BOOL("LUMEN_WAVE_OPS");
+	using FPermutationDomain = TShaderPermutationDomain<FThreadGroupSize32, FCompactShadowTraces, FLightType, FCloudTransmittance, FLightFunctionAtlas, FWaveOps>;
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
 		FPermutationDomain PermutationVector(Parameters.PermutationId);
 
 		if (PermutationVector.Get<FCloudTransmittance>() && PermutationVector.Get<FLightType>() != ELumenLightType::Directional)
+		{
+			return false;
+		}
+
+		if (PermutationVector.Get<FWaveOps>() && !RHISupportsWaveOperations(Parameters.Platform))
+		{
+			return false;
+		}
+		if (!PermutationVector.Get<FWaveOps>()
+			&& FDataDrivenShaderPlatformInfo::GetSupportsWaveOperations(Parameters.Platform) == ERHIFeatureSupport::RuntimeGuaranteed
+			&& !IsAndroidPlatform(Parameters.Platform))
 		{
 			return false;
 		}
@@ -773,6 +793,11 @@ class FLumenDirectLightingShadowMaskFromLightAttenuationCS : public FGlobalShade
 	{
 		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
 		OutEnvironment.CompilerFlags.Add(CFLAG_Wave32);
+		FPermutationDomain PermutationVector(Parameters.PermutationId);
+		if (PermutationVector.Get<FWaveOps>())
+		{
+			OutEnvironment.CompilerFlags.Add(CFLAG_WaveOperations);
+		}
 		OutEnvironment.SetDefine(TEXT("LIGHT_FUNCTION"), 0);
 		OutEnvironment.SetDefine(TEXT("USE_IES_PROFILE"), 1);
 		OutEnvironment.SetDefine(TEXT("SUBSTRATE_INLINE_SHADING"), 1);
@@ -816,13 +841,25 @@ class FLumenDirectLightingShadowMaskFromLightAttenuationWithLightFunctionCS : pu
 	class FCompactShadowTraces : SHADER_PERMUTATION_BOOL("COMPACT_SHADOW_TRACES");
 	class FLightType : SHADER_PERMUTATION_ENUM_CLASS("LIGHT_TYPE", ELumenLightType);
 	class FCloudTransmittance : SHADER_PERMUTATION_BOOL("USE_CLOUD_TRANSMITTANCE");
-	using FPermutationDomain = TShaderPermutationDomain<FThreadGroupSize32, FCompactShadowTraces, FLightType, FCloudTransmittance>;
+	class FWaveOps : SHADER_PERMUTATION_BOOL("LUMEN_WAVE_OPS");
+	using FPermutationDomain = TShaderPermutationDomain<FThreadGroupSize32, FCompactShadowTraces, FLightType, FCloudTransmittance, FWaveOps>;
 
 	static bool ShouldCompilePermutation(const FMaterialShaderPermutationParameters& Parameters)
 	{
 		FPermutationDomain PermutationVector(Parameters.PermutationId);
 
 		if (PermutationVector.Get<FCloudTransmittance>() && PermutationVector.Get<FLightType>() != ELumenLightType::Directional)
+		{
+			return false;
+		}
+
+		if (PermutationVector.Get<FWaveOps>() && !RHISupportsWaveOperations(Parameters.Platform))
+		{
+			return false;
+		}
+		if (!PermutationVector.Get<FWaveOps>()
+			&& FDataDrivenShaderPlatformInfo::GetSupportsWaveOperations(Parameters.Platform) == ERHIFeatureSupport::RuntimeGuaranteed
+			&& !IsAndroidPlatform(Parameters.Platform))
 		{
 			return false;
 		}
@@ -834,6 +871,11 @@ class FLumenDirectLightingShadowMaskFromLightAttenuationWithLightFunctionCS : pu
 	{
 		FMaterialShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
 		OutEnvironment.CompilerFlags.Add(CFLAG_Wave32);
+		FPermutationDomain PermutationVector(Parameters.PermutationId);
+		if (PermutationVector.Get<FWaveOps>())
+		{
+			OutEnvironment.CompilerFlags.Add(CFLAG_WaveOperations);
+		}
 		OutEnvironment.SetDefine(TEXT("LIGHT_FUNCTION"), 1);
 		OutEnvironment.SetDefine(TEXT("USE_IES_PROFILE"), 1);
 		OutEnvironment.SetDefine(TEXT("SUBSTRATE_INLINE_SHADING"), 1);
@@ -1257,6 +1299,10 @@ static int32 ComputeShadowMaskFromLightAttenuation(
 			PermutationVector.Set<FLumenDirectLightingShadowMaskFromLightAttenuationWithLightFunctionCS::FCompactShadowTraces>(ShadowTraceAllocatorUAV != nullptr);
 			PermutationVector.Set<FLumenDirectLightingShadowMaskFromLightAttenuationWithLightFunctionCS::FLightType>(Light.Type);
 			PermutationVector.Set<FLumenDirectLightingShadowMaskFromLightAttenuationWithLightFunctionCS::FCloudTransmittance>(bUseCloudTransmittance);
+			const bool bUseShadowMaskWaveOps =
+				(FDataDrivenShaderPlatformInfo::GetSupportsWaveOperations(View.GetShaderPlatform()) == ERHIFeatureSupport::RuntimeGuaranteed && !IsAndroidPlatform(View.GetShaderPlatform()))
+				|| (Lumen::UseWaveOps(View.GetShaderPlatform()) && GRHIMinimumWaveSize >= 16);
+			PermutationVector.Set<FLumenDirectLightingShadowMaskFromLightAttenuationWithLightFunctionCS::FWaveOps>(bUseShadowMaskWaveOps);
 
 			const FMaterial& Material = LightFunctionMaterialProxy->GetMaterialWithFallback(Scene->GetFeatureLevel(), LightFunctionMaterialProxy);
 			const FMaterialShaderMap* MaterialShaderMap = Material.GetRenderingThreadShaderMap();
@@ -1299,6 +1345,10 @@ static int32 ComputeShadowMaskFromLightAttenuation(
 			PermutationVector.Set<FLumenDirectLightingShadowMaskFromLightAttenuationCS::FLightType>(Light.Type);
 			PermutationVector.Set<FLumenDirectLightingShadowMaskFromLightAttenuationCS::FCloudTransmittance>(bUseCloudTransmittance);
 			PermutationVector.Set<FLumenDirectLightingShadowMaskFromLightAttenuationCS::FLightFunctionAtlas>(false);
+			const bool bUseShadowMaskWaveOps =
+				(FDataDrivenShaderPlatformInfo::GetSupportsWaveOperations(View.GetShaderPlatform()) == ERHIFeatureSupport::RuntimeGuaranteed && !IsAndroidPlatform(View.GetShaderPlatform()))
+				|| (Lumen::UseWaveOps(View.GetShaderPlatform()) && GRHIMinimumWaveSize >= 16);
+			PermutationVector.Set<FLumenDirectLightingShadowMaskFromLightAttenuationCS::FWaveOps>(bUseShadowMaskWaveOps);
 			TShaderRef<FLumenDirectLightingShadowMaskFromLightAttenuationCS> ComputeShader = View.ShaderMap->GetShader<FLumenDirectLightingShadowMaskFromLightAttenuationCS>(PermutationVector);
 
 			FComputeShaderUtils::AddPass(
@@ -1334,6 +1384,10 @@ static int32 ComputeShadowMaskFromLightAttenuation(
 			PermutationVector.Set<FLumenDirectLightingShadowMaskFromLightAttenuationCS::FLightType>((ELumenLightType)LightTypeIndex);
 			PermutationVector.Set<FLumenDirectLightingShadowMaskFromLightAttenuationCS::FCloudTransmittance>(false);
 			PermutationVector.Set<FLumenDirectLightingShadowMaskFromLightAttenuationCS::FLightFunctionAtlas>(bUseLightFunctionAtlas);
+			const bool bUseShadowMaskWaveOps =
+				(FDataDrivenShaderPlatformInfo::GetSupportsWaveOperations(View.GetShaderPlatform()) == ERHIFeatureSupport::RuntimeGuaranteed && !IsAndroidPlatform(View.GetShaderPlatform()))
+				|| (Lumen::UseWaveOps(View.GetShaderPlatform()) && GRHIMinimumWaveSize >= 16);
+			PermutationVector.Set<FLumenDirectLightingShadowMaskFromLightAttenuationCS::FWaveOps>(bUseShadowMaskWaveOps);
 			TShaderRef<FLumenDirectLightingShadowMaskFromLightAttenuationCS> ComputeShader = View.ShaderMap->GetShader<FLumenDirectLightingShadowMaskFromLightAttenuationCS>(PermutationVector);
 
 			if (LumenSceneDirectLighting::UseLightTilesPerLightType())

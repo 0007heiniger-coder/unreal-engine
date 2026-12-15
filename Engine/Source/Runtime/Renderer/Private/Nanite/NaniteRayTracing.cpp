@@ -371,7 +371,9 @@ namespace Nanite
 
 		static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 		{
-			return IsRayTracingEnabledForProject(Parameters.Platform) && FNaniteGlobalShader::ShouldCompilePermutation(Parameters);
+			return IsRayTracingEnabledForProject(Parameters.Platform)
+				&& !FDataDrivenShaderPlatformInfo::GetSupportsNaniteVisBufferAtomics32(Parameters.Platform)
+				&& FNaniteGlobalShader::ShouldCompilePermutation(Parameters);
 		}
 	};
 

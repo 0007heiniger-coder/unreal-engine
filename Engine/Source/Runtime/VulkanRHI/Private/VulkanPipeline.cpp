@@ -563,14 +563,9 @@ void FVulkanPipelineStateCacheManager::InitAndLoad(const TArray<FString>& CacheF
 	}
 	else
 	{
-		if (!FPipelineFileCacheManager::IsPipelineFileCacheEnabled())
-		{
-			// Load the default PSO cache from disk.
-			// Stores all compute PSOs, and graphics PSOs when the PSOFC and chunked PSO cache are disabled
-			Load(CacheFilenames, GlobalPSOCache);
-
-			//TODO: Since CreateComputePipelineFromShader uses only GlobalPSOCache, PSOFC will always miss CS PSOs
-		}
+		// Always load GlobalPSOCache from disk: Compute PSOs exclusively use GlobalPSOCache even when
+		// PipelineFileCache (PSOFC) is enabled for graphics PSOs.
+		Load(CacheFilenames, GlobalPSOCache);
 
 		OnShaderPipelineCacheOpenedDelegate = FShaderPipelineCache::GetCacheOpenedDelegate().AddRaw(this, &FVulkanPipelineStateCacheManager::OnShaderPipelineCacheOpened);
 		OnShaderPipelineCachePrecompilationCompleteDelegate = FShaderPipelineCache::GetPrecompilationCompleteDelegate().AddRaw(this, &FVulkanPipelineStateCacheManager::OnShaderPipelineCachePrecompilationComplete);
@@ -588,10 +583,8 @@ void FVulkanPipelineStateCacheManager::InitAndLoad(const TArray<FString>& CacheF
 
 void FVulkanPipelineStateCacheManager::Save(const FString& CacheFilename)
 {
-	if (!FPipelineFileCacheManager::IsPipelineFileCacheEnabled())
-	{
-		SavePSOCache(CacheFilename, GlobalPSOCache);
-	}
+	// Always save GlobalPSOCache so compute PSOs (Nanite/Lumen/TSR) persist across launches even with PSOFC enabled.
+	SavePSOCache(CacheFilename, GlobalPSOCache);
 
 	//TODO: Save LRU cache here
 }
@@ -3462,9 +3455,13 @@ void FVulkanComputePipeline::Bind(FVulkanCommandBuffer& CommandBuffer)
 		FVulkanShader* VulkanShader = ResourceCast(GetComputeShader());
 		CommandBuffer.BindComputeShaderObject(VulkanShader);
 	}
-	else
+	else if (Pipeline != VK_NULL_HANDLE)
 	{
 		CommandBuffer.BindPipeline(VK_PIPELINE_BIND_POINT_COMPUTE, Pipeline, UsesBindless());
+	}
+	else
+	{
+		UE_LOGF(LogVulkanRHI, Error, "Skipping Bind of null Vulkan compute pipeline (pipeline creation failed).");
 	}
 }
 

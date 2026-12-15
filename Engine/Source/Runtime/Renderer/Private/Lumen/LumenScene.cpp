@@ -130,6 +130,13 @@ static TAutoConsoleVariable<int32> CVarLumenSceneSurfaceCacheAtlasSize(
 	ECVF_Scalability | ECVF_RenderThreadSafe
 );
 
+static TAutoConsoleVariable<int32> CVarLumenSceneSurfaceCacheInitialAtlasSize(
+	TEXT("r.LumenScene.SurfaceCache.InitialAtlasSize"),
+	0,
+	TEXT("When > 0 and less than r.LumenScene.SurfaceCache.AtlasSize, starts the Lumen surface cache atlas at this size and grows on demand up to AtlasSize before evicting or downscaling cards (0 = allocate full AtlasSize upfront)."),
+	ECVF_RenderThreadSafe
+);
+
 namespace Lumen
 {
 	bool UseFarField(const FSceneViewFamily& ViewFamily)
@@ -842,7 +849,12 @@ void FLumenSceneData::UploadPageTable(FRDGBuilder& GraphBuilder, FRDGScatterUplo
 		}
 
 		// Resize also the CardPageLastUsedBuffers
-		if (CardPageBufferOld != CardPageBuffer)
+		const bool bNeedsLastUsedResize = (CardPageBufferOld != CardPageBuffer)
+			|| !CardPageLastUsedBuffer
+			|| !CardPageHighResLastUsedBuffer
+			|| (CardPageLastUsedBuffer->Desc.NumElements < static_cast<uint32>(NumElements))
+			|| (CardPageHighResLastUsedBuffer->Desc.NumElements < static_cast<uint32>(NumElements));
+		if (bNeedsLastUsedResize)
 		{
 			FRDGBufferRef CardPageLastUsedBufferRDG = GraphBuilder.CreateBuffer(
 				FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), NumElements), TEXT("Lumen.CardPageLastUsedBuffer"));
@@ -855,6 +867,19 @@ void FLumenSceneData::UploadPageTable(FRDGBuilder& GraphBuilder, FRDGScatterUplo
 
 			CardPageLastUsedBuffer = GraphBuilder.ConvertToExternalBuffer(CardPageLastUsedBufferRDG);
 			CardPageHighResLastUsedBuffer = GraphBuilder.ConvertToExternalBuffer(CardPageHighResLastUsedBufferRDG);
+
+			// Refresh FrameTemporaries views registered earlier in BeginGatheringLumenSurfaceCacheFeedback so passes
+			// in this frame (e.g. BuildCardUpdateContext) and end-of-frame extraction use the resized buffers.
+			if (FrameTemporaries.CardPageLastUsedBufferSRV || FrameTemporaries.CardPageLastUsedBufferUAV)
+			{
+				FrameTemporaries.CardPageLastUsedBufferSRV = GraphBuilder.CreateSRV(CardPageLastUsedBufferRDG);
+				FrameTemporaries.CardPageLastUsedBufferUAV = GraphBuilder.CreateUAV(CardPageLastUsedBufferRDG, ERDGUnorderedAccessViewFlags::SkipBarrier);
+			}
+			if (FrameTemporaries.CardPageHighResLastUsedBufferSRV || FrameTemporaries.CardPageHighResLastUsedBufferUAV)
+			{
+				FrameTemporaries.CardPageHighResLastUsedBufferSRV = GraphBuilder.CreateSRV(CardPageHighResLastUsedBufferRDG);
+				FrameTemporaries.CardPageHighResLastUsedBufferUAV = GraphBuilder.CreateUAV(CardPageHighResLastUsedBufferRDG, ERDGUnorderedAccessViewFlags::SkipBarrier);
+			}
 		}
 	}
 }
@@ -1579,16 +1604,48 @@ void FLumenSceneData::RemoveAllMeshCards()
 bool FLumenSceneData::UpdateAtlasSize()
 {
 	const ESurfaceCacheCompression NewCompression = GetSurfaceCacheCompression();
+	const FIntPoint MaxDesiredPages = GetDesiredPhysicalAtlasSizeInPages(SurfaceCacheResolution);
+	FIntPoint TargetPages = MaxDesiredPages;
 
-	if (PhysicalAtlasSize != GetDesiredPhysicalAtlasSize(SurfaceCacheResolution)
+	const int32 InitialAtlasSize = CVarLumenSceneSurfaceCacheInitialAtlasSize.GetValueOnRenderThread();
+	if (InitialAtlasSize > 0)
+	{
+		const int32 InitialPages = FMath::Clamp((int32)FMath::DivideAndRoundUp<uint32>((uint32)InitialAtlasSize, Lumen::PhysicalPageSize), 4, MaxDesiredPages.X);
+		if (DynamicAtlasSizeInPages <= 0)
+		{
+			DynamicAtlasSizeInPages = InitialPages;
+		}
+		else if (bNeedsAtlasGrowth && DynamicAtlasSizeInPages < MaxDesiredPages.X)
+		{
+			const int32 GrownPages = FMath::Min(DynamicAtlasSizeInPages + FMath::Max(4, DynamicAtlasSizeInPages / 2), MaxDesiredPages.X);
+			UE_LOGF(LogRenderer, Display, "Growing Lumen SurfaceCache atlas dynamically from %d to %d (%dx%d -> %dx%d pages, cap=%d)",
+				DynamicAtlasSizeInPages * (int32)Lumen::PhysicalPageSize,
+				GrownPages * (int32)Lumen::PhysicalPageSize,
+				DynamicAtlasSizeInPages, DynamicAtlasSizeInPages,
+				GrownPages, GrownPages,
+				MaxDesiredPages.X * (int32)Lumen::PhysicalPageSize);
+			DynamicAtlasSizeInPages = GrownPages;
+		}
+		DynamicAtlasSizeInPages = FMath::Clamp(DynamicAtlasSizeInPages, InitialPages, MaxDesiredPages.X);
+		TargetPages = FIntPoint(DynamicAtlasSizeInPages, DynamicAtlasSizeInPages);
+	}
+	else
+	{
+		DynamicAtlasSizeInPages = 0;
+	}
+	bNeedsAtlasGrowth = false;
+
+	const FIntPoint TargetAtlasSize = TargetPages * Lumen::PhysicalPageSize;
+
+	if (PhysicalAtlasSize != TargetAtlasSize
 		|| PhysicalAtlasCompression != NewCompression
 		|| CurrentLightingDataFormat != Lumen::GetLightingDataFormat()
 		|| CurrentCachedLightingPreExposure != Lumen::GetCachedLightingPreExposure())
 	{
 		RemoveAllMeshCards();
 
-		PhysicalAtlasSize = GetDesiredPhysicalAtlasSize(SurfaceCacheResolution);
-		SurfaceCacheAllocator.Init(GetDesiredPhysicalAtlasSizeInPages(SurfaceCacheResolution));
+		PhysicalAtlasSize = TargetAtlasSize;
+		SurfaceCacheAllocator.Init(TargetPages);
 		PhysicalAtlasCompression = NewCompression;
 		CurrentLightingDataFormat = Lumen::GetLightingDataFormat();
 		CurrentCachedLightingPreExposure = Lumen::GetCachedLightingPreExposure();
@@ -2178,7 +2235,9 @@ bool FLumenSceneData::EvictOldestAllocation(uint32 MaxFramesSinceLastUsed, TSpar
 
 void FLumenSceneData::DumpStats(const FDistanceFieldSceneData& DistanceFieldSceneData, bool bDumpMeshDistanceFields, bool bDumpPrimitiveCullingInfos, bool bDumpPrimitiveGroups)
 {
-	const FIntPoint PageAtlasSizeInPages = GetDesiredPhysicalAtlasSizeInPages(SurfaceCacheResolution);
+	const FIntPoint PageAtlasSizeInPages = (PhysicalAtlasSize.X > 0 && PhysicalAtlasSize.Y > 0)
+		? (PhysicalAtlasSize / Lumen::PhysicalPageSize)
+		: GetDesiredPhysicalAtlasSizeInPages(SurfaceCacheResolution);
 	const int32 NumPhysicalPages = PageAtlasSizeInPages.X * PageAtlasSizeInPages.Y;
 
 	int32 NumCards = 0;

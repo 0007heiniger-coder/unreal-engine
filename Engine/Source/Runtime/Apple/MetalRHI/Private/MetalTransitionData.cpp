@@ -21,13 +21,15 @@
 FMetalTransitionData::FMetalTransitionData(ERHIPipeline                         InSrcPipelines,
 										   ERHIPipeline                         InDstPipelines,
 										   ERHITransitionCreateFlags            InCreateFlags,
-										   TArrayView<const FRHITransitionInfo> InInfos)
+										   TArrayView<const FRHITransitionInfo> InInfos,
+										   TArrayView<const FRHITransientAliasingInfo> InAliasingInfos)
 {
-	SrcPipelines   = InSrcPipelines;
-	DstPipelines   = InDstPipelines;
-	CreateFlags    = InCreateFlags;
+	SrcPipelines     = InSrcPipelines;
+	DstPipelines     = InDstPipelines;
+	CreateFlags      = InCreateFlags;
 
-	bCrossPipeline = (SrcPipelines != DstPipelines);
+	bCrossPipeline   = (SrcPipelines != DstPipelines);
+	bHasAliasingInfo = !InAliasingInfos.IsEmpty();
 
 	Infos.Append(InInfos.GetData(), InInfos.Num());
 }
@@ -40,6 +42,11 @@ void FMetalTransitionData::EndResourceTransitions(FMetalCommandEncoder& CurrentE
 {
 	check(SrcPipelines == DstPipelines);
 
+	if (bHasAliasingInfo)
+	{
+		UAVBarrier = true;
+	}
+
 	for (const auto& Info : Infos)
 	{
 		if (nullptr == Info.Resource)
@@ -49,8 +56,13 @@ void FMetalTransitionData::EndResourceTransitions(FMetalCommandEncoder& CurrentE
 
 		if (Info.AccessAfter == ERHIAccess::Discard)
 		{
-			// Discard as a destination is a no-op
+			UAVBarrier = UAVBarrier || bHasAliasingInfo || EnumHasAnyFlags(Info.AccessBefore, ERHIAccess::UAVMask);
 			continue;
+		}
+
+		if (bHasAliasingInfo && Info.AccessBefore == ERHIAccess::Discard)
+		{
+			UAVBarrier = true;
 		}
 
 		checkf(Info.AccessAfter != ERHIAccess::Unknown, TEXT("Transitioning a resource to an unknown state is not allowed."));

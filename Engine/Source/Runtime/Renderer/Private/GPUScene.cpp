@@ -822,10 +822,17 @@ void FGPUScene::UpdateInternal(FRDGBuilder& GraphBuilder, FRDGExternalAccessQueu
 	}
 
 	bool bPrevUseTiledInstanceDataLayout = bUseTiledInstanceDataLayout;
-	bUseTiledInstanceDataLayout = CVarGPUSceneInstanceDataTileSizeLog2.GetValueOnRenderThread() >= 0 && bAllowReservedResources;
+	// Allow tiled SOA layout without ReservedResources on mobile SM5/SM6 unified-RAM GPUs for L2/TLB locality
+	// without altering desktop ReservedResource switching or ES3.1 GLES minimum allocations.
+	const bool bMobileSM5OrSM6 =
+		GMaxRHIShaderPlatform == SP_VULKAN_SM5_ANDROID ||
+		GMaxRHIShaderPlatform == SP_METAL_SM5_IOS ||
+		GMaxRHIShaderPlatform == SP_METAL_SM6_IOS;
+	bUseTiledInstanceDataLayout = CVarGPUSceneInstanceDataTileSizeLog2.GetValueOnRenderThread() >= 0
+		&& (bAllowReservedResources || bMobileSM5OrSM6);
 	int32 NewTileSizeLog2 = FMath::Max(0, CVarGPUSceneInstanceDataTileSizeLog2.GetValueOnRenderThread());
-	// if it toggled tiled<->SOA OR the tile size changed, reupload everything 
-	if (bPrevUseTiledInstanceDataLayout != bUseTiledInstanceDataLayout)
+	// if it toggled tiled<->SOA OR reserved-resource state changed, drop the old buffer and reupload everything
+	if (bPrevUseTiledInstanceDataLayout != bUseTiledInstanceDataLayout || bPrevAllowReservedResources != bAllowReservedResources)
 	{
 		// reallocate the buffer on switch to/from reserved.
 		// Alywas drop the old buffer - this simplifies the logic here and the tile mode should only be changed as a testing thing anyway, probably make read only before submit.
@@ -843,7 +850,7 @@ void FGPUScene::UpdateInternal(FRDGBuilder& GraphBuilder, FRDGExternalAccessQueu
 	}
 
 	// For the reserved case, we reserve a "max-sized" buffer up front, otherwise leave it to the resize.
-	if (bUseTiledInstanceDataLayout && !InstanceSceneDataBuffer.IsValid())
+	if (bUseTiledInstanceDataLayout && bAllowReservedResources && !InstanceSceneDataBuffer.IsValid())
 	{
 		// allocate ~2GB of address space
 		const uint64 MaxSizeInBytes = uint64(2048) << 20;
@@ -1001,8 +1008,8 @@ FGPUScene::FRegisteredBuffers FGPUScene::UpdateBufferAllocations(FRDGBuilder& Gr
 		const uint32 TileSizeInBytes = sizeof(FVector4f) * GetInstanceDataTileStride();
 		const uint32 NumTiles = FMath::DivideAndRoundUp(ClampedMaxInstanceId, GetInstanceDataTileSize());
 
-		// Grow/shrink in 16MB chunks to reduce the number of page table updates or resizes
-		const uint32 AllocationStrideInBytes = 16u << 20;
+		// Grow/shrink in 16MB chunks for reserved resources, or 1MB chunks for standard growable buffers on mobile unified RAM.
+		const uint32 AllocationStrideInBytes = bAllowReservedResources ? (16u << 20) : (1u << 20);
 		const uint32 InstanceSceneDataSizeReserve = FMath::DivideAndRoundUp(NumTiles * TileSizeInBytes, AllocationStrideInBytes) * AllocationStrideInBytes;
 		BufferState.InstanceSceneDataBuffer = ResizeStructuredBufferIfNeeded(GraphBuilder, InstanceSceneDataBuffer, InstanceSceneDataSizeReserve, TEXT("GPUScene.InstanceSceneData"));
 	}

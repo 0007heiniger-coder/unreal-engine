@@ -2258,6 +2258,11 @@ void FMetalResourceHeap::ReleaseTexture(FMetalSurface* Surface, MTLTexturePtr Te
 			FreeBlock(*It);
 			AllocationHandlesLUT.Remove(Texture.get());
 		}
+		else if (Texture->heap() != nullptr)
+		{
+			// Externally placed heap texture (e.g. FMetalTransientHeap): never recycle into TargetPool/TexturePool.
+			return;
+		}
 		else if (Texture->usage() & MTL::TextureUsageRenderTarget)
 		{
 			TargetPool.ReleaseTexture(Texture);

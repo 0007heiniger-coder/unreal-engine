@@ -275,6 +275,9 @@ public:
 	// Invalidate the cache for all shadows, causing any pages to be rerendered
 	void Invalidate(FRDGBuilder& GraphBuilder);
 
+	// Releases physical shadow & HZB pools under critical/background memory pressure (rebuilt cleanly on resume).
+	void ReleasePhysicalPoolsOnMemoryPressure();
+
 	/**
 	 * Called before VSM builds page allocations to reallocate any lights that may not be visible this frame
 	 * but that may still have cached physical pages. We reallocate new VSM each frame for these to allow the associated
@@ -408,6 +411,7 @@ public:
 #endif
 
 	float GetGlobalResolutionLodBias() const { return GlobalResolutionLodBias; }
+	int32 GetDynamicMaxPhysicalPages(int32 CapMaxPhysicalPages, int32 MinPhysicalPages, uint32 PhysicalPagesX);
 
 	inline FEntryMap::TIterator CreateEntryIterator()
 	{
@@ -489,6 +493,9 @@ private:
 	ETextureCreateFlags PhysicalPagePoolCreateFlags = TexCreate_None;
 	TRefCountPtr<FRDGPooledBuffer> PhysicalPageMetaData;
 	uint32 MaxPhysicalPages = 0;
+	int32 DynamicMaxPhysicalPages = 0;
+	int32 RequestedMaxPhysicalPagesCap = 0;
+	uint32 LastDynamicPoolGrowthFrame = 0;
 
 	// Index the Cache entries by the light ID
 	FEntryMap CacheEntries;

@@ -48,6 +48,7 @@ UnrealEngine.cpp: Implements the UEngine class and helpers.
 #include "PhysicsEngine/ConvexElem.h"
 #include "Serialization/ArchiveCountMem.h"
 #include "RenderAssetUpdate.h"
+#include "RenderGraphUtils.h"
 #include "Serialization/ObjectWriter.h"
 #include "Serialization/ObjectReader.h"
 #include "Misc/PackageName.h"
@@ -1779,11 +1780,14 @@ static void EngineMemoryWarningHandler(const FGenericMemoryWarningContext& Gener
 		const FAndroidMemoryWarningContext& AndroidContext = static_cast<const FAndroidMemoryWarningContext&>(GenericContext);
 		const FAndroidPlatformMemory::ETrimValues TrimState = AndroidContext.LastTrimMemoryState;
 
-		const bool bIsCriticalOrBackground =
-			TrimState == FAndroidPlatformMemory::ETrimValues::Running_Critical ||
+		const bool bIsBackground =
 			TrimState == FAndroidPlatformMemory::ETrimValues::Background ||
 			TrimState == FAndroidPlatformMemory::ETrimValues::Moderate ||
 			TrimState == FAndroidPlatformMemory::ETrimValues::Complete;
+
+		const bool bIsCriticalOrBackground =
+			TrimState == FAndroidPlatformMemory::ETrimValues::Running_Critical ||
+			bIsBackground;
 
 		const bool bIsLowOrHidden =
 			TrimState == FAndroidPlatformMemory::ETrimValues::Running_Low ||
@@ -1791,17 +1795,29 @@ static void EngineMemoryWarningHandler(const FGenericMemoryWarningContext& Gener
 
 		if (bIsCriticalOrBackground || bIsLowOrHidden)
 		{
-			static double LastActiveTrimTime = -100.0;
+			static double LastLowTrimTime = -100.0;
+			static double LastCriticalTrimTime = -100.0;
+			double& LastActiveTrimTime = bIsCriticalOrBackground ? LastCriticalTrimTime : LastLowTrimTime;
 			const double MinCooldown = bIsCriticalOrBackground ? 2.0 : 5.0;
 
-			// Always trim allocator page caches immediately; throttle heavier RT/GC reclamation
-			FMemory::Trim(true);
+			// Always trim allocator page caches immediately without triggering heavy GPU pool broadcasts;
+			// throttle heavier RT/RDG/RHI/GC reclamation.
+			if (GMalloc)
+			{
+				GMalloc->Trim(true);
+			}
 
 			if ((CurrentTime - LastActiveTrimTime) >= MinCooldown)
 			{
 				LastActiveTrimTime = CurrentTime;
 
 				FCoreDelegates::GetMemoryTrimDelegate().Broadcast();
+				// Only drop persistent GPU caches (Lumen/VSM) when the app is not visible so foreground
+				// RUNNING_CRITICAL warnings never cause visible GI/shadow rebuild pops.
+				if (bIsBackground)
+				{
+					FCoreDelegates::ApplicationShouldUnloadResourcesDelegate.Broadcast();
+				}
 
 				if (GIsRHIInitialized && !IsEngineExitRequested())
 				{
@@ -1809,8 +1825,8 @@ static void EngineMemoryWarningHandler(const FGenericMemoryWarningContext& Gener
 						[bIsCriticalOrBackground](FRHICommandListImmediate& RHICmdList)
 						{
 							GRenderTargetPool.FreeUnusedResources();
-							// Flush DeferredDeleteArray immediately so RHI refs are actually dropped even when backgrounded
 							GRenderTargetPool.TickPoolElements();
+							RDGFreeUnusedBufferPoolResources();
 							if (bIsCriticalOrBackground)
 							{
 								RHICmdList.ImmediateFlush(EImmediateFlushType::FlushRHIThreadFlushResources);
@@ -1862,11 +1878,16 @@ static void EngineMemoryWarningHandler(const FGenericMemoryWarningContext& Gener
 						{
 							GRenderTargetPool.FreeUnusedResources();
 							GRenderTargetPool.TickPoolElements();
+							RDGFreeUnusedBufferPoolResources();
 							if (bCriticalTrim)
 							{
 								RHICmdList.ImmediateFlush(EImmediateFlushType::FlushRHIThreadFlushResources);
 							}
 						});
+					if (bCriticalTrim)
+					{
+						FlushRenderingCommands();
+					}
 				}
 
 				if (bCriticalTrim && !IsGarbageCollecting())

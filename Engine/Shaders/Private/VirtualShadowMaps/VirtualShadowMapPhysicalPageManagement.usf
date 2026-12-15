@@ -713,7 +713,9 @@ void AllocateNewPageMappingsCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 
 // NOTE: We only launch a single group here for now to avoid multi-pass so we really want it as large as possible
 // Can optimize this later if needed for larger physical page counts
+#ifndef NUM_THREADS_PER_GROUP
 #define NUM_THREADS_PER_GROUP 1024
+#endif
 #include "../ThreadGroupPrefixSum.ush"
 
 [numthreads(NUM_THREADS_PER_GROUP, 1, 1)]
@@ -2032,7 +2034,7 @@ StructuredBuffer<int> PhysicalPageLists;
 [numthreads(1, 1, 1)]
 void FeedbackStatusCS()
 {
-	FGPUMessageWriter Mw = GPUMessageBegin(StatusMessageId, 3U);
+	FGPUMessageWriter Mw = GPUMessageBegin(StatusMessageId, 4U);
 
 	GPUMessageWriteItem(Mw, VSM_STATUS_MSG_PAGE_MANAGEMENT);
 
@@ -2042,6 +2044,9 @@ void FeedbackStatusCS()
 
 	// Write out the resolution lod bias from this frame
 	GPUMessageWriteItem(Mw, VirtualShadowMap.GlobalResolutionLodBias);
+
+	// Tag feedback with the pool capacity that produced it so stale pre-growth readbacks are discarded
+	GPUMessageWriteItem(Mw, VirtualShadowMap.MaxPhysicalPages);
 }
 
 

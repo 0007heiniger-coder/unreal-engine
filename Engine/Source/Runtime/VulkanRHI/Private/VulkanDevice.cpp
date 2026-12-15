@@ -1163,7 +1163,26 @@ void FVulkanDevice::MapImageFormatSupport(FPixelFormatInfo& PixelFormatInfo, con
 		ConvertImageCap(LocalFormatProperties, EPixelFormatCapabilities::DepthStencil, VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT, true);
 		ConvertImageCap(LocalFormatProperties, EPixelFormatCapabilities::RenderTarget, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT, true);
 		ConvertImageCap(LocalFormatProperties, EPixelFormatCapabilities::TextureBlendable, VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BLEND_BIT, true);
-		ConvertImageCap(LocalFormatProperties, EPixelFormatCapabilities::AllUAVFlags | EPixelFormatCapabilities::TextureStore, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT, false);
+		// DXC declares explicit SPIR-V image formats (R32ui/i/f, Rg32ui/i/f, Rgba32ui/i/f) for 32-bit storage images,
+		// so OpImageRead on those formats does not require shaderStorageImageReadWithoutFormat.
+		// Packed/3-component/non-32-bit formats emit Unknown and still require shaderStorageImageReadWithoutFormat.
+		const bool bExplicitlyFormatted32BitStorageImage =
+			(VulkanFormat == VK_FORMAT_R32_UINT) ||
+			(VulkanFormat == VK_FORMAT_R32_SINT) ||
+			(VulkanFormat == VK_FORMAT_R32_SFLOAT) ||
+			(VulkanFormat == VK_FORMAT_R32G32_UINT) ||
+			(VulkanFormat == VK_FORMAT_R32G32_SINT) ||
+			(VulkanFormat == VK_FORMAT_R32G32_SFLOAT) ||
+			(VulkanFormat == VK_FORMAT_R32G32B32A32_UINT) ||
+			(VulkanFormat == VK_FORMAT_R32G32B32A32_SINT) ||
+			(VulkanFormat == VK_FORMAT_R32G32B32A32_SFLOAT);
+		const bool bSupportsTypedUAVLoad =
+			(GetPhysicalDeviceFeatures().Core_1_0.shaderStorageImageReadWithoutFormat != VK_FALSE) ||
+			bExplicitlyFormatted32BitStorageImage;
+		const EPixelFormatCapabilities StorageImageCaps = bSupportsTypedUAVLoad
+			? (EPixelFormatCapabilities::AllUAVFlags | EPixelFormatCapabilities::TextureStore)
+			: ((EPixelFormatCapabilities::AllUAVFlags & ~EPixelFormatCapabilities::TypedUAVLoad) | EPixelFormatCapabilities::TextureStore);
+		ConvertImageCap(LocalFormatProperties, StorageImageCaps, VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT, false);
 
 		ConvertImageCap(LocalFormatProperties, EPixelFormatCapabilities::TextureAtomics, VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT, false);
 		ConvertImageCap(LocalFormatProperties, EPixelFormatCapabilities::TextureFilterable, VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT, false);
@@ -1429,8 +1448,18 @@ void FVulkanDevice::InitGPU()
 
 	ChooseVariableRateShadingMethod();
 
-	UE_LOGF(LogVulkanRHI, Display, "Device properties: Geometry %d BufferAtomic64 %lld ImageAtomic64 %lld", 
-		PhysicalDeviceFeatures.Core_1_0.geometryShader, OptionalDeviceExtensions.HasKHRShaderAtomicInt64, OptionalDeviceExtensions.HasImageAtomicInt64);
+	UE_LOGF(LogVulkanRHI, Display, "Device properties: Geometry %d BufferAtomic64 %lld ImageAtomic64 %lld FragmentStores %d ScalarBlock %lld StorageImgReadNoFmt %d",
+		PhysicalDeviceFeatures.Core_1_0.geometryShader, OptionalDeviceExtensions.HasKHRShaderAtomicInt64, OptionalDeviceExtensions.HasImageAtomicInt64,
+		PhysicalDeviceFeatures.Core_1_0.fragmentStoresAndAtomics, OptionalDeviceExtensions.HasEXTScalarBlockLayout, PhysicalDeviceFeatures.Core_1_0.shaderStorageImageReadWithoutFormat);
+
+	GRHISupportsPixelShaderUAVs = (PhysicalDeviceFeatures.Core_1_0.fragmentStoresAndAtomics == VK_TRUE);
+	GRHISupportsScalarBlockLayout = (OptionalDeviceExtensions.HasEXTScalarBlockLayout != 0);
+	if (FDataDrivenShaderPlatformInfo::GetSupportsNaniteVisBufferAtomics32(GMaxRHIShaderPlatform) && !GRHISupportsScalarBlockLayout)
+	{
+		UE_LOGF(LogVulkanRHI, Error, "Shader platform requires VK_EXT_scalar_block_layout (compiled with -fvk-use-scalar-layout) but device does not support it.");
+	}
+
+	FVulkanPlatform::PreCreateDevice(*this);
 
 	CreateDevice(DeviceLayers, UEExtensions);
 

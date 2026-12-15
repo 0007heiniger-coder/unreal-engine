@@ -313,7 +313,11 @@ void LumenRadiositySpatialFilterProbeRadiance(
 				Radiance = QuantizeForFloatRenderTarget(Radiance / TotalWeight, E);
 			}
 
+#if COMPACT_FILTERED_TRACE_ATLAS
+			RWFilteredTraceRadianceAtlas[GetCompactFilteredTraceRadianceCoord(RadiosityTileIndex, CoordInRadiosityTile, TraceTexelCoord)] = Radiance;
+#else
 			RWFilteredTraceRadianceAtlas[RadiosityProbeTracingAtlasCoord] = Radiance;
+#endif
 		}
 	}
 }
@@ -349,7 +353,11 @@ void LumenRadiosityConvertToSH(
 				for (uint TraceX = 0; TraceX < HemisphereProbeResolution; ++TraceX)
 				{
 					uint2 TraceTexelCoord = uint2(TraceX, TraceY);
+#if COMPACT_FILTERED_TRACE_ATLAS
+					float3 TraceRadiance = TraceRadianceAtlas[GetCompactFilteredTraceRadianceCoord(RadiosityTileIndex, CoordInRadiosityTile, TraceTexelCoord)];
+#else
 					float3 TraceRadiance = TraceRadianceAtlas[RadiosityProbeAtlasCoord * HemisphereProbeResolution + TraceTexelCoord];
+#endif
 
 					float3 WorldRayDirection;
 					float ConeHalfAngle;

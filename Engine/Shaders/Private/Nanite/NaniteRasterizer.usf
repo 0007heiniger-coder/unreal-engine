@@ -49,12 +49,12 @@
 #endif
 
 #define CONSTANT_DIR_RECT				1
-#define BRICK_TRACE_WORK_REDISTRIBUTION 1
+#define BRICK_TRACE_WORK_REDISTRIBUTION	(!PLATFORM_NANITE_VISBUFFER_ATOMICS32)
 #define BRICK_TRACE_APPROXIMATE_DIVIDE	1		// Only good up to ~30x30px bricks
 
 // Update this GUID to bump and recompile all Nanite rasterization material shaders
 // Merge conflicts on this line should be resolved by generating a new GUID
-#pragma message("UESHADERMETADATA_VERSION A6174FDD-04E8-4C49-A97C-18750449C462")
+#pragma message("UESHADERMETADATA_VERSION 3E91C5B2-7A40-4F81-9D22-6C08A13E7B54")
 
 #if PIXELSHADER
 ALLOW_NO_PS_EXPORT
@@ -348,7 +348,9 @@ struct FCachedVertex
 };
 
 // 64 rolling window vertex cache for pixel programmable shaders.
-// The expectation is that most materials will only require PointSubpixelClip and maybe 1/2 UV sets and the rest will be DCE'd
+// Under DXC, bGroupsharedCache is always false and only VertexCache_PointSubpixelClip is used;
+// conditionally compiling out the remaining 14 arrays prevents DXC from retaining ~10.5 KB of dead LDS per workgroup.
+#if !COMPILER_DXC
 groupshared float3 VertexCache_PointLocal[64];
 groupshared float3 VertexCache_PointPostDeform[64];
 groupshared float3 VertexCache_PrevPointPostDeform[64];
@@ -363,8 +365,10 @@ groupshared float2 VertexCache_CustomizedUVs0[64];
 groupshared float2 VertexCache_CustomizedUVs1[64];
 groupshared float2 VertexCache_CustomizedUVs2[64];
 groupshared float2 VertexCache_CustomizedUVs3[64];
+#endif
 groupshared float4 VertexCache_PointSubpixelClip[64];
 
+#if !COMPILER_DXC
 HLSL_STATIC_ASSERT( sizeof( FCachedVertex ) == 164 + 8 * NUM_TEX_COORD_INTERPOLATORS, "Unexpected size of FCachedVertex. Update StoreVertexToLDS to reflect changes." );
 void StoreVertexToLDS( uint VertexIndex, FCachedVertex Vertex )
 {
@@ -432,6 +436,7 @@ FCachedVertex LoadVertexFromLDS( uint VertexIndex )
 
 	return Result;
 }
+#endif // !COMPILER_DXC
 
 // bEvaluateWPO is a template param so the WPO branch is hoisted out of the per-vertex loop.
 template<bool bEvaluateWPO>
@@ -621,8 +626,14 @@ void ClusterRasterize( uint GroupIndex, uint GroupThreadIndex )
 			NumTris  = DiceTask.TessellatedPatch.GetNumTris();
 		}
 
+#if PLATFORM_NANITE_VISBUFFER_ATOMICS32 && !DEPTH_ONLY && !VIRTUAL_TEXTURE_TARGET
+		const bool bWriteStatsAndSplit = !IsNaniteAtomics32IdPass();
+#else
+		const bool bWriteStatsAndSplit = true;
+#endif
+
 		BRANCH
-		if ((RenderFlags & NANITE_RENDER_FLAG_WRITE_STATS) != 0u)
+		if (bWriteStatsAndSplit && (RenderFlags & NANITE_RENDER_FLAG_WRITE_STATS) != 0u)
 		{
 			WaveInterlockedAdd(OutStatsBuffer[0].NumDicedTrianglesClusters, NumTris);
 			WaveInterlockedAddScalar(OutStatsBuffer[0].NumImmediatePatches, 1);
@@ -631,6 +642,10 @@ void ClusterRasterize( uint GroupIndex, uint GroupThreadIndex )
 		DistributeWork( DiceTask, GroupThreadIndex, NumTris );
 	}
 
+#if PLATFORM_NANITE_VISBUFFER_ATOMICS32 && !DEPTH_ONLY && !VIRTUAL_TEXTURE_TARGET
+	if (!IsNaniteAtomics32IdPass())
+#endif
+	{
 	if( VIRTUAL_TEXTURE_TARGET == 0 )
 	{
 		FClusterSplitTask SplitTask;
@@ -668,6 +683,7 @@ void ClusterRasterize( uint GroupIndex, uint GroupThreadIndex )
 			SplitWorkQueue.DataBuffer_Store4( WriteOffset * 16, Encoded );
 		}
 	}
+	}
 
 #elif NANITE_PIXEL_PROGRAMMABLE
 
@@ -675,10 +691,6 @@ void ClusterRasterize( uint GroupIndex, uint GroupThreadIndex )
 
 	FCachedVertex TriangleVerts[3];
 	FNaniteTransformedVert CachedTransformedVerts[2];
-
-	// TODO: DXC doesn't manage to strip all the unused groupshared arrays, which is very bad for performance.
-	//       When manually stripped, the groupshared version is faster, so we should revisit once this has been fixed.
-	const bool bGroupsharedCache = !COMPILER_DXC;
 
 	uint NumCachedVerts = 0;
 	for( uint FirstTriIndex = 0; FirstTriIndex < TriRange.Num; FirstTriIndex += 32 )
@@ -700,26 +712,22 @@ void ClusterRasterize( uint GroupIndex, uint GroupThreadIndex )
 		{
 			const uint Index = VertIndexes[k];
 
-			BRANCH
-			if( bGroupsharedCache )
-			{
-				TriangleVerts[k] = LoadVertexFromLDS( Index );
-			}
+		#if !COMPILER_DXC
+			TriangleVerts[k] = LoadVertexFromLDS( Index );
+		#else
+			const FNaniteTransformedVert A = WaveReadLaneAt( CachedTransformedVerts[0], Index & 31 );
+			const FNaniteTransformedVert B = WaveReadLaneAt( CachedTransformedVerts[1], Index & 31 );
+			
+			FCachedVertex Vert;
+			if( (Index - NumCachedVerts ) & 32 )
+				Vert.TransformedVert = A;
 			else
-			{
-				const FNaniteTransformedVert A = WaveReadLaneAt( CachedTransformedVerts[0], Index & 31 );
-				const FNaniteTransformedVert B = WaveReadLaneAt( CachedTransformedVerts[1], Index & 31 );
-				
-				FCachedVertex Vert;
-				if( (Index - NumCachedVerts ) & 32 )
-					Vert.TransformedVert = A;
-				else
-					Vert.TransformedVert = B;
+				Vert.TransformedVert = B;
 
-				Vert.PointSubpixelClip = VertexCache_PointSubpixelClip[Index & 63];
+			Vert.PointSubpixelClip = VertexCache_PointSubpixelClip[Index & 63];
 
-				TriangleVerts[k] = Vert;
-			}
+			TriangleVerts[k] = Vert;
+		#endif
 		}
 
 		const uint MaxVertIndex = max( VertIndexes.y, VertIndexes.z );
@@ -741,18 +749,14 @@ void ClusterRasterize( uint GroupIndex, uint GroupThreadIndex )
 
 				GroupMemoryBarrierWithGroupSync();
 
-				BRANCH
-				if( bGroupsharedCache )
-				{
-					StoreVertexToLDS( LaneVertIndex, Vert );
-				}
-				else
-				{
-					CachedTransformedVerts[1] = CachedTransformedVerts[0];
-					CachedTransformedVerts[0] = Vert.TransformedVert;
+			#if !COMPILER_DXC
+				StoreVertexToLDS( LaneVertIndex, Vert );
+			#else
+				CachedTransformedVerts[1] = CachedTransformedVerts[0];
+				CachedTransformedVerts[0] = Vert.TransformedVert;
 
-					VertexCache_PointSubpixelClip[LaneVertIndex & 63] = Vert.PointSubpixelClip;
-				}
+				VertexCache_PointSubpixelClip[LaneVertIndex & 63] = Vert.PointSubpixelClip;
+			#endif
 				GroupMemoryBarrierWithGroupSync();
 			}
             
@@ -762,15 +766,12 @@ void ClusterRasterize( uint GroupIndex, uint GroupThreadIndex )
 				const uint Index = VertIndexes[k];
 
 				FCachedVertex Vert;
-				if( bGroupsharedCache )
-				{
-					Vert = LoadVertexFromLDS( Index );
-				}
-				else
-				{
-					Vert.TransformedVert = WaveReadLaneAt( CachedTransformedVerts[0], Index & 31 );	// After refill any new vertex will be in CachedVertex[0]
-					Vert.PointSubpixelClip = VertexCache_PointSubpixelClip[Index & 63];
-				}
+			#if !COMPILER_DXC
+				Vert = LoadVertexFromLDS( Index );
+			#else
+				Vert.TransformedVert = WaveReadLaneAt( CachedTransformedVerts[0], Index & 31 );	// After refill any new vertex will be in CachedVertex[0]
+				Vert.PointSubpixelClip = VertexCache_PointSubpixelClip[Index & 63];
+			#endif
 				
 				if( Index >= NumCachedVerts )
 					TriangleVerts[k] = Vert;
@@ -1775,8 +1776,10 @@ void ClusterTraceBricks( uint VisibleIndex, uint GroupThreadIndex, FNaniteView N
 
 	#else	// !BRICK_TRACE_WORK_REDISTRIBUTION
 		BRANCH
-		if( BrickIndex >= Cluster.BrickDataNum || NumPixels == 0 )
+		if( BrickIndex >= Cluster.BrickDataNum )
 			break;
+		if( NumPixels == 0 )
+			continue;
 
 		const uint PixelValue = PackVisPixelX(VisibleIndex, BrickIndex);
 		int2 PixelPos = MinPixels;

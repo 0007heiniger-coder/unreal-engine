@@ -147,6 +147,9 @@ struct FRHIGlobals
 	// true if the RHI supports Pixel Shader UAV
 	bool SupportsPixelShaderUAVs = true;
 
+	// true if the RHI supports scalar block layout for structured/storage buffers (VK_EXT_scalar_block_layout)
+	bool SupportsScalarBlockLayout = true;
+
 	// true if the RHI supports Vertex Shader UAV
 	bool SupportsVertexShaderUAVs = false;
 
@@ -852,6 +855,7 @@ extern RHI_API FRHIGlobals GRHIGlobals;
 #define GRHIDeviceRevision                                     GRHIGlobals.GpuInfo.DeviceRevision
 #define GRHIVendorId                                           GRHIGlobals.GpuInfo.VendorId
 #define GRHISupportsPixelShaderUAVs                            GRHIGlobals.SupportsPixelShaderUAVs
+#define GRHISupportsScalarBlockLayout                          GRHIGlobals.SupportsScalarBlockLayout
 #define GRHIDeviceIsAMDPreGCNArchitecture                      GRHIGlobals.GpuInfo.IsAMDPreGCNArchitecture
 #define GSupportsRenderTargetFormat_PF_G8                      GRHIGlobals.SupportsRenderTargetFormat_PF_G8
 #define GSupportsRenderTargetFormat_PF_FloatRGBA               GRHIGlobals.SupportsRenderTargetFormat_PF_FloatRGBA

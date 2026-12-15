@@ -120,7 +120,7 @@ public:
 
 		// Read bindless configuration directly from config using the shader format name
 		// TODO: Replace this in 5.9+ to enable for all platforms
-		if (ShaderPlatform == SP_METAL_SM6)
+		if (ShaderPlatform == SP_METAL_SM6 || ShaderPlatform == SP_METAL_SM6_IOS)
 		{
 			Result = HashCombine(Result, GetTypeHash(IR_VERSION_MAJOR));
 			Result = HashCombine(Result, GetTypeHash(IR_VERSION_MINOR));

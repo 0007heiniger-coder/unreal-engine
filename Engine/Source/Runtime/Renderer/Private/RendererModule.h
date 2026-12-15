@@ -175,6 +175,7 @@ private:
 	FOnResolvedSceneColor PostResolvedSceneColorCallbacks;
 	FSceneRemovedEvent SceneRemovedEvent;
 	FDelegateHandle StopRenderingThreadDelegate;
+	FDelegateHandle MemoryTrimDelegateHandle;
 
 #if WITH_STATE_STREAM
 	class FRendererStateStreamManager;

@@ -2087,6 +2087,11 @@ enum class EDeviceVulkanSupportStatus
 static FString VulkanVersionString;
 static FString VulkanDeviceNameString;
 static EDeviceVulkanSupportStatus VulkanSupport = EDeviceVulkanSupportStatus::Uninitialized;
+static bool bVulkanHasScalarBlockLayout = false;
+static bool bVulkanHasInt64Atomics = false;
+static bool bVulkanHasImageInt64Atomics = false;
+static uint32 VulkanSubgroupMinSize = 0;
+static bool bVulkanSM5Capable = false;
 
 ///////////////////////////////////////////////////////////////////////////////
 //
@@ -2192,6 +2197,208 @@ static EDeviceVulkanSupportStatus AttemptVulkanInit(void* VulkanLib)
 
 	// Don't care which device - This code is making the assumption that all devices will have same api version.
 	vkGetPhysicalDeviceProperties(PhysicalDevices[0], &VulkanPhysicalDeviceProperties);
+
+	// Probe pre-RHI Vulkan SM5 / Nanite / Lumen capabilities so device profile selection can match hardware accurately.
+	bVulkanHasScalarBlockLayout = false;
+	bVulkanHasInt64Atomics = false;
+	bVulkanHasImageInt64Atomics = false;
+	VulkanSubgroupMinSize = 0;
+	bVulkanSM5Capable = false;
+	{
+		const uint32 ApiVersion = VulkanPhysicalDeviceProperties.apiVersion;
+		const bool bVulkan11Plus = ApiVersion >= VK_MAKE_VERSION(1, 1, 0);
+		const bool bVulkan12Plus = ApiVersion >= VK_MAKE_VERSION(1, 2, 0);
+		const bool bVulkan13Plus = ApiVersion >= VK_MAKE_VERSION(1, 3, 0);
+
+		bool bExtScalarBlockLayout = bVulkan12Plus;
+		bool bExtInt64Atomics = bVulkan12Plus;
+		bool bExtImageInt64Atomics = false;
+		bool bExtSubgroupSizeControl = bVulkan13Plus;
+
+		{
+			TArray<VkExtensionProperties> ExtensionProps;
+			uint32 ExtCount = 0;
+			VkResult ExtRes = vkEnumerateDeviceExtensionProperties(PhysicalDevices[0], nullptr, &ExtCount, nullptr);
+			if (ExtRes == VK_SUCCESS && ExtCount > 0)
+			{
+				ExtensionProps.SetNumZeroed(ExtCount);
+				ExtRes = vkEnumerateDeviceExtensionProperties(PhysicalDevices[0], nullptr, &ExtCount, ExtensionProps.GetData());
+				if (ExtRes == VK_SUCCESS || ExtRes == VK_INCOMPLETE)
+				{
+					for (const VkExtensionProperties& Ext : ExtensionProps)
+					{
+						if (FCStringAnsi::Strcmp(Ext.extensionName, VK_EXT_SCALAR_BLOCK_LAYOUT_EXTENSION_NAME) == 0)
+						{
+							bExtScalarBlockLayout = true;
+						}
+						else if (FCStringAnsi::Strcmp(Ext.extensionName, VK_KHR_SHADER_ATOMIC_INT64_EXTENSION_NAME) == 0)
+						{
+							bExtInt64Atomics = true;
+						}
+						else if (FCStringAnsi::Strcmp(Ext.extensionName, VK_EXT_SHADER_IMAGE_ATOMIC_INT64_EXTENSION_NAME) == 0)
+						{
+							bExtImageInt64Atomics = true;
+						}
+						else if (FCStringAnsi::Strcmp(Ext.extensionName, VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME) == 0)
+						{
+							bExtSubgroupSizeControl = true;
+						}
+					}
+				}
+			}
+		}
+
+		PFN_vkGetInstanceProcAddr vkGetInstanceProcAddr = (PFN_vkGetInstanceProcAddr)dlsym(VulkanLib, "vkGetInstanceProcAddr");
+		PFN_vkGetPhysicalDeviceFeatures vkGetPhysicalDeviceFeatures = (PFN_vkGetPhysicalDeviceFeatures)dlsym(VulkanLib, "vkGetPhysicalDeviceFeatures");
+		PFN_vkGetPhysicalDeviceFormatProperties vkGetPhysicalDeviceFormatProperties = (PFN_vkGetPhysicalDeviceFormatProperties)dlsym(VulkanLib, "vkGetPhysicalDeviceFormatProperties");
+		PFN_vkGetPhysicalDeviceFeatures2 vkGetPhysicalDeviceFeatures2 = vkGetInstanceProcAddr
+			? (PFN_vkGetPhysicalDeviceFeatures2)vkGetInstanceProcAddr(Instance, "vkGetPhysicalDeviceFeatures2")
+			: (PFN_vkGetPhysicalDeviceFeatures2)dlsym(VulkanLib, "vkGetPhysicalDeviceFeatures2");
+		if (!vkGetPhysicalDeviceFeatures2 && vkGetInstanceProcAddr)
+		{
+			vkGetPhysicalDeviceFeatures2 = (PFN_vkGetPhysicalDeviceFeatures2)vkGetInstanceProcAddr(Instance, "vkGetPhysicalDeviceFeatures2KHR");
+		}
+		PFN_vkGetPhysicalDeviceProperties2 vkGetPhysicalDeviceProperties2 = vkGetInstanceProcAddr
+			? (PFN_vkGetPhysicalDeviceProperties2)vkGetInstanceProcAddr(Instance, "vkGetPhysicalDeviceProperties2")
+			: (PFN_vkGetPhysicalDeviceProperties2)dlsym(VulkanLib, "vkGetPhysicalDeviceProperties2");
+		if (!vkGetPhysicalDeviceProperties2 && vkGetInstanceProcAddr)
+		{
+			vkGetPhysicalDeviceProperties2 = (PFN_vkGetPhysicalDeviceProperties2)vkGetInstanceProcAddr(Instance, "vkGetPhysicalDeviceProperties2KHR");
+		}
+
+		VkPhysicalDeviceFeatures CoreFeatures;
+		FMemory::Memzero(CoreFeatures);
+
+		if (bVulkan11Plus && vkGetPhysicalDeviceFeatures2)
+		{
+			VkPhysicalDeviceFeatures2 Features2;
+			FMemory::Memzero(Features2);
+			Features2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
+
+			VkPhysicalDeviceScalarBlockLayoutFeatures ScalarFeatures;
+			FMemory::Memzero(ScalarFeatures);
+			ScalarFeatures.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SCALAR_BLOCK_LAYOUT_FEATURES;
+
+			VkPhysicalDeviceShaderAtomicInt64Features Atomic64Features;
+			FMemory::Memzero(Atomic64Features);
+			Atomic64Features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES;
+
+			VkPhysicalDeviceShaderImageAtomicInt64FeaturesEXT ImageAtomic64Features;
+			FMemory::Memzero(ImageAtomic64Features);
+			ImageAtomic64Features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_IMAGE_ATOMIC_INT64_FEATURES_EXT;
+
+			void** NextPtr = &Features2.pNext;
+			if (bExtScalarBlockLayout)
+			{
+				*NextPtr = &ScalarFeatures;
+				NextPtr = &ScalarFeatures.pNext;
+			}
+			if (bExtInt64Atomics)
+			{
+				*NextPtr = &Atomic64Features;
+				NextPtr = &Atomic64Features.pNext;
+			}
+			if (bExtImageInt64Atomics)
+			{
+				*NextPtr = &ImageAtomic64Features;
+				NextPtr = &ImageAtomic64Features.pNext;
+			}
+
+			vkGetPhysicalDeviceFeatures2(PhysicalDevices[0], &Features2);
+			CoreFeatures = Features2.features;
+			bVulkanHasScalarBlockLayout = bExtScalarBlockLayout && (ScalarFeatures.scalarBlockLayout == VK_TRUE);
+			bVulkanHasInt64Atomics = bExtInt64Atomics && (Atomic64Features.shaderBufferInt64Atomics == VK_TRUE);
+			bVulkanHasImageInt64Atomics = bExtImageInt64Atomics && (ImageAtomic64Features.shaderImageInt64Atomics == VK_TRUE);
+		}
+		else if (vkGetPhysicalDeviceFeatures)
+		{
+			vkGetPhysicalDeviceFeatures(PhysicalDevices[0], &CoreFeatures);
+		}
+
+		bool bSubgroupComputeAndFragment = false;
+		VkShaderStageFlags SubgroupSupportedStages = 0;
+		VkSubgroupFeatureFlags SubgroupSupportedOps = 0;
+		if (bVulkan11Plus && vkGetPhysicalDeviceProperties2)
+		{
+			VkPhysicalDeviceProperties2 Props2;
+			FMemory::Memzero(Props2);
+			Props2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
+
+			VkPhysicalDeviceSubgroupProperties SubgroupProps;
+			FMemory::Memzero(SubgroupProps);
+			SubgroupProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES;
+			Props2.pNext = &SubgroupProps;
+
+			VkPhysicalDeviceSubgroupSizeControlProperties SubgroupSizeProps;
+			FMemory::Memzero(SubgroupSizeProps);
+			SubgroupSizeProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES;
+			if (bExtSubgroupSizeControl)
+			{
+				SubgroupProps.pNext = &SubgroupSizeProps;
+			}
+
+			vkGetPhysicalDeviceProperties2(PhysicalDevices[0], &Props2);
+
+			VulkanSubgroupMinSize = (bExtSubgroupSizeControl && SubgroupSizeProps.minSubgroupSize > 0)
+				? SubgroupSizeProps.minSubgroupSize
+				: SubgroupProps.subgroupSize;
+			SubgroupSupportedStages = SubgroupProps.supportedStages;
+			SubgroupSupportedOps = SubgroupProps.supportedOperations;
+
+			const VkShaderStageFlags RequiredStages = VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+			const VkSubgroupFeatureFlags RequiredOps = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_VOTE_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT | VK_SUBGROUP_FEATURE_BALLOT_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT | VK_SUBGROUP_FEATURE_QUAD_BIT;
+			bSubgroupComputeAndFragment = SubgroupProps.subgroupSize >= 4
+				&& ((SubgroupProps.supportedStages & RequiredStages) == RequiredStages)
+				&& ((SubgroupProps.supportedOperations & RequiredOps) == RequiredOps);
+		}
+
+		bool bR32UOk = false;
+		bool bR32G32UOk = false;
+		bool bRGBA16FOk = false;
+		bool bStorageFormatsOk = false;
+		if (vkGetPhysicalDeviceFormatProperties)
+		{
+			VkFormatProperties R32UProps, R32G32UProps, R16G16B16A16FProps;
+			FMemory::Memzero(R32UProps);
+			FMemory::Memzero(R32G32UProps);
+			FMemory::Memzero(R16G16B16A16FProps);
+			vkGetPhysicalDeviceFormatProperties(PhysicalDevices[0], VK_FORMAT_R32_UINT, &R32UProps);
+			vkGetPhysicalDeviceFormatProperties(PhysicalDevices[0], VK_FORMAT_R32G32_UINT, &R32G32UProps);
+			vkGetPhysicalDeviceFormatProperties(PhysicalDevices[0], VK_FORMAT_R16G16B16A16_SFLOAT, &R16G16B16A16FProps);
+
+			const VkFormatFeatureFlags R32Req = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_STORAGE_IMAGE_ATOMIC_BIT;
+			bR32UOk = ((R32UProps.optimalTilingFeatures & R32Req) == R32Req);
+			bR32G32UOk = ((R32G32UProps.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0);
+			bRGBA16FOk = ((R16G16B16A16FProps.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0);
+			bStorageFormatsOk = bR32UOk && bR32G32UOk && bRGBA16FOk;
+		}
+
+		bVulkanSM5Capable = bVulkan11Plus
+			&& bVulkanHasScalarBlockLayout
+			&& (CoreFeatures.fragmentStoresAndAtomics == VK_TRUE)
+			&& (CoreFeatures.independentBlend == VK_TRUE)
+			&& (CoreFeatures.imageCubeArray == VK_TRUE)
+			&& bStorageFormatsOk
+			&& bSubgroupComputeAndFragment;
+
+		UE_LOGF(LogAndroid, Log, "Vulkan pre-RHI probe: Device='%s' API=%u.%u.%u SM5Capable=%d ScalarBlock=%d Int64Atomics=%d ImageInt64Atomics=%d SubgroupMin=%u (FragStores=%d IndepBlend=%d CubeArr=%d StorageReadNoFmt=%d R32U=%d R32G32U=%d RGBA16F=%d Stages=0x%x Ops=0x%x)",
+			VulkanPhysicalDeviceProperties.deviceName,
+			VK_VERSION_MAJOR(ApiVersion), VK_VERSION_MINOR(ApiVersion), VK_VERSION_PATCH(ApiVersion),
+			bVulkanSM5Capable ? 1 : 0,
+			bVulkanHasScalarBlockLayout ? 1 : 0,
+			bVulkanHasInt64Atomics ? 1 : 0,
+			bVulkanHasImageInt64Atomics ? 1 : 0,
+			VulkanSubgroupMinSize,
+			CoreFeatures.fragmentStoresAndAtomics == VK_TRUE ? 1 : 0,
+			CoreFeatures.independentBlend == VK_TRUE ? 1 : 0,
+			CoreFeatures.imageCubeArray == VK_TRUE ? 1 : 0,
+			CoreFeatures.shaderStorageImageReadWithoutFormat == VK_TRUE ? 1 : 0,
+			bR32UOk ? 1 : 0,
+			bR32G32UOk ? 1 : 0,
+			bRGBA16FOk ? 1 : 0,
+			(uint32)SubgroupSupportedStages,
+			(uint32)SubgroupSupportedOps);
+	}
 
 	//for now we are allowing devices without the timing extension to run with a basic CPU frame pacer.
 #if 0
@@ -2435,7 +2642,7 @@ bool FAndroidMisc::ShouldUseDesktopVulkan()
 		static const auto CVarDisableVulkanSM5 = IConsoleManager::Get().FindTConsoleVariableDataInt(TEXT("r.Android.DisableVulkanSM5Support"));
 		const bool bVulkanSM5Disabled = CVarDisableVulkanSM5->GetValueOnAnyThread() == 1;
 
-		if (bVulkanSM5Enabled && !bVulkanSM5Disabled)
+		if (bVulkanSM5Enabled && !bVulkanSM5Disabled && ShouldUseVulkan() && IsVulkanSM5Capable())
 		{
 			CachedShouldUseDesktopVulkan = 1;
 			UE_LOGF(LogAndroid, Log, "Vulkan SM5 RHI will be used!");
@@ -2463,6 +2670,36 @@ FString FAndroidMisc::GetVulkanDeviceNameString()
 {
 	check(VulkanSupport != EDeviceVulkanSupportStatus::Uninitialized);
 	return VulkanDeviceNameString;
+}
+
+bool FAndroidMisc::HasVulkanScalarBlockLayout()
+{
+	EstablishVulkanDeviceSupport();
+	return VulkanSupport == EDeviceVulkanSupportStatus::Supported && bVulkanHasScalarBlockLayout;
+}
+
+bool FAndroidMisc::HasVulkanInt64Atomics()
+{
+	EstablishVulkanDeviceSupport();
+	return VulkanSupport == EDeviceVulkanSupportStatus::Supported && bVulkanHasInt64Atomics;
+}
+
+bool FAndroidMisc::HasVulkanImageInt64Atomics()
+{
+	EstablishVulkanDeviceSupport();
+	return VulkanSupport == EDeviceVulkanSupportStatus::Supported && bVulkanHasImageInt64Atomics;
+}
+
+uint32 FAndroidMisc::GetVulkanSubgroupMinSize()
+{
+	EstablishVulkanDeviceSupport();
+	return VulkanSupport == EDeviceVulkanSupportStatus::Supported ? VulkanSubgroupMinSize : 0u;
+}
+
+bool FAndroidMisc::IsVulkanSM5Capable()
+{
+	EstablishVulkanDeviceSupport();
+	return VulkanSupport == EDeviceVulkanSupportStatus::Supported && bVulkanSM5Capable;
 }
 
 FString FAndroidMisc::GetVKQualityRecommendation()

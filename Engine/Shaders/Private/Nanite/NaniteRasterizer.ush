@@ -154,10 +154,15 @@ FRasterTri SetupTriangle( int4 ScissorRect, float4 Verts[3] )
 	Tri.Barycentrics_dx = float3( -Tri.Edge12.y, -Tri.Edge20.y, -Tri.Edge01.y ) * ScaleToUnit;
 	Tri.Barycentrics_dy = float3(  Tri.Edge12.x,  Tri.Edge20.x,  Tri.Edge01.x ) * ScaleToUnit;
 
-	Tri.DepthPlane.x = Verts[0].z;
-	Tri.DepthPlane.y = Verts[1].z - Verts[0].z;
-	Tri.DepthPlane.z = Verts[2].z - Verts[0].z;
+#if PLATFORM_NANITE_VISBUFFER_ATOMICS32
+	precise float DepthPlaneX = Verts[0].z;
+	precise float DepthPlaneY = (Verts[1].z - Verts[0].z) * ScaleToUnit;
+	precise float DepthPlaneZ = (Verts[2].z - Verts[0].z) * ScaleToUnit;
+	Tri.DepthPlane = float3(DepthPlaneX, DepthPlaneY, DepthPlaneZ);
+#else
+	Tri.DepthPlane = float3( Verts[0].z, Verts[1].z - Verts[0].z, Verts[2].z - Verts[0].z );
 	Tri.DepthPlane.yz *= ScaleToUnit;
+#endif
 
 	return Tri;
 }

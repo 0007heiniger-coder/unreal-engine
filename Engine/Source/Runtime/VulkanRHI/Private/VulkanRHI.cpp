@@ -14,6 +14,7 @@
 #include "VulkanContext.h"
 #include "VulkanBarriers.h"
 #include "Misc/CommandLine.h"
+#include "Misc/CoreDelegates.h"
 #include "GenericPlatform/GenericPlatformDriver.h"
 #include "Modules/ModuleManager.h"
 #include "VulkanPipelineState.h"
@@ -526,6 +527,12 @@ void FVulkanDynamicRHI::PostInit()
 
 void FVulkanDynamicRHI::Shutdown()
 {
+	if (UnloadResourcesDelegateHandle.IsValid())
+	{
+		FCoreDelegates::ApplicationShouldUnloadResourcesDelegate.Remove(UnloadResourcesDelegateHandle);
+		UnloadResourcesDelegateHandle.Reset();
+	}
+
 	if (FParse::Param(FCommandLine::Get(), TEXT("savevulkanpsocacheonexit")))
 	{
 		SavePipelineCache();
@@ -1109,6 +1116,11 @@ void FVulkanDynamicRHI::InitInstance()
 
 		FHardwareInfo::RegisterHardwareInfo(NAME_RHI, TEXT("Vulkan"));
 
+		UnloadResourcesDelegateHandle = FCoreDelegates::ApplicationShouldUnloadResourcesDelegate.AddLambda([this]()
+		{
+			bPendingMemoryTrim.store(true, std::memory_order_release);
+		});
+
 		SavePipelineCacheCmd = IConsoleManager::Get().RegisterConsoleCommand(
 			TEXT("r.Vulkan.SavePipelineCache"),
 			TEXT("Save pipeline cache."),
@@ -1195,7 +1207,7 @@ void FVulkanDynamicRHI::RHIEndFrame_RenderThread(FRHICommandListImmediate& RHICm
 
 		check(Context.IsImmediate());
 
-		bool bTrimMemory = true;
+		const bool bTrimMemory = bPendingMemoryTrim.exchange(false, std::memory_order_acq_rel);
 		Context.FreeUnusedCmdBuffers(bTrimMemory);
 
 		Context.Device.GetStagingManager().ProcessPendingFree(false, true);
@@ -1219,6 +1231,17 @@ void FVulkanDynamicRHI::RHIEndFrame_RenderThread(FRHICommandListImmediate& RHICm
 		Context.Device.GetPipelineStateCache()->TickLRU();
 
 		Context.Device.GetTempBlockAllocator().UpdateBlocks();
+
+		if (FVulkanTransientHeapCache* HeapCache = Context.Device.GetTransientHeapCache())
+		{
+			HeapCache->GarbageCollect();
+		}
+
+		if (bTrimMemory)
+		{
+			Context.Device.GetTempBlockAllocator().TrimAvailableBlocks(0);
+			Context.Device.GetDeviceMemoryManager().TrimCachedBlocks();
+		}
 	});
 
 	FDynamicRHI::RHIEndFrame_RenderThread(RHICmdList);

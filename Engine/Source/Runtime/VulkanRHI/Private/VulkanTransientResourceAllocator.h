@@ -12,16 +12,18 @@ class FVulkanTransientHeap final
 	, public FRefCountedObject
 {
 public:
-	FVulkanTransientHeap(const FInitializer& Initializer, FVulkanDevice& InDevice);
+	FVulkanTransientHeap(const FInitializer& Initializer, FVulkanDevice& InDevice, uint32 InOptimalImageMemoryTypeBits = 0);
 	~FVulkanTransientHeap();
 
 	VkDeviceMemory GetMemoryHandle();
+	uint32 GetMemoryTypeIndex() const { return MemoryTypeIndex; }
 	static VulkanRHI::FVulkanAllocation GetVulkanAllocation(const FRHITransientHeapAllocation& TransientInitializer);
 
 private:
 	FVulkanDevice& Device;
 	VkBuffer VulkanBuffer = VK_NULL_HANDLE;
 	uint32 HandleID = 0;
+	uint32 MemoryTypeIndex = 0;
 	VkMemoryRequirements MemoryRequirements;
 	VulkanRHI::FVulkanAllocation InternalAllocation;
 };
@@ -38,7 +40,8 @@ public:
 	FVulkanDevice& Device;
 
 private:
-	FVulkanTransientHeapCache(const FInitializer& Initializer, FVulkanDevice& InDevice);
+	FVulkanTransientHeapCache(const FInitializer& Initializer, FVulkanDevice& InDevice, uint32 InOptimalImageMemoryTypeBits);
+	uint32 OptimalImageMemoryTypeBits = 0;
 };
 
 
@@ -53,7 +56,13 @@ public:
 	{
 		switch (InType)
 		{
+#if PLATFORM_ANDROID
+		// Keep transient buffers in UE's pooled buffer allocator on Android mobile GPUs (matching MetalRHI),
+		// avoiding VkBuffer/VkImage UBWC/AFBC aliasing hazards while still aliasing all large transient textures.
+		case ERHITransientResourceType::Buffer: return false;
+#else
 		case ERHITransientResourceType::Buffer: return true;
+#endif
 		case ERHITransientResourceType::Texture: return true;
 		default: checkNoEntry(); return false;
 		}

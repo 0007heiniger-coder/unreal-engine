@@ -180,6 +180,12 @@ static TAutoConsoleVariable<bool> CVarLumenSceneRadiosityDebug(
 	TEXT("Whether to enable debug mode, which prints various extra debug information from shaders."),
 	ECVF_RenderThreadSafe);
 
+static TAutoConsoleVariable<int32> CVarLumenRadiosityCompactFilteredTraceAtlas(
+	TEXT("r.LumenScene.Radiosity.CompactFilteredTraceAtlas"),
+	1,
+	TEXT("When enabled, sizes the transient FilteredTraceRadianceAtlas strictly to MaxRadiosityTiles * NumViews rather than the full persistent ProbeTracingAtlasSize (~64x VRAM reduction, 100% bit-exact)."),
+	ECVF_RenderThreadSafe);
+
 // Used for all Lumen Radiosity shaders
 BEGIN_SHADER_PARAMETER_STRUCT(FLumenRadiosityCommonParameters, )
 	SHADER_PARAMETER_STRUCT_REF(FViewUniformShaderParameters, View)
@@ -474,7 +480,8 @@ class FLumenRadiositySpatialFilterProbeRadiance : public FGlobalShader
 	class FPlaneWeighting : SHADER_PERMUTATION_BOOL("FILTERING_PLANE_WEIGHTING");
 	class FProbeOcclusion : SHADER_PERMUTATION_BOOL("FILTERING_PROBE_OCCLUSION");
 	class FKernelSize : SHADER_PERMUTATION_INT("FILTERING_KERNEL_SIZE", 3);
-	using FPermutationDomain = TShaderPermutationDomain<FPlaneWeighting, FProbeOcclusion, FKernelSize>;
+	class FCompactFilteredTraceAtlas : SHADER_PERMUTATION_BOOL("COMPACT_FILTERED_TRACE_ATLAS");
+	using FPermutationDomain = TShaderPermutationDomain<FPlaneWeighting, FProbeOcclusion, FKernelSize, FCompactFilteredTraceAtlas>;
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
@@ -510,6 +517,9 @@ class FLumenRadiosityConvertToSH : public FGlobalShader
 		SHADER_PARAMETER_STRUCT_INCLUDE(FLumenRadiosityTexelTraceParameters, RadiosityTexelTraceParameters)
 		RDG_BUFFER_ACCESS(IndirectArgs, ERHIAccess::IndirectArgs)
 	END_SHADER_PARAMETER_STRUCT()
+
+	class FCompactFilteredTraceAtlas : SHADER_PERMUTATION_BOOL("COMPACT_FILTERED_TRACE_ATLAS");
+	using FPermutationDomain = TShaderPermutationDomain<FCompactFilteredTraceAtlas>;
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
@@ -897,12 +907,28 @@ void LumenRadiosity::AddRadiosityPass(
 		}
 	}
 
+	FRDGTextureRef ConvertToSHTraceRadianceAtlas = RadiosityTexelTraceParameters.TraceRadianceAtlas;
+	bool bConvertToSHCompactFilteredTraceAtlas = false;
+
 	if (GLumenRadiositySpatialFilterProbes && GLumenRadiositySpatialFilterProbesKernelSize > 0)
 	{
-		//@todo - use temporary buffer based off of CardUpdateContext.UpdateAtlasSize which is smaller
+		const uint32 CompactGridWidthInTiles = 64u;
+		const uint32 TileDimInTexels = RadiosityTileSizeInProbes * RadiosityFrameTemporaries.HemisphereProbeResolution;
+		const uint32 TotalMaxRadiosityTiles = FMath::Max(1u, static_cast<uint32>(NumViewOrigins) * MaxRadiosityTiles);
+		const uint32 MaxTexDim = GetMax2DTextureDimension();
+		const FIntPoint CompactFilteredAtlasSize(
+			FMath::Min(CompactGridWidthInTiles, TotalMaxRadiosityTiles) * TileDimInTexels,
+			FMath::DivideAndRoundUp(TotalMaxRadiosityTiles, CompactGridWidthInTiles) * TileDimInTexels);
+
+		const bool bUseCompactFilteredTraceAtlas = CVarLumenRadiosityCompactFilteredTraceAtlas.GetValueOnRenderThread() != 0
+			&& CompactFilteredAtlasSize.X > 0 && CompactFilteredAtlasSize.Y > 0
+			&& static_cast<uint32>(CompactFilteredAtlasSize.X) <= MaxTexDim
+			&& static_cast<uint32>(CompactFilteredAtlasSize.Y) <= MaxTexDim
+			&& static_cast<int64>(CompactFilteredAtlasSize.X) * CompactFilteredAtlasSize.Y < static_cast<int64>(RadiosityFrameTemporaries.ProbeTracingAtlasSize.X) * RadiosityFrameTemporaries.ProbeTracingAtlasSize.Y;
+
 		FRDGTextureRef FilteredTraceRadianceAtlas = GraphBuilder.CreateTexture(
 			FRDGTextureDesc::Create2D(
-				RadiosityFrameTemporaries.ProbeTracingAtlasSize,
+				bUseCompactFilteredTraceAtlas ? CompactFilteredAtlasSize : RadiosityFrameTemporaries.ProbeTracingAtlasSize,
 				Lumen::GetLightingDataFormat(),
 				FClearValueBinding::Black,
 				TexCreate_ShaderResource | TexCreate_UAV),
@@ -925,6 +951,7 @@ void LumenRadiosity::AddRadiosityPass(
 			PermutationVector.Set<FLumenRadiositySpatialFilterProbeRadiance::FPlaneWeighting>(GRadiosityFilteringProbePlaneWeighting != 0);
 			PermutationVector.Set<FLumenRadiositySpatialFilterProbeRadiance::FProbeOcclusion>(RadiosityFrameTemporaries.bUseProbeOcclusion);
 			PermutationVector.Set<FLumenRadiositySpatialFilterProbeRadiance::FKernelSize>(FMath::Clamp<int32>(GLumenRadiositySpatialFilterProbesKernelSize, 0, 2));
+			PermutationVector.Set<FLumenRadiositySpatialFilterProbeRadiance::FCompactFilteredTraceAtlas>(bUseCompactFilteredTraceAtlas);
 			auto ComputeShader = GlobalShaderMap->GetShader<FLumenRadiositySpatialFilterProbeRadiance>(PermutationVector);
 
 			FComputeShaderUtils::AddPass(
@@ -937,7 +964,8 @@ void LumenRadiosity::AddRadiosityPass(
 				(uint32)ERadiosityIndirectArgs::NumTracesDiv64 + OriginIndex * (uint32)ERadiosityIndirectArgs::MAX * sizeof(FRHIDispatchIndirectParameters));
 		}
 
-		RadiosityTexelTraceParameters.TraceRadianceAtlas = FilteredTraceRadianceAtlas;
+		ConvertToSHTraceRadianceAtlas = FilteredTraceRadianceAtlas;
+		bConvertToSHCompactFilteredTraceAtlas = bUseCompactFilteredTraceAtlas;
 	}
 
 	FRDGTextureUAVRef RadiosityProbeSHRedAtlasUAV = GraphBuilder.CreateUAV(RadiosityFrameTemporaries.ProbeSHRedAtlas, ERDGUnorderedAccessViewFlags::SkipBarrier);
@@ -955,9 +983,12 @@ void LumenRadiosity::AddRadiosityPass(
 		PassParameters->View = FrameTemporaries.ViewOrigins[OriginIndex].ReferenceView->ViewUniformBuffer;
 		PassParameters->LumenCardScene = FrameTemporaries.LumenCardSceneUniformBuffer;
 		PassParameters->RadiosityTexelTraceParameters = RadiosityTexelTraceParameters;
+		PassParameters->RadiosityTexelTraceParameters.TraceRadianceAtlas = ConvertToSHTraceRadianceAtlas;
 		PassParameters->RadiosityTexelTraceParameters.ViewIndex = OriginIndex;
 
-		auto ComputeShader = GlobalShaderMap->GetShader<FLumenRadiosityConvertToSH>();
+		FLumenRadiosityConvertToSH::FPermutationDomain PermutationVector;
+		PermutationVector.Set<FLumenRadiosityConvertToSH::FCompactFilteredTraceAtlas>(bConvertToSHCompactFilteredTraceAtlas);
+		auto ComputeShader = GlobalShaderMap->GetShader<FLumenRadiosityConvertToSH>(PermutationVector);
 
 		FComputeShaderUtils::AddPass(
 			GraphBuilder,

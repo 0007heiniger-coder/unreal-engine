@@ -1127,6 +1127,16 @@ RENDERCORE_API void RenderUtilsInit()
 		GDBufferPlatformMask.Fill(MobileDBufferCVar && MobileDBufferCVar->GetInt());
 	}
 
+	// BaseAndroidEngine.ini / BaseIOSEngine.ini default r.DistanceFields=0 for ES3.1 mobile renderer;
+	// keep runtime parity with cook-time (SupportsVulkanSM5 / SupportsMetalMobileSM5 / SupportsMetalMobileSM6)
+	// while still honoring an explicit bEnableDistanceFields=false override below.
+	if (GMaxRHIShaderPlatform == SP_VULKAN_SM5_ANDROID
+		|| GMaxRHIShaderPlatform == SP_METAL_SM5_IOS
+		|| GMaxRHIShaderPlatform == SP_METAL_SM6_IOS)
+	{
+		GDistanceFieldsPlatformMask[(int32)GMaxRHIShaderPlatform] = true;
+	}
+
 	// Static platform capability is applied by RHISupportsRayTracing*(ShaderPlatform) in the accessors in IsRayTracingEnabledForProject(...)
 	// and ShouldCompileRayTracingShadersForProject(...).
 	if (RayTracingCVar && RayTracingCVar->GetInt())
@@ -1497,8 +1507,23 @@ bool DoesPlatformSupportNanite(EShaderPlatform Platform, bool bCheckForProjectSe
 	return bFullCheck;
 }
 
-bool NaniteAtomicsSupported()
+bool NaniteUsesVisBufferAtomics32(EShaderPlatform Platform)
 {
+	return FDataDrivenShaderPlatformInfo::IsValid(Platform)
+		&& FDataDrivenShaderPlatformInfo::GetSupportsNaniteVisBufferAtomics32(Platform);
+}
+
+bool NaniteAtomicsSupported(EShaderPlatform Platform)
+{
+	if (NaniteUsesVisBufferAtomics32(Platform))
+	{
+		return GRHISupportsPixelShaderUAVs
+			&& GRHISupportsWaveOperations
+			&& GRHISupportsScalarBlockLayout
+			&& UE::PixelFormat::HasCapabilities(PF_R32_UINT, EPixelFormatCapabilities::UAV | EPixelFormatCapabilities::TypedUAVLoad | EPixelFormatCapabilities::TextureAtomics)
+			&& UE::PixelFormat::HasCapabilities(PF_R32G32_UINT, EPixelFormatCapabilities::UAV);
+	}
+
 	// Are 64bit image atomics supported by the GPU/Driver/OS/API?
 	bool bAtomicsSupported = GRHISupportsAtomicUInt64;
 
@@ -1527,6 +1552,11 @@ bool NaniteAtomicsSupported()
 #endif
 
 	return bAtomicsSupported;
+}
+
+bool NaniteAtomicsSupported()
+{
+	return NaniteAtomicsSupported(GMaxRHIShaderPlatform);
 }
 
 bool NaniteWorkGraphMaterialsSupported()
@@ -1589,6 +1619,10 @@ bool NaniteVoxelsSupported()
 
 bool NaniteCurvesSupported()
 {
+	if (GMaxRHIShaderPlatform != SP_NumPlatforms && FDataDrivenShaderPlatformInfo::GetSupportsNaniteVisBufferAtomics32(GMaxRHIShaderPlatform))
+	{
+		return false;
+	}
 	static const auto AllowCurves = IConsoleManager::Get().FindTConsoleVariableDataInt(TEXT("r.Nanite.AllowCurves"));
 	static const bool bAllowCurves = (AllowCurves && AllowCurves->GetValueOnAnyThread() != 0);
 	return bAllowCurves;
@@ -1612,6 +1646,13 @@ bool UseNaniteBindlessRasterization(EShaderPlatform Platform)
 
 bool UseNaniteTessellation()
 {
+	// Nanite tessellation (ClusterRasterize bCanDice / NaniteDice / PatchRasterize) assumes WaveGetLaneCount() >= 32
+	// and deadlocks at GroupMemoryBarrierWithGroupSync on wave-4/8/16 mobile GPUs (e.g., Mali Valhall/Bifrost).
+	if (NaniteUsesVisBufferAtomics32(GMaxRHIShaderPlatform) && GRHIMinimumWaveSize > 0 && GRHIMinimumWaveSize < 32)
+	{
+		return false;
+	}
+
 	static const auto TessellationVar = IConsoleManager::Get().FindTConsoleVariableDataInt(TEXT("r.Nanite.Tessellation"));
 	static const auto ProgrammableVar = IConsoleManager::Get().FindTConsoleVariableDataInt(TEXT("r.Nanite.ProgrammableRaster"));
 	static const auto ComputeRasterVar = IConsoleManager::Get().FindTConsoleVariableDataInt(TEXT("r.Nanite.ComputeRasterization"));
@@ -1632,7 +1673,7 @@ bool DoesRuntimeSupportNanite(EShaderPlatform ShaderPlatform, bool bCheckForAtom
 	// Nanite is not supported with forward shading at this time.
 	const bool bForwardShadingEnabled = IsForwardShadingEnabled(ShaderPlatform);
 
-	return bSupportedPlatform && (!bCheckForAtomicSupport || NaniteAtomicsSupported()) && !bForwardShadingEnabled;
+	return bSupportedPlatform && (!bCheckForAtomicSupport || NaniteAtomicsSupported(ShaderPlatform)) && !bForwardShadingEnabled;
 }
 
 bool DoesTargetPlatformSupportNanite(const ITargetPlatform* TargetPlatform)
@@ -2813,7 +2854,7 @@ bool DoesPlatformSupportLumenGI(EShaderPlatform Platform, bool bSkipProjectCheck
 	}
 	#endif // WITH_EDITOR
 
-	const bool bMetalSM5 = Platform == SP_METAL_SM5 || ParentPreviewPlatform == SP_METAL_SM5;
+	const bool bMetalSM5 = Platform == SP_METAL_SM5 || Platform == SP_METAL_SM5_IOS || ParentPreviewPlatform == SP_METAL_SM5 || ParentPreviewPlatform == SP_METAL_SM5_IOS;
 	const bool bVulkanSM5 = Platform == SP_VULKAN_SM5 || Platform == SP_VULKAN_SM5_ANDROID || ParentPreviewPlatform == SP_VULKAN_SM5 || ParentPreviewPlatform == SP_VULKAN_SM5_ANDROID;
 	// The WebGPU desktop tier is SM5 (no SM6 on WebGPU) and runs software Lumen (the shared helper)
 	const bool bWebGPUSM5 = IsWebGPUSM5ShaderPlatform(Platform);

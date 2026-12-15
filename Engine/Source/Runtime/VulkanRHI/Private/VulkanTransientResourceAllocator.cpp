@@ -8,11 +8,51 @@
 #include "VulkanDevice.h"
 #include "VulkanMemory.h"
 
-FVulkanTransientHeap::FVulkanTransientHeap(const FInitializer& Initializer, FVulkanDevice& InDevice)
+static uint32 ProbeOptimalImageMemoryTypeBits(FVulkanDevice& InDevice)
+{
+	auto QueryFormatBits = [&InDevice](VkFormat Format, VkImageUsageFlags Usage) -> uint32
+	{
+		VkImageCreateInfo ImageInfo;
+		ZeroVulkanStruct(ImageInfo, VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO);
+		ImageInfo.flags = VK_IMAGE_CREATE_ALIAS_BIT;
+		ImageInfo.imageType = VK_IMAGE_TYPE_2D;
+		ImageInfo.format = Format;
+		ImageInfo.extent = { 64, 64, 1 };
+		ImageInfo.mipLevels = 1;
+		ImageInfo.arrayLayers = 1;
+		ImageInfo.samples = VK_SAMPLE_COUNT_1_BIT;
+		ImageInfo.tiling = VK_IMAGE_TILING_OPTIMAL;
+		ImageInfo.usage = Usage;
+		ImageInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+		ImageInfo.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+
+		VkImage ProbeImage = VK_NULL_HANDLE;
+		if (VulkanRHI::vkCreateImage(InDevice.GetHandle(), &ImageInfo, VULKAN_CPU_ALLOCATOR, &ProbeImage) != VK_SUCCESS || ProbeImage == VK_NULL_HANDLE)
+		{
+			return 0;
+		}
+		VkMemoryRequirements Reqs;
+		FMemory::Memzero(Reqs);
+		VulkanRHI::vkGetImageMemoryRequirements(InDevice.GetHandle(), ProbeImage, &Reqs);
+		VulkanRHI::vkDestroyImage(InDevice.GetHandle(), ProbeImage, VULKAN_CPU_ALLOCATOR);
+		return Reqs.memoryTypeBits;
+	};
+
+	const uint32 ColorBits = QueryFormatBits(
+		VK_FORMAT_R8G8B8A8_UNORM,
+		VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+	const uint32 DepthBits = QueryFormatBits(
+		VK_FORMAT_D32_SFLOAT,
+		VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+	const uint32 BothBits = ColorBits & DepthBits;
+	return (BothBits != 0) ? BothBits : ColorBits;
+}
+
+FVulkanTransientHeap::FVulkanTransientHeap(const FInitializer& Initializer, FVulkanDevice& InDevice, uint32 InOptimalImageMemoryTypeBits)
 	: FRHITransientHeap(Initializer)
 	, Device(InDevice)
 {
-	EBufferUsageFlags UEBufferUsageFlags = BUF_UniformBuffer | BUF_VertexBuffer | BUF_IndexBuffer | BUF_DrawIndirect 
+	EBufferUsageFlags UEBufferUsageFlags = BUF_UniformBuffer | BUF_VertexBuffer | BUF_IndexBuffer | BUF_DrawIndirect
 		| BUF_UnorderedAccess | BUF_StructuredBuffer | BUF_ShaderResource | BUF_KeepCPUAccessible;
 
 	if (InDevice.GetOptionalExtensions().HasRaytracingExtensions())
@@ -33,8 +73,40 @@ FVulkanTransientHeap::FVulkanTransientHeap(const FInitializer& Initializer, FVul
 	// Find the alignment that works for everyone
 	const uint32 MinBufferAlignment = FMath::Max<uint32>(Initializer.Alignment, VulkanRHI::FMemoryManager::CalculateBufferAlignment(InDevice, UEBufferUsageFlags, bZeroSize));
 
-	const VulkanRHI::EVulkanAllocationFlags AllocFlags = VulkanRHI::EVulkanAllocationFlags::Dedicated | VulkanRHI::EVulkanAllocationFlags::AutoBind;
-	InDevice.GetMemoryManager().AllocateBufferMemory(InternalAllocation, VulkanBuffer, AllocFlags, TEXT("VulkanTransientHeap"), MinBufferAlignment);
+	bool bAllocated = false;
+	if (InOptimalImageMemoryTypeBits != 0 && InDevice.HasUnifiedMemory())
+	{
+		FMemory::Memzero(MemoryRequirements);
+		VulkanRHI::vkGetBufferMemoryRequirements(InDevice.GetHandle(), VulkanBuffer, &MemoryRequirements);
+		const uint32 CommonBits = MemoryRequirements.memoryTypeBits & InOptimalImageMemoryTypeBits;
+		if (CommonBits != 0)
+		{
+			uint32 ChosenType = 0;
+			const VkMemoryPropertyFlags HostCoherentDeviceLocal = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+			if (InDevice.GetDeviceMemoryManager().GetMemoryTypeFromProperties(CommonBits, HostCoherentDeviceLocal, &ChosenType) == VK_SUCCESS)
+			{
+				bAllocated = InDevice.GetMemoryManager().AllocateTransientHeapMemory(InternalAllocation, VulkanBuffer, CommonBits, HostCoherentDeviceLocal, MinBufferAlignment, TEXT("VulkanTransientHeap"));
+			}
+			else if (InDevice.GetDeviceMemoryManager().GetMemoryTypeFromProperties(CommonBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &ChosenType) == VK_SUCCESS)
+			{
+				bAllocated = InDevice.GetMemoryManager().AllocateTransientHeapMemory(InternalAllocation, VulkanBuffer, CommonBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, MinBufferAlignment, TEXT("VulkanTransientHeap"));
+			}
+		}
+	}
+
+	if (!bAllocated)
+	{
+		const VulkanRHI::EVulkanAllocationFlags AllocFlags = VulkanRHI::EVulkanAllocationFlags::Dedicated | VulkanRHI::EVulkanAllocationFlags::AutoBind;
+		InDevice.GetMemoryManager().AllocateBufferMemory(InternalAllocation, VulkanBuffer, AllocFlags, TEXT("VulkanTransientHeap"), MinBufferAlignment);
+	}
+
+	if (VulkanRHI::FVulkanSubresourceAllocator* SubAlloc = InternalAllocation.GetSubresourceAllocator(&Device))
+	{
+		MemoryTypeIndex = SubAlloc->GetMemoryTypeIndex();
+		const bool bIsMapped = SubAlloc->GetMemoryAllocation() ? SubAlloc->GetMemoryAllocation()->IsMapped() : false;
+		UE_LOGF(LogVulkanRHI, Display, "Created VulkanTransientHeap (%llu MB, MemType=%u, Mapped=%d, ImageTypeBits=0x%x)",
+			(uint64)(Initializer.Size / (1024 * 1024)), MemoryTypeIndex, bIsMapped ? 1 : 0, InOptimalImageMemoryTypeBits);
+	}
 }
 
 FVulkanTransientHeap::~FVulkanTransientHeap()
@@ -70,24 +142,31 @@ FVulkanTransientHeapCache* FVulkanTransientHeapCache::Create(FVulkanDevice& InDe
 {
 	FRHITransientHeapCache::FInitializer Initializer = FRHITransientHeapCache::FInitializer::CreateDefault();
 
+#if PLATFORM_ANDROID
+	// Use 32 MB incremental transient heaps on Android (matches Metal mobile) to avoid 128 MB RSS commit spikes.
+	Initializer.MinimumHeapSize = FMath::Min<uint64>(Initializer.MinimumHeapSize, 32ull * 1024ull * 1024ull);
+#endif
+
 	// Respect a minimum alignment
 	Initializer.HeapAlignment = FMath::Max((uint32)InDevice.GetLimits().bufferImageGranularity, 256u);
 
 	// Mix resource types onto the same heap.
 	Initializer.bSupportsAllHeapFlags = true;
 
-	return new FVulkanTransientHeapCache(Initializer, InDevice);
+	const uint32 OptimalImageTypeBits = InDevice.HasUnifiedMemory() ? ProbeOptimalImageMemoryTypeBits(InDevice) : 0u;
+	return new FVulkanTransientHeapCache(Initializer, InDevice, OptimalImageTypeBits);
 }
 
-FVulkanTransientHeapCache::FVulkanTransientHeapCache(const FRHITransientHeapCache::FInitializer& Initializer, FVulkanDevice& InDevice)
+FVulkanTransientHeapCache::FVulkanTransientHeapCache(const FInitializer& Initializer, FVulkanDevice& InDevice, uint32 InOptimalImageMemoryTypeBits)
 	: FRHITransientHeapCache(Initializer)
 	, Device(InDevice)
+	, OptimalImageMemoryTypeBits(InOptimalImageMemoryTypeBits)
 {
 }
 
 FRHITransientHeap* FVulkanTransientHeapCache::CreateHeap(const FRHITransientHeap::FInitializer& HeapInitializer)
 {
-	return new FVulkanTransientHeap(HeapInitializer, Device);
+	return new FVulkanTransientHeap(HeapInitializer, Device, OptimalImageMemoryTypeBits);
 }
 
 
@@ -99,15 +178,18 @@ FVulkanTransientResourceAllocator::FVulkanTransientResourceAllocator(FVulkanTran
 
 FRHITransientTexture* FVulkanTransientResourceAllocator::CreateTexture(const FRHITextureCreateInfo& InCreateInfo, const TCHAR* InDebugName, const FRHITransientAllocationFences& Fences)
 {
-	FDynamicRHI::FRHICalcTextureSizeResult MemReq = GDynamicRHI->RHICalcTexturePlatformSize(InCreateInfo, 0);
+	FDynamicRHI::FRHICalcTextureSizeResult MemReq = FVulkanDynamicRHI::Get().CalcTransientTexturePlatformSize(InCreateInfo);
+	const uint32 Granularity = FMath::Max((uint32)Device.GetLimits().bufferImageGranularity, 1u);
+	const uint32 Alignment = FMath::Max(MemReq.Align, Granularity);
+	const uint64 Size = Align(MemReq.Size, (uint64)Granularity);
 
-	return CreateTextureInternal(InCreateInfo, InDebugName, Fences, MemReq.Size, MemReq.Align,
-		[InCreateInfo, InDebugName, MemReq](const FRHITransientHeap::FResourceInitializer& Initializer)
+	return CreateTextureInternal(InCreateInfo, InDebugName, Fences, Size, Alignment,
+		[InCreateInfo, InDebugName, Size](const FRHITransientHeap::FResourceInitializer& Initializer)
 	{
 		FRHITextureCreateDesc CreateDesc(InCreateInfo, ERHIAccess::Discard, InDebugName);
 
 		FRHITexture* Texture = FVulkanDynamicRHI::Get().CreateTextureInternal(CreateDesc, Initializer.Allocation);
-		return new FRHITransientTexture(Texture, 0/*GpuVirtualAddress*/, Initializer.Hash, MemReq.Size, ERHITransientAllocationType::Heap, InCreateInfo);
+		return new FRHITransientTexture(Texture, 0/*GpuVirtualAddress*/, Initializer.Hash, Size, ERHITransientAllocationType::Heap, InCreateInfo);
 	});
 }
 
@@ -121,8 +203,9 @@ FRHITransientBuffer* FVulkanTransientResourceAllocator::CreateBuffer(const FRHIB
 	checkf(!EnumHasAnyFlags(CreateDesc.Usage, BUF_Volatile), TEXT("The volatile flag is not supported for transient resources."));
 
 	const bool bZeroSize = (CreateDesc.Size == 0);
-	const uint32 Alignment = VulkanRHI::FMemoryManager::CalculateBufferAlignment(Device, CreateDesc.Usage, bZeroSize);
-	uint64 Size = Align(CreateDesc.Size, Alignment);
+	const uint32 Granularity = FMath::Max((uint32)Device.GetLimits().bufferImageGranularity, 1u);
+	const uint32 Alignment = FMath::Max(VulkanRHI::FMemoryManager::CalculateBufferAlignment(Device, CreateDesc.Usage, bZeroSize), Granularity);
+	uint64 Size = Align(CreateDesc.Size, (uint64)Alignment);
 
 	return CreateBufferInternal(CreateDesc, InDebugName, Fences, Size, Alignment,
 	[&Device=Device, CreateDesc, InDebugName, Size](const FRHITransientHeap::FResourceInitializer& Initializer)

@@ -31,6 +31,11 @@ namespace FAndroidProfileSelectorSourceProperties
 	static FStringView SRC_InsetsRight(TEXT("SRC_InsetsRight"));
 	static FStringView SRC_InsetsBottom(TEXT("SRC_InsetsBottom"));
 	static FStringView SRC_VKQuality(TEXT("SRC_VKQuality"));
+	static FStringView SRC_VulkanScalarBlockLayout(TEXT("SRC_VulkanScalarBlockLayout"));
+	static FStringView SRC_VulkanInt64Atomics(TEXT("SRC_VulkanInt64Atomics"));
+	static FStringView SRC_VulkanImageInt64Atomics(TEXT("SRC_VulkanImageInt64Atomics"));
+	static FStringView SRC_VulkanSubgroupMin(TEXT("SRC_VulkanSubgroupMin"));
+	static FStringView SRC_VulkanSM5Capable(TEXT("SRC_VulkanSM5Capable"));
 };
 
 class FAndroidDeviceProfileSelector

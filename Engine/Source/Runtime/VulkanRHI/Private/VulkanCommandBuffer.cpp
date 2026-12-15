@@ -260,7 +260,7 @@ void FVulkanCommandBuffer::Begin(FVulkanQueryPool* OptionalQueryPool, VkRenderPa
 		FScopeLock ScopeLock(CommandBufferPool.GetCS());
 		if (State == EState::NeedReset)
 		{
-			VulkanRHI::vkResetCommandBuffer(CommandBufferHandle, VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT);
+			VulkanRHI::vkResetCommandBuffer(CommandBufferHandle, 0);
 		}
 		else
 		{
@@ -697,25 +697,26 @@ void FVulkanCommandBufferPool::FreeUnusedCmdBuffers(FVulkanQueue* InQueue, bool 
 {
 #if VULKAN_DELETE_STALE_CMDBUFFERS
 	FScopeLock ScopeLock(&CS);
-	
-	if (bTrimMemory)
-	{
-		VulkanRHI::vkTrimCommandPool(Device.GetHandle(), Handle, 0);
-		return;
-	}
 
 	const double CurrentTime = FPlatformTime::Seconds();
 
+	bool bFreedAny = false;
 	for (int32 Index = CmdBuffers.Num() - 1; Index >= 0; --Index)
 	{
 		FVulkanCommandBuffer* CmdBuffer = CmdBuffers[Index];
 		if ((CmdBuffer->State == FVulkanCommandBuffer::EState::ReadyForBegin || CmdBuffer->State == FVulkanCommandBuffer::EState::NeedReset) &&
-			((CurrentTime - CmdBuffer->SubmittedTime) > CMD_BUFFER_TIME_TO_WAIT_BEFORE_DELETING))
+			(bTrimMemory || ((CurrentTime - CmdBuffer->SubmittedTime) > CMD_BUFFER_TIME_TO_WAIT_BEFORE_DELETING)))
 		{
 			CmdBuffer->FreeMemory();
 			CmdBuffers.RemoveAtSwap(Index, EAllowShrinking::No);
 			FreeCmdBuffers.Add(CmdBuffer);
+			bFreedAny = true;
 		}
+	}
+
+	if (bTrimMemory || bFreedAny)
+	{
+		VulkanRHI::vkTrimCommandPool(Device.GetHandle(), Handle, 0);
 	}
 #endif
 }

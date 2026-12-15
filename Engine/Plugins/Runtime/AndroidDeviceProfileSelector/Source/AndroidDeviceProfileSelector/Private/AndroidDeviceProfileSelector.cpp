@@ -83,8 +83,21 @@ FString FAndroidDeviceProfileSelector::FindMatchingProfile(const FString& Fallba
 	FString Chipset = GetSelectorPropertiesValueChecked(FAndroidProfileSelectorSourceProperties::SRC_Chipset);
 	FString TotalPhysicalGB = GetSelectorPropertiesValueChecked(FAndroidProfileSelectorSourceProperties::SRC_TotalPhysicalGB);
 	FString HMDSystemName = GetSelectorPropertiesValueChecked(FAndroidProfileSelectorSourceProperties::SRC_HMDSystemName);
+	auto GetSelectorPropertiesValueOrDefault = [](const FStringView& InStringView, const TCHAR* DefaultValue) -> FString
+		{
+			if (const FString* Found = SelectorProperties.FindByHash(GetTypeHash(InStringView), InStringView))
+			{
+				return *Found;
+			}
+			return FString(DefaultValue);
+		};
 	FString SM5Available = GetSelectorPropertiesValueChecked(FAndroidProfileSelectorSourceProperties::SRC_SM5Available);
 	FString VKQuality = GetSelectorPropertiesValueChecked(FAndroidProfileSelectorSourceProperties::SRC_VKQuality);
+	FString VulkanScalarBlockLayout = GetSelectorPropertiesValueOrDefault(FAndroidProfileSelectorSourceProperties::SRC_VulkanScalarBlockLayout, TEXT("false"));
+	FString VulkanInt64Atomics = GetSelectorPropertiesValueOrDefault(FAndroidProfileSelectorSourceProperties::SRC_VulkanInt64Atomics, TEXT("false"));
+	FString VulkanImageInt64Atomics = GetSelectorPropertiesValueOrDefault(FAndroidProfileSelectorSourceProperties::SRC_VulkanImageInt64Atomics, TEXT("false"));
+	FString VulkanSubgroupMin = GetSelectorPropertiesValueOrDefault(FAndroidProfileSelectorSourceProperties::SRC_VulkanSubgroupMin, TEXT("0"));
+	FString VulkanSM5Capable = GetSelectorPropertiesValueOrDefault(FAndroidProfileSelectorSourceProperties::SRC_VulkanSM5Capable, TEXT("false"));
 
 	for (const FProfileMatch& Profile : GetAndroidDeviceProfileMatchingRules()->MatchProfile)
 	{
@@ -147,6 +160,21 @@ FString FAndroidDeviceProfileSelector::FindMatchingProfile(const FString& Fallba
 				break;
 			case ESourceType::SRC_TotalPhysicalGB:
 				SourceString = &TotalPhysicalGB;
+				break;
+			case ESourceType::SRC_VulkanScalarBlockLayout:
+				SourceString = &VulkanScalarBlockLayout;
+				break;
+			case ESourceType::SRC_VulkanInt64Atomics:
+				SourceString = &VulkanInt64Atomics;
+				break;
+			case ESourceType::SRC_VulkanImageInt64Atomics:
+				SourceString = &VulkanImageInt64Atomics;
+				break;
+			case ESourceType::SRC_VulkanSubgroupMin:
+				SourceString = &VulkanSubgroupMin;
+				break;
+			case ESourceType::SRC_VulkanSM5Capable:
+				SourceString = &VulkanSM5Capable;
 				break;
 			case ESourceType::SRC_ConfigRuleVar:
 				{

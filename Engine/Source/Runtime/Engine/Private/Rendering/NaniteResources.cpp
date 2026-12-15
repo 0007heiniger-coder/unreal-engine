@@ -252,6 +252,11 @@ namespace Nanite
 {
 ERayTracingMode GetRayTracingMode()
 {
+	if (NaniteUsesVisBufferAtomics32(GMaxRHIShaderPlatform))
+	{
+		return ERayTracingMode::Fallback;
+	}
+
 	const ERayTracingMode RequestedMode = (ERayTracingMode)GNaniteRayTracingMode;
 	ERayTracingMode Mode = RequestedMode;
 
@@ -337,8 +342,11 @@ FResourcePrimitiveInfo::FResourcePrimitiveInfo(const FResources& Resources) :
 void FResources::InitResources(const UObject* Owner)
 {
 	// TODO: Should remove bulk data from built data if platform cannot run Nanite in any capacity
-	if (!DoesPlatformSupportNanite(GMaxRHIShaderPlatform))
+	if (!DoesRuntimeSupportNanite(GMaxRHIShaderPlatform, true, true))
 	{
+#if !WITH_EDITOR
+		RootData.Empty();
+#endif
 		return;
 	}
 
@@ -366,7 +374,7 @@ void FResources::InitResources(const UObject* Owner)
 bool FResources::ReleaseResources()
 {
 	// TODO: Should remove bulk data from built data if platform cannot run Nanite in any capacity
-	if (!DoesPlatformSupportNanite(GMaxRHIShaderPlatform))
+	if (!DoesRuntimeSupportNanite(GMaxRHIShaderPlatform, true, true))
 	{
 		return false;
 	}

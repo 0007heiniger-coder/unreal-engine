@@ -316,8 +316,17 @@
 
 #define NANITE_CANDIDATE_STREAM_COUNT					4u	// [pass][class]
 
+#ifndef PLATFORM_NANITE_VISBUFFER_ATOMICS32
+	#define PLATFORM_NANITE_VISBUFFER_ATOMICS32 0
+#endif
+
+// TWOPASS32 phase values passed in PassData.y (GetRootConstant1()) when PLATFORM_NANITE_VISBUFFER_ATOMICS32 is active.
+#define NANITE_ATOMICS32_PHASE_DEPTH_FIRST		0u	// Cleared target: InterlockedMax(Depth32, d)
+#define NANITE_ATOMICS32_PHASE_DEPTH_OVERLAY	1u	// Non-cleared / Post pass: InterlockedMax(Depth32, d, prev); if (d > prev) Id32 = 0
+#define NANITE_ATOMICS32_PHASE_ID				2u	// ID pass: if (Depth32 == d) InterlockedMax(Id32, id)
+
 #ifndef NANITE_CANDIDATE_RANGE_RECORDS
-	#define NANITE_CANDIDATE_RANGE_RECORDS (!COMPILER_METAL) // Workaround for Metal shader converter not supporting 64-bit buffer atomics
+	#define NANITE_CANDIDATE_RANGE_RECORDS (!COMPILER_METAL && !PLATFORM_NANITE_VISBUFFER_ATOMICS32) // Workaround for platforms without 64-bit buffer atomics
 #endif
 
 // Header layout: {start mask, record index, range progress}.

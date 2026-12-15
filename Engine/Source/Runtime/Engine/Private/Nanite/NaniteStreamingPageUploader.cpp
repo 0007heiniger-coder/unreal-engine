@@ -101,6 +101,7 @@ class FTranscodePageToGPU_CS : public FGlobalShader
 	{
 		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
 		OutEnvironment.SetDefine(TEXT("VF_SUPPORTS_PRIMITIVE_SCENE_DATA"), 1);
+		OutEnvironment.SetDefine(TEXT("NANITE_TRANSCODE_USE_GROUPSHARED_PREFIX_SUM"), 0);
 
 		OutEnvironment.CompilerFlags.Add(CFLAG_ForceDXC);
 		OutEnvironment.CompilerFlags.Add(CFLAG_HLSL2021);
@@ -111,6 +112,12 @@ IMPLEMENT_GLOBAL_SHADER(FTranscodePageToGPU_CS, "/Engine/Private/Nanite/NaniteTr
 
 static int32 SelectTranscodeWaveSize()
 {
+#if PLATFORM_ANDROID
+	// Android Vulkan SM5 cannot enforce explicit WAVESIZE(GROUP_SIZE), so always pick GRHIMinimumWaveSize
+	// (e.g. 64 on Adreno 740/830, 32 on Xclipse, 16 on Mali) so GROUP_SIZE <= WaveGetLaneCount()
+	// and no lanes early-return before GroupMemoryBarrierWithGroupSync().
+	return GRHIMinimumWaveSize;
+#else
 	const int32 WaveSizeOverride = CVarNaniteStreamingTranscodeWaveSize.GetValueOnRenderThread();
 
 	int32 WaveSize = 0;
@@ -128,6 +135,7 @@ static int32 SelectTranscodeWaveSize()
 	}
 
 	return WaveSize;
+#endif
 }
 
 FStreamingPageUploader::FStreamingPageUploader()
@@ -150,7 +158,9 @@ void FStreamingPageUploader::Init(FRDGBuilder& GraphBuilder, uint32 InMaxPages, 
 		PageDependenciesBuffer = nullptr;
 	}
 
-	const uint32 PageAllocationSize = FMath::RoundUpToPowerOfTwo(MaxPageBytes); //TODO: Revisit po2 rounding once upload buffer refactor lands
+	// Align upload buffer to 256 KiB (< 4 MiB) or 1 MiB (>= 4 MiB) without inflating sub-256 KiB uploads past Po2.
+	const uint32 BucketAlign = (MaxPageBytes < (4u << 20)) ? (256u << 10) : (1u << 20);
+	const uint32 PageAllocationSize = FMath::Min(FMath::RoundUpToPowerOfTwo(MaxPageBytes), Align(MaxPageBytes, BucketAlign));
 		
 	// Add EBufferUsageFlags::Dynamic to skip the unneeded copy from upload to VRAM resource on d3d12 RHI
 	FRDGBufferDesc BufferDesc = FRDGBufferDesc::CreateByteAddressUploadDesc(PageAllocationSize);

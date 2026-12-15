@@ -96,7 +96,10 @@ float2 ShadowNearAndFarDepth;
 * Entry point for uniform manual PCF that supports lights using normal shadows.
 */
 // Do not force early_fragment_tests on mobile, as it does not work with depth fetch on MALI
-#if (FEATURE_LEVEL > FEATURE_LEVEL_ES3_1)
+#ifndef VULKAN_PROFILE_SM5_ANDROID
+	#define VULKAN_PROFILE_SM5_ANDROID 0
+#endif
+#if (FEATURE_LEVEL > FEATURE_LEVEL_ES3_1) && !VULKAN_PROFILE_SM5_ANDROID
 EARLYDEPTHSTENCIL
 #endif
 void Main(

@@ -81,6 +81,11 @@ static const TMap<FString,FString>& GetDeviceSelectorParams()
 		AndroidParams.Add(FString(FAndroidProfileSelectorSourceProperties::SRC_TotalPhysicalGB), FString::Printf(TEXT("%d"), TotalPhysicalGB));
 		AndroidParams.Add(FString(FAndroidProfileSelectorSourceProperties::SRC_SM5Available), FAndroidMisc::IsDesktopVulkanAvailable() ? TEXT("true") : TEXT("false"));
 		AndroidParams.Add(FString(FAndroidProfileSelectorSourceProperties::SRC_VKQuality), FAndroidMisc::GetVKQualityRecommendation());
+		AndroidParams.Add(FString(FAndroidProfileSelectorSourceProperties::SRC_VulkanScalarBlockLayout), FAndroidMisc::HasVulkanScalarBlockLayout() ? TEXT("true") : TEXT("false"));
+		AndroidParams.Add(FString(FAndroidProfileSelectorSourceProperties::SRC_VulkanInt64Atomics), FAndroidMisc::HasVulkanInt64Atomics() ? TEXT("true") : TEXT("false"));
+		AndroidParams.Add(FString(FAndroidProfileSelectorSourceProperties::SRC_VulkanImageInt64Atomics), FAndroidMisc::HasVulkanImageInt64Atomics() ? TEXT("true") : TEXT("false"));
+		AndroidParams.Add(FString(FAndroidProfileSelectorSourceProperties::SRC_VulkanSubgroupMin), FString::Printf(TEXT("%u"), FAndroidMisc::GetVulkanSubgroupMinSize()));
+		AndroidParams.Add(FString(FAndroidProfileSelectorSourceProperties::SRC_VulkanSM5Capable), FAndroidMisc::IsVulkanSM5Capable() ? TEXT("true") : TEXT("false"));
 
 #if PLATFORM_ANDROID
 		// allow ConfigRules to override cvars first

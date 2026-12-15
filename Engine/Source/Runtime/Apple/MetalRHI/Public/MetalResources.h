@@ -180,6 +180,8 @@ struct FMetalTextureCreateDesc : public FRHITextureCreateDesc
 	uint8 FormatKey = 0;
 };
 
+MTL::TextureUsage MetalConvertDescToUsage(const FRHITextureCreateDesc& InDesc);
+
 class FMetalResourceViewBase;
 class FMetalShaderResourceView;
 class FMetalUnorderedAccessView;
@@ -217,7 +219,7 @@ public:
 	/** 
 	 * Constructor that will create Texture and Color/DepthBuffers as needed
 	 */
-	FMetalSurface(FMetalDevice& Device, FMetalTextureCreateDesc const& CreateDesc);
+	FMetalSurface(FMetalDevice& Device, FMetalTextureCreateDesc const& CreateDesc, MTL::Heap* InPlacementHeap = nullptr, uint64 InPlacementOffset = 0, bool bInTransient = false);
 	
 	/**
 	 * Destructor

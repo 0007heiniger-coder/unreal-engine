@@ -46,6 +46,8 @@
 #include "RendererOnScreenNotification.h"
 #include "Nanite/NaniteRayTracing.h"
 #include "Lumen/Lumen.h"
+#include "Lumen/LumenSceneData.h"
+#include "VirtualShadowMaps/VirtualShadowMapCacheManager.h"
 #include "ScenePrivate.h"
 #include "SceneUniformBuffer.h"
 #include "SceneRenderTargetParameters.h"
@@ -166,6 +168,50 @@ void FRendererModule::StartupModule()
 		});
 	}));
 
+	static TAutoConsoleVariable<int32> CVarReleaseCachesOnMemoryPressure(
+		TEXT("r.Mobile.ReleaseCachesOnMemoryPressure"),
+		(PLATFORM_IOS || PLATFORM_ANDROID) ? 1 : 0,
+		TEXT("When enabled, releases persistent VSM physical pools and Lumen surface cache atlases when ApplicationShouldUnloadResourcesDelegate fires (backgrounding / critical memory pressure). Rebuilt cleanly on resume."),
+		ECVF_Default);
+
+	MemoryTrimDelegateHandle = FCoreDelegates::ApplicationShouldUnloadResourcesDelegate.AddLambda([this]()
+	{
+		if (!IsInGameThread())
+		{
+			return;
+		}
+		static const auto CVarRelease = IConsoleManager::Get().FindTConsoleVariableDataInt(TEXT("r.Mobile.ReleaseCachesOnMemoryPressure"));
+		if (!CVarRelease || CVarRelease->GetValueOnGameThread() == 0)
+		{
+			return;
+		}
+		static double LastCacheReleaseTime = -100.0;
+		const double NowSeconds = FPlatformTime::Seconds();
+		if ((NowSeconds - LastCacheReleaseTime) < 30.0)
+		{
+			return;
+		}
+		LastCacheReleaseTime = NowSeconds;
+		for (FSceneInterface* SceneInterface : AllocatedScenes)
+		{
+			if (FScene* Scene = static_cast<FScene*>(SceneInterface))
+			{
+				ENQUEUE_RENDER_COMMAND(FSceneReleaseCachesOnMemoryPressure)(
+					[Scene](FRHICommandListImmediate& RHICmdList)
+					{
+						if (FVirtualShadowMapArrayCacheManager* VSMCache = Scene->GetVirtualShadowMapCache())
+						{
+							VSMCache->ReleasePhysicalPoolsOnMemoryPressure();
+						}
+						for (FLumenSceneDataIterator LumenSceneData = Scene->GetLumenSceneDataIterator(); LumenSceneData; ++LumenSceneData)
+						{
+							LumenSceneData->ReleaseAtlas();
+						}
+					});
+			}
+		}
+	});
+
 	// Needs to run on startup, after static init.
 	GIdentityPrimitiveUniformBuffer.InitContents();
 	GDistanceCullFadedInUniformBuffer.InitContents();
@@ -210,6 +256,12 @@ void FRendererModule::ShutdownModule()
 #if UE_ENABLE_DEBUG_DRAWING
 	FAnimSequenceTransformProviderDebugView::Shutdown();
 #endif
+
+	if (MemoryTrimDelegateHandle.IsValid())
+	{
+		FCoreDelegates::ApplicationShouldUnloadResourcesDelegate.Remove(MemoryTrimDelegateHandle);
+		MemoryTrimDelegateHandle.Reset();
+	}
 
 	UnregisterStopRenderingThreadDelegate(StopRenderingThreadDelegate);
 

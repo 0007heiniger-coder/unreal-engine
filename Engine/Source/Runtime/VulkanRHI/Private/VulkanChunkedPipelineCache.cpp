@@ -509,7 +509,7 @@ public:
 	{
 		const bool bCanTestForExistence = UE::Vulkan::GetVulkanDevice()->GetOptionalExtensions().HasEXTPipelineCreationCacheControl;
 	
-		if(!bCanTestForExistence)
+		if (!bCanTestForExistence || (TotalNumUniquePSOs.Load(EMemoryOrder::Relaxed) == 0 && LastSaveSize == 0))
 		{
 			return true;
 		}

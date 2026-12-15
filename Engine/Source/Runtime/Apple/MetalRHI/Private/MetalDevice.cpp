@@ -328,6 +328,9 @@ void FMetalDevice::PostInit()
 	// Before any PSO compiles, so precached compute PSOs are harvested too.
 	InitializeMetalPipelineCache(*this);
 
+	CounterSampler = new FMetalCounterSampler(this, 4096);
+	Heap.Init(GetCommandQueue(EMetalQueueType::Direct));
+
 #if METAL_RHI_RAYTRACING
 	InitializeRayTracing();
 #endif
@@ -335,9 +338,6 @@ void FMetalDevice::PostInit()
 	BindlessDescriptorManager = new FMetalBindlessDescriptorManager(*this);
 	StaticSamplers = new FMetalStaticSamplers(*this);
 #endif
-	
-	CounterSampler = new FMetalCounterSampler(this, 4096);
-	Heap.Init(GetCommandQueue(EMetalQueueType::Direct));
 }
 
 void FMetalDevice::EnumerateFeatureSupport()

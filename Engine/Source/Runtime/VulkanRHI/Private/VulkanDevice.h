@@ -571,7 +571,10 @@ public:
 
 	bool SupportsParallelRendering() const
 	{
-		return OptionalDeviceExtensions.HasSeparateDepthStencilLayouts && OptionalDeviceExtensions.HasKHRSynchronization2 && OptionalDeviceExtensions.HasKHRRenderPass2;
+		return OptionalDeviceExtensions.HasSeparateDepthStencilLayouts
+			&& OptionalDeviceExtensions.HasKHRSynchronization2
+			&& OptionalDeviceExtensions.HasKHRRenderPass2
+			&& !FVulkanPlatform::RequiresMergedDepthStencilLayout();
 	}
 
 	bool SupportsGraphicPipelineLibraries() const
@@ -618,6 +621,7 @@ public:
 	}
 
 	FVulkanTransientHeapCache& GetOrCreateTransientHeapCache();
+	FVulkanTransientHeapCache* GetTransientHeapCache() const { return TransientHeapCache; }
 
 	const TArray<const ANSICHAR*>& GetDeviceExtensions() { return DeviceExtensions; }
 

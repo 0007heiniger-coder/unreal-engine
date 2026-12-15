@@ -27,7 +27,10 @@
 	#include "../VolumetricCloudCommon.ush"
 #endif
 
-#define ADAPTIVE_SHADOW_TRACING_USE_WAVE_OP (FEATURE_LEVEL >= FEATURE_LEVEL_SM6 || PLATFORM_SUPPORTS_SM6_0_WAVE_OPERATIONS)
+#ifndef LUMEN_WAVE_OPS
+	#define LUMEN_WAVE_OPS 0
+#endif
+#define ADAPTIVE_SHADOW_TRACING_USE_WAVE_OP LUMEN_WAVE_OPS
 
 RWStructuredBuffer<uint> RWShadowTraces;
 RWStructuredBuffer<uint> RWShadowTraceAllocator;
@@ -66,7 +69,7 @@ uint ComputeTileTraceDownsampleLevel(uint2 GroupThreadId, bool bWriteTrace, bool
 
 		if (!bWriteTrace)
 		{
-			bSharedAllTexelsInQuadWriteTrace[QuadIndex] = 0;
+			InterlockedAnd(bSharedAllTexelsInQuadWriteTrace[QuadIndex], 0u);
 		}
 
 		GroupMemoryBarrierWithGroupSync();

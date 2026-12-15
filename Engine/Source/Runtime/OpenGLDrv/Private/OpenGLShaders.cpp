@@ -1770,7 +1770,8 @@ public:
 		: LRUBinaryMemoryUse(0)
 		, LRU(LRUCapacity)
 	{
-		EvictedPrograms.Reserve(10000); // |TODO: establish a reasonable default.
+		// Reserve a modest initial capacity instead of 10,000 entries up front on memory-constrained mobile devices.
+		EvictedPrograms.Reserve(256);
 	}
 
 	bool IsLRUAtCapacity() const

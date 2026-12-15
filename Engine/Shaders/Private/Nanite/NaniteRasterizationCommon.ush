@@ -222,8 +222,8 @@ void DeduplicateVertIndexes( uint3 VertIndexes, uint GroupThreadIndex, bool bTri
 	BRANCH
 	if( LaneCount < 32 )
 	{
-		WaveInterlockedOr(GroupUsedVertMask.x, UsedVertMask.x);
-		WaveInterlockedOr(GroupUsedVertMask.y, UsedVertMask.y);
+		WaveInterlockedOr(GroupUsedVertMask.x, TriangleVertMask.x);
+		WaveInterlockedOr(GroupUsedVertMask.y, TriangleVertMask.y);
 		GroupMemoryBarrierWithGroupSync();
 		UsedVertMask = GroupUsedVertMask;
 	}
@@ -353,7 +353,11 @@ struct TNaniteWritePixel
 
 	void operator()( uint2 PixelPos, float3 C, FRasterTri Tri )
 	{
+#if PLATFORM_NANITE_VISBUFFER_ATOMICS32
+		precise float DeviceZ = Tri.DepthPlane.x + Tri.DepthPlane.y * C.y + Tri.DepthPlane.z * C.z;
+#else
 		float DeviceZ = Tri.DepthPlane.x + Tri.DepthPlane.y * C.y + Tri.DepthPlane.z * C.z;
+#endif
 
 		FVisBufferPixel Pixel = CreateVisBufferPixel( PixelPos, PixelValue, DeviceZ );
 	

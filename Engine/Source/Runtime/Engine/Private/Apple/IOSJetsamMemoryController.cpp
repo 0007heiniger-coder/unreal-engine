@@ -16,6 +16,7 @@
 #include "Math/UnrealMathUtility.h"
 #include "Misc/CoreDelegates.h"
 #include "RenderTargetPool.h"
+#include "RenderGraphUtils.h"
 #include "RenderingThread.h"
 #include "RHICommandList.h"
 #include "UObject/NameTypes.h"
@@ -253,6 +254,10 @@ namespace UE::IOSJetsamMemory::Private
 			// FMemory::Trim(true) runs safely on GameThread and broadcasts GetMemoryTrimDelegate().
 			FMemory::Trim(true);
 			FCoreDelegates::GetLowLevelAllocatorMemoryTrimDelegate().Broadcast();
+			if (bCritical && bInBackground.load(std::memory_order_relaxed))
+			{
+				FCoreDelegates::ApplicationShouldUnloadResourcesDelegate.Broadcast();
+			}
 
 			if (bFlushRenderTargets && GIsRHIInitialized && !IsEngineExitRequested())
 			{
@@ -261,11 +266,17 @@ namespace UE::IOSJetsamMemory::Private
 					{
 						GRenderTargetPool.FreeUnusedResources();
 						GRenderTargetPool.TickPoolElements();
+						RDGFreeUnusedBufferPoolResources();
 						if (bCritical)
 						{
 							RHICmdList.ImmediateFlush(EImmediateFlushType::FlushRHIThreadFlushResources);
 						}
 					});
+				if (bCritical)
+				{
+					// Ensure GPU pool release finishes before iOS suspends the process on background/critical trim.
+					FlushRenderingCommands();
+				}
 			}
 		}
 

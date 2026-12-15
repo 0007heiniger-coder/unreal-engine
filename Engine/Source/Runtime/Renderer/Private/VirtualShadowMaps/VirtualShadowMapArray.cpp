@@ -1108,7 +1108,8 @@ void FVirtualShadowMapArray::Initialize(
 		const uint32 UsablePagePoolWidth = IsPrefilteredDistantEnabled() ? (CacheManager->GetPhysicalMaxWidth() / 2u) : CacheManager->GetPhysicalMaxWidth();
 		const uint32 PhysicalPagesX = FMath::DivideAndRoundDown(UsablePagePoolWidth, FVirtualShadowMap::PageSize);
 		check(FMath::IsPowerOfTwo(PhysicalPagesX));
-		const int32 MaxPhysicalPages = FMath::Clamp(CVarMaxPhysicalPages.GetValueOnRenderThread(), GetPhysicalPageCountDeviceMin(), GetPhysicalPageCountDeviceMax(IsPrefilteredDistantEnabled()));
+		const int32 CapMaxPhysicalPages = FMath::Clamp(CVarMaxPhysicalPages.GetValueOnRenderThread(), GetPhysicalPageCountDeviceMin(), GetPhysicalPageCountDeviceMax(IsPrefilteredDistantEnabled()));
+		const int32 MaxPhysicalPages = CacheManager->GetDynamicMaxPhysicalPages(CapMaxPhysicalPages, GetPhysicalPageCountDeviceMin(), PhysicalPagesX);
 		uint32 PhysicalPagesY = FMath::DivideAndRoundUp((uint32)FMath::Max(1, MaxPhysicalPages), PhysicalPagesX);	
 
 		UniformParameters.MaxPhysicalPages = PhysicalPagesX * PhysicalPagesY;
@@ -1875,6 +1876,13 @@ class FPackAvailablePagesCS : public FVirtualShadowMapPageManagementShader
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<int>,						OutPhysicalPageLists)
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>,						OutStatsBuffer)
 	END_SHADER_PARAMETER_STRUCT()
+
+	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
+	{
+		FVirtualShadowMapPageManagementShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
+		// Mali-G78 / Mali-G710 have maxComputeWorkGroupInvocations = 512 (and lower-tier mobile GPUs 256).
+		OutEnvironment.SetDefine(TEXT("NUM_THREADS_PER_GROUP"), IsAndroidPlatform(Parameters.Platform) ? 256 : 1024);
+	}
 };
 IMPLEMENT_GLOBAL_SHADER(FPackAvailablePagesCS, "/Engine/Private/VirtualShadowMaps/VirtualShadowMapPhysicalPageManagement.usf", "PackAvailablePages", SF_Compute );
 

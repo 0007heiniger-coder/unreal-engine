@@ -277,6 +277,7 @@ void FGenericDataDrivenShaderPlatformInfo::ParseDataDrivenShaderInfo(const FConf
 	GET_SECTION_BOOL_HELPER(bSupportsUnrestrictedHalfFloatBuffers)
 	GET_SECTION_BOOL_HELPER(bSupportsPrimitiveShaders);
 	GET_SECTION_BOOL_HELPER(bSupportsUInt64ImageAtomics);
+	GET_SECTION_BOOL_HELPER(bSupportsNaniteVisBufferAtomics32);
 	GET_SECTION_BOOL_HELPER(bRequiresVendorExtensionsForAtomics);
 	GET_SECTION_BOOL_HELPER(bSupportsNanite);
 	GET_SECTION_BOOL_HELPER(bSupportsLumenGI);
@@ -644,6 +645,7 @@ void FGenericDataDrivenShaderPlatformInfo::UpdatePreviewPlatforms()
 				PREVIEW_USE_RUNTIME_VALUE(StaticShaderBindingLayoutSupport);
 
 				PREVIEW_USE_RUNTIME_VALUE(bSupportsRayTracingClusterOps);
+				PREVIEW_USE_RUNTIME_VALUE(bSupportsNaniteVisBufferAtomics32);
 				
 				// Settings that will never be supported in preview
 				PREVIEW_FORCE_DISABLE(bSupportsShaderRootConstants);

@@ -499,7 +499,10 @@ void FVulkanCommandListContext::RHIDispatchComputeShader(uint32 ThreadGroupCount
 
 	CommitComputeResourceTables();
 
-	PendingComputeState->PrepareForDispatch(*this);
+	if (!PendingComputeState->PrepareForDispatch(*this))
+	{
+		return;
+	}
 
 	ensure(GetCommandBuffer().IsOutsideRenderPass());
 	const VkCommandBuffer CommandBufferHandle = GetCommandBuffer().GetHandle();
@@ -518,7 +521,10 @@ void FVulkanCommandListContext::RHIDispatchIndirectComputeShader(FRHIBuffer* Arg
 
 	CommitComputeResourceTables();
 
-	PendingComputeState->PrepareForDispatch(*this);
+	if (!PendingComputeState->PrepareForDispatch(*this))
+	{
+		return;
+	}
 
 	ensure(GetCommandBuffer().IsOutsideRenderPass());
 	const VkCommandBuffer CommandBufferHandle = GetCommandBuffer().GetHandle();

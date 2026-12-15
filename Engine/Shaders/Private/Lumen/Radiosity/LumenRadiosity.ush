@@ -103,6 +103,11 @@ void UnswizzleRadiosityTileIndex(
 {
 	uint NumProbesPerTile = RadiosityTileSizeInProbes * RadiosityTileSizeInProbes;
 	RadiosityTileIndex = RadiosityProbeIndex / NumProbesPerTile;
+	if (RadiosityTileIndex >= GetRadiosityTileCount(ViewIndex))
+	{
+		CoordInRadiosityTile = 0;
+		return;
+	}
 	uint LinearIndexInRadiosityTile = RadiosityProbeIndex - RadiosityTileIndex * NumProbesPerTile;
 	uint2 ProbeCoord = uint2(LinearIndexInRadiosityTile % RadiosityTileSizeInProbes, LinearIndexInRadiosityTile / RadiosityTileSizeInProbes);
 
@@ -198,6 +203,17 @@ uint2 GetRadiosityProbeAtlasCoord(FLumenCardPageData CardPage, FRadiosityTileDat
 	uint RadiosityTileSize = RadiosityTileSizeInProbes * ProbeSpacingInCardTexels;
 	uint2 AtlasCoord = CardPage.PhysicalAtlasCoord + RadiosityTile.TileCoord * RadiosityTileSize + CoordInRadiosityTile;
 	return AtlasCoord >> ProbeSpacingInCardTexelsDivideShift;
+}
+
+// Coord in transient compact filtered trace radiance scratch atlas (64 tiles wide)
+#define COMPACT_FILTERED_TRACE_ATLAS_GRID_WIDTH_IN_TILES 64u
+uint2 GetCompactFilteredTraceRadianceCoord(uint RadiosityTileIndex, uint2 CoordInRadiosityTile, uint2 TraceTexelCoord)
+{
+	uint GlobalTileIndex = ViewIndex * MaxRadiosityTiles + RadiosityTileIndex;
+	uint2 TileGridCoord = uint2(GlobalTileIndex % COMPACT_FILTERED_TRACE_ATLAS_GRID_WIDTH_IN_TILES, GlobalTileIndex / COMPACT_FILTERED_TRACE_ATLAS_GRID_WIDTH_IN_TILES);
+	uint2 ProbeCoordInTile = CoordInRadiosityTile >> ProbeSpacingInCardTexelsDivideShift;
+	uint2 ProbeCoord = TileGridCoord * RadiosityTileSizeInProbes + ProbeCoordInTile;
+	return ProbeCoord * HemisphereProbeResolution + TraceTexelCoord;
 }
 
 float2 GetProbeTexelCenter(uint IndirectLightingTemporalIndex, uint2 ProbeTileCoord)

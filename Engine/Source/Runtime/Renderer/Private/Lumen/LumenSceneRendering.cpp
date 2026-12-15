@@ -1191,6 +1191,7 @@ void FLumenSceneData::ProcessLumenSurfaceCacheRequests(
 				uint8 NewLockedAllocationResLevel = Request.ResLevel;
 				while (!IsPhysicalSpaceAvailable(Card, NewLockedAllocationResLevel, /*bSinglePage*/ false))
 				{
+					bNeedsAtlasGrowth = true;
 					const int32 MaxFramesSinceLastUsed = 2;
 
 					if (!EvictOldestAllocation(/*MaxFramesSinceLastUsed*/ MaxFramesSinceLastUsed, DirtyCards))
@@ -1485,6 +1486,17 @@ void FLumenSceneData::ProcessLumenSurfaceCacheRequests(
 		FLumenCard& Card = Cards[CardIndex];
 		UpdateCardMipMapHierarchy(Card);
 		CardIndicesToUpdateInBuffer.Add(CardIndex);
+	}
+
+	if (DynamicAtlasSizeInPages > 0)
+	{
+		FLumenSurfaceCacheAllocator::FStats AllocatorStats;
+		SurfaceCacheAllocator.GetStats(AllocatorStats);
+		const uint32 TotalPages = (uint32)DynamicAtlasSizeInPages * (uint32)DynamicAtlasSizeInPages;
+		if (AllocatorStats.NumFreePages < FMath::Max<uint32>(4u, TotalPages / 6u))
+		{
+			bNeedsAtlasGrowth = true;
+		}
 	}
 }
 
@@ -2255,8 +2267,7 @@ void FDeferredShadingSceneRenderer::BeginUpdateLumenSceneTasks(FRDGBuilder& Grap
 
 	FLumenSceneData::FFeedbackData SurfaceCacheFeedbackData;
 	{
-		extern int32 GLumenSurfaceCacheFeedback;
-		if (GLumenSurfaceCacheFeedback != 0)
+		if (Lumen::IsSurfaceCacheFeedbackEnabled(Scene->GetShaderPlatform()))
 		{
 			FrameTemporaries.SurfaceCacheFeedbackBuffer = LumenSceneData.SurfaceCacheFeedback.GetLatestReadbackBuffer();
 

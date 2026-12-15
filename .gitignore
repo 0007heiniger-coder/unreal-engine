@@ -274,13 +274,19 @@ Engine/Extras/ThirdPartyNotUE/SDKs/HostLinux/**
 /Engine/Source/ThirdParty/Facebook/IOS/**/*.yml
 /Engine/Source/ThirdParty/Facebook/IOS/**/*.json
 
-# Local Android toolchain env & LowSpecBench build/test outputs
+# Local Android toolchain env & LowSpecBench / MobileParityBench build/test outputs
 /env_android.sh
 /LowSpecBench/Binaries/
 /LowSpecBench/Build/
 /LowSpecBench/DerivedDataCache/
 /LowSpecBench/Intermediate/
 /LowSpecBench/Saved/
+/MobileParityBench/Binaries/
+/MobileParityBench/Build/
+/MobileParityBench/DerivedDataCache/
+/MobileParityBench/Intermediate/
+/MobileParityBench/Saved/
+/MobileParityBench/__pycache__/
 /Engine/Extras/AgentTools/Skills/unreal-trim/content/
 
 # Unreal-as-a-Library Expo module, runnable sample, and docs images

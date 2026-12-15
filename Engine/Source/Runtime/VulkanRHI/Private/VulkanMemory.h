@@ -330,6 +330,7 @@ namespace VulkanRHI
 
 		void UpdateMemoryProperties();
 		FRHIMemoryStats GetRHIMemoryStats() const { return MemoryStats; }
+		void TrimCachedBlocks() { TrimMemory(true); }
 
 	protected:
 		void FreeInternal(FDeviceMemoryAllocation* Allocation);
@@ -757,6 +758,7 @@ namespace VulkanRHI
 		// New calls
 	public:
 		bool AllocateBufferMemory(FVulkanAllocation& OutAllocation, VkBuffer InBuffer, EVulkanAllocationFlags InAllocFlags, const TCHAR* InDebugName, uint32 InForceMinAlignment = 1);
+		bool AllocateTransientHeapMemory(FVulkanAllocation& OutAllocation, VkBuffer InBuffer, uint32 InAllowedTypeBits, VkMemoryPropertyFlags InMemoryPropertyFlags, uint32 InForceMinAlignment, const TCHAR* InDebugName);
 
 		void RegisterSubresourceAllocator(FVulkanSubresourceAllocator* SubresourceAllocator);
 		void UnregisterSubresourceAllocator(FVulkanSubresourceAllocator* SubresourceAllocator);
@@ -997,6 +999,7 @@ namespace VulkanRHI
 		void FreeReference(const FVulkanAllocation& InAllocation);
 
 		void UpdateBlocks();
+		void TrimAvailableBlocks(int32 MaxRetainedBlocks = 0);
 
 	protected:
 		FTempMemoryBlock* AllocBlock();

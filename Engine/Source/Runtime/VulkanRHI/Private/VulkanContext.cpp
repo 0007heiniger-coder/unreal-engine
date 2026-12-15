@@ -464,6 +464,17 @@ void FVulkanCommandListContext::FillDynamicRenderingInfo(const FRHIRenderPassInf
 				DepthAttachmentInfo.imageLayout = CurrentDepthLayout;
 				DepthAttachmentInfo.loadOp = RenderTargetLoadActionToVulkan(GetLoadAction(GetDepthActions(InRenderPassInfo.DepthStencilRenderTarget.Action)));
 				DepthAttachmentInfo.storeOp = RenderTargetStoreActionToVulkan(GetStoreAction(GetDepthActions(InRenderPassInfo.DepthStencilRenderTarget.Action)));
+				if (Device.GetOptionalExtensions().HasEXTLoadStoreOpNone &&
+					!FVulkanPlatform::RequiresDepthStencilFullWrite() &&
+					!FVulkanPlatform::RequiresMergedDepthStencilLayout() &&
+					!InRenderPassInfo.DepthStencilRenderTarget.ExclusiveDepthStencil.IsDepthWrite() &&
+					InRenderPassInfo.DepthStencilRenderTarget.ResolveTarget == nullptr &&
+					!bHasCustomResolveSubpass &&
+					DepthAttachmentInfo.loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR &&
+					DepthAttachmentInfo.storeOp == VK_ATTACHMENT_STORE_OP_STORE)
+				{
+					DepthAttachmentInfo.storeOp = VK_ATTACHMENT_STORE_OP_NONE;
+				}
 				ensure(!EnumHasAnyFlags(TextureDesc.Flags, TexCreate_Memoryless) || (DepthAttachmentInfo.storeOp == VK_ATTACHMENT_STORE_OP_DONT_CARE));
 
 				bIsDepthStore = (DepthAttachmentInfo.storeOp == VK_ATTACHMENT_STORE_OP_STORE);
@@ -495,6 +506,17 @@ void FVulkanCommandListContext::FillDynamicRenderingInfo(const FRHIRenderPassInf
 				StencilAttachmentInfo.imageLayout = CurrentStencilLayout;
 				StencilAttachmentInfo.loadOp = RenderTargetLoadActionToVulkan(GetLoadAction(GetStencilActions(InRenderPassInfo.DepthStencilRenderTarget.Action)));
 				StencilAttachmentInfo.storeOp = RenderTargetStoreActionToVulkan(GetStoreAction(GetStencilActions(InRenderPassInfo.DepthStencilRenderTarget.Action)));
+				if (Device.GetOptionalExtensions().HasEXTLoadStoreOpNone &&
+					!FVulkanPlatform::RequiresDepthStencilFullWrite() &&
+					!FVulkanPlatform::RequiresMergedDepthStencilLayout() &&
+					!InRenderPassInfo.DepthStencilRenderTarget.ExclusiveDepthStencil.IsStencilWrite() &&
+					InRenderPassInfo.DepthStencilRenderTarget.ResolveTarget == nullptr &&
+					!bHasCustomResolveSubpass &&
+					StencilAttachmentInfo.loadOp != VK_ATTACHMENT_LOAD_OP_CLEAR &&
+					StencilAttachmentInfo.storeOp == VK_ATTACHMENT_STORE_OP_STORE)
+				{
+					StencilAttachmentInfo.storeOp = VK_ATTACHMENT_STORE_OP_NONE;
+				}
 
 				bIsStencilStore = (StencilAttachmentInfo.storeOp == VK_ATTACHMENT_STORE_OP_STORE);
 			}
@@ -533,12 +555,13 @@ void FVulkanCommandListContext::FillDynamicRenderingInfo(const FRHIRenderPassInf
 
 			if (FVulkanView* ResolveView = FVulkanFramebuffer::GetDepthStencilResolveTargetViewDesc(ResolveTexture, MipIndex))
 			{
+				const bool bSeparateDS = Device.GetOptionalExtensions().HasSeparateDepthStencilLayouts;
 				DepthAttachmentInfo.resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
-				DepthAttachmentInfo.resolveImageLayout = CurrentDepthLayout;
-				DepthAttachmentInfo.imageView = ResolveView->GetTextureView().View;
+				DepthAttachmentInfo.resolveImageLayout = bSeparateDS ? VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+				DepthAttachmentInfo.resolveImageView = ResolveView->GetTextureView().View;
 				StencilAttachmentInfo.resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
-				StencilAttachmentInfo.resolveImageLayout = CurrentStencilLayout;
-				StencilAttachmentInfo.imageView = ResolveView->GetTextureView().View;
+				StencilAttachmentInfo.resolveImageLayout = bSeparateDS ? VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
+				StencilAttachmentInfo.resolveImageView = ResolveView->GetTextureView().View;
 			}
 		}
 	}

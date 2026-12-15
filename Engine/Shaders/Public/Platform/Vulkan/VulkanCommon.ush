@@ -8,10 +8,18 @@
 #pragma once
 
 // Update this GUID to invalidate shader recompilation for only Vulkan shaders
-#pragma message("UESHADERMETADATA_VERSION 8346CEAF-4E94-4E3F-99DD-D371A4D4A18C")
+#pragma message("UESHADERMETADATA_VERSION 9F42D7A1-8E13-4C5B-B36A-7E21F04D8C19")
 
+#ifndef PLATFORM_NANITE_VISBUFFER_ATOMICS32
+	#define PLATFORM_NANITE_VISBUFFER_ATOMICS32 0
+#endif
+
+// Leave COMPILER_SUPPORTS_ULONG_TYPES undefined (not 0) when PLATFORM_NANITE_VISBUFFER_ATOMICS32 is enabled
+// so Platform.ush maps UlongType -> uint2 across all VisBuffer64 consumers without requiring shaderInt64.
+#if !PLATFORM_NANITE_VISBUFFER_ATOMICS32
 #define COMPILER_SUPPORTS_ULONG_TYPES 1
 #define COMPILER_SUPPORTS_UINT64_IMAGE_ATOMICS (1 && COMPILER_SUPPORTS_ULONG_TYPES)
+#endif
 
 #if COMPILER_SUPPORTS_ULONG_TYPES
 

@@ -379,7 +379,7 @@ void ComputeMaxUpdateBuckets(uint GroupThreadIndex)
 	}
 
 	uint InclusivePrefixSum = 0;
-#if PLATFORM_SUPPORTS_SM6_0_WAVE_OPERATIONS
+#if LUMEN_WAVE_OPS && PLATFORM_SUPPORTS_SM6_0_WAVE_OPERATIONS
 	if (MAX_PRIORITY_BUCKETS <= WaveGetLaneCount())
 	{
 		InclusivePrefixSum = WavePrefixSum(TilesInBucket) + TilesInBucket;
@@ -879,12 +879,16 @@ Texture2D EmissiveCardCaptureAtlas;
 Texture2D DirectLightingCardCaptureAtlas;
 Texture2D RadiosityCardCaptureAtlas;
 Texture2D<UNORM float> RadiosityNumFramesAccumulatedCardCaptureAtlas;
+Buffer<uint4> CardCaptureRectBuffer;
+Buffer<uint4> SurfaceCacheRectBuffer;
 uint2 CardCaptureAtlasSizeInTiles;
 uint OutputAtlasWidthInTiles;
 
 void CopyCardCaptureLightingToAtlasPS(
 	float4 SvPosition : SV_POSITION,
 	float2 AtlasUV : TEXCOORD0,
+	float2 RectUV : TEXCOORD1,
+	float RectIndex : RECT_INDEX,
 	out float4 OutDirectLightingAtlas : SV_Target0,
 	out float4 OutFinalLightingAtlas : SV_Target1
 	#if INDIRECT_LIGHTING
@@ -917,15 +921,25 @@ void CopyCardCaptureLightingToAtlasPS(
 	}
 	#endif
 
+	#if SCRATCH_OUTPUT
+		const uint RectIdx = uint(round(RectIndex));
+		const uint4 CaptureRect = CardCaptureRectBuffer[RectIdx];
+		const uint4 SurfaceRect = SurfaceCacheRectBuffer[RectIdx];
+		const uint2 DestAtlasCoord = (uint2(SvPosition.xy) - CaptureRect.xy) + SurfaceRect.xy;
+		const uint2 DestTileCoord = DestAtlasCoord / CARD_TILE_SIZE;
+	#else
+		const uint2 DestTileCoord = uint2(SvPosition.xy) / CARD_TILE_SIZE;
+	#endif
+
 	OutDirectLightingAtlas = float4(DirectLighting, 0.0f);
 	OutFinalLightingAtlas = float4(CombineFinalLighting(Albedo, Emissive, DirectLighting, IndirectLighting), 0.0f);
 
 	#if INDIRECT_LIGHTING
 	{
 		OutRadiosityAtlas = float4(IndirectLighting, 0.0f);
-		RWRadiosityNumFramesAccumulatedAtlas[SvPosition.xy / CARD_TILE_SIZE] = RadiosityNumFramesAccumulated;
+		RWRadiosityNumFramesAccumulatedAtlas[DestTileCoord] = RadiosityNumFramesAccumulated;
 	}
 	#endif
 
-	WriteLumenCardTileShadowDownsampleFactor(ShadowDownsampleFactor, SvPosition.xy / CARD_TILE_SIZE, OutputAtlasWidthInTiles);
+	WriteLumenCardTileShadowDownsampleFactor(ShadowDownsampleFactor, DestTileCoord, OutputAtlasWidthInTiles);
 }

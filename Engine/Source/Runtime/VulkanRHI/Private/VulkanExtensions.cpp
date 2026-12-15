@@ -1940,10 +1940,10 @@ public:
 
 	virtual void PostPhysicalDeviceFeatures(FOptionalVulkanDeviceExtensions& ExtensionFlags) override final
 	{
+		// UE shaders do not rely on 16-bit push constants; requiring storagePushConstant16 needlessly disqualifies mobile Adreno drivers.
 		bRequirementsPassed = (
 			Device16BitStorageFeatures.storageBuffer16BitAccess == VK_TRUE &&
-			Device16BitStorageFeatures.uniformAndStorageBuffer16BitAccess == VK_TRUE &&
-			Device16BitStorageFeatures.storagePushConstant16 == VK_TRUE);
+			Device16BitStorageFeatures.uniformAndStorageBuffer16BitAccess == VK_TRUE);
 		ExtensionFlags.HasKHR16bitStorage = bRequirementsPassed;
 	}
 

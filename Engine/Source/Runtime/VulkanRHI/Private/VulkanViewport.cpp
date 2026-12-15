@@ -768,7 +768,9 @@ bool FVulkanViewport::Present(FVulkanCommandListContext& Context, const FRHIPres
 				FVulkanCommandBuffer& CommandBuffer = Context.GetCommandBuffer();
 				check(CommandBuffer.IsOutsideRenderPass());
 				check(RHIBackBuffer != nullptr && RHIBackBuffer->Image == Data.Texture->Image);
-				VulkanSetImageLayout(&CommandBuffer, Data.Texture->Image, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, FVulkanPipelineBarrier::MakeSubresourceRange(VK_IMAGE_ASPECT_COLOR_BIT));
+				// Swapchain images are transitioned to VK_IMAGE_LAYOUT_PRESENT_SRC_KHR on first acquire (bFirstUse)
+				// and restored to ERHIAccess::Present by RDG/Slate before Present(). Emitting UNDEFINED -> PRESENT_SRC_KHR
+				// here is redundant and legally permits the driver to discard rendered backbuffer contents.
 			}
 			else
 			{

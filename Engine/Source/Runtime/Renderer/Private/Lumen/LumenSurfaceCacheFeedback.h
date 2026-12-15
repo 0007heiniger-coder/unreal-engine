@@ -14,6 +14,7 @@ class FViewFamilyInfo;
 
 namespace Lumen
 {
+	bool IsSurfaceCacheFeedbackEnabled(EShaderPlatform ShaderPlatform);
 	uint32 GetFeedbackBufferTileSize();
 	uint32 GetFeedbackBufferTileWrapMask();
 }

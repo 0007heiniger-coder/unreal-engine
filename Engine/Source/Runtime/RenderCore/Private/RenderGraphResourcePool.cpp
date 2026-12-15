@@ -251,6 +251,42 @@ void FRDGBufferPool::TickPoolElements()
 	++FrameCounter;
 }
 
+void FRDGBufferPool::FreeUnusedResources()
+{
+	int32 BufferIndex = 0;
+	int32 NumReleasedBuffers = 0;
+	int64 NumReleasedBufferBytes = 0;
+
+	UE::TScopeLock Lock(Mutex);
+
+	while (BufferIndex < AllocatedBuffers.Num())
+	{
+		TRefCountPtr<FRDGPooledBuffer>& Buffer = AllocatedBuffers[BufferIndex];
+
+		if (Buffer.GetRefCount() == 1)
+		{
+			NumReleasedBufferBytes += Buffer->GetAlignedDesc().GetSize();
+
+			AllocatedBuffers.RemoveAtSwap(BufferIndex);
+			AllocatedBufferHashes.RemoveAtSwap(BufferIndex);
+
+			++NumReleasedBuffers;
+		}
+		else
+		{
+			++BufferIndex;
+		}
+	}
+
+	TRACE_COUNTER_SUBTRACT(BufferPoolSize, NumReleasedBufferBytes);
+	TRACE_COUNTER_SUBTRACT(BufferPoolCount, NumReleasedBuffers);
+}
+
+void RDGFreeUnusedBufferPoolResources()
+{
+	GRenderGraphResourcePool.FreeUnusedResources();
+}
+
 TGlobalResource<FRDGBufferPool> GRenderGraphResourcePool;
 
 uint32 FRDGTransientRenderTarget::AddRef() const

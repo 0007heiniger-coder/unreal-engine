@@ -153,7 +153,9 @@ FGBufferBinding FindGBufferBindingByName(const FGBufferInfo& GBufferInfo, const 
 			PixelFormat = PF_G16R16;
 			break;
 		case GBT_Unorm_8_8_8_8:
-			PixelFormat = PF_B8G8R8A8;
+			// VK_FORMAT_B8G8R8A8_UNORM is not a mandatory storage image format in Vulkan (e.g. Adreno 740 omits
+			// VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT), whereas R8G8B8A8_UNORM is core-mandatory for UAV/storage writes.
+			PixelFormat = IsAndroidPlatform(ShaderPlatform) ? PF_R8G8B8A8 : PF_B8G8R8A8;
 			break;
 		case GBT_Unorm_11_11_10:
 			PixelFormat = PF_FloatR11G11B10;

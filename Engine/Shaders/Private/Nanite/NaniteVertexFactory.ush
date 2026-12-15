@@ -674,7 +674,7 @@ struct FNanitePixelAttributes
 	TDual< float3 > PrevPointPostDeform;
 	TDual< float4 > PointClip;
 	
-	TDual< half3 > 	TangentZ;
+	TDual< float3 >	TangentZ;
 
 	/** Interpolated vertex color, in linear color space. */
 	TDual< float4 >	Color;

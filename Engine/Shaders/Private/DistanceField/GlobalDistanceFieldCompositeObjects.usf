@@ -23,8 +23,15 @@ RWTexture3D<UNORM float> RWPageAtlasTexture;
 RWTexture3D<UNORM float> RWCoverageAtlasTexture;
 
 Texture3D<uint> PageTableLayerTexture;
+Texture3D<uint> PageTableCombinedTexture;
 RWTexture3D<uint> RWPageTableCombinedTexture;
 Texture3D<uint> ParentPageTableLayerTexture;
+RWStructuredBuffer<uint> RWCoveragePageMaskBuffer;
+StructuredBuffer<uint> CoveragePageMaskBuffer;
+
+#ifndef USE_COVERAGE_MASK_BUFFER
+#define USE_COVERAGE_MASK_BUFFER 0
+#endif
 
 StructuredBuffer<uint> ComposeTileBuffer;
 StructuredBuffer<uint> PageTileBuffer;
@@ -111,7 +118,11 @@ void CompositeObjectsIntoPagesCS(
 	const FDFVector3 VoxelWorldCenter = DFFastSubtract(VoxelTranslatedWorldCenter, PreViewTranslation);
 
 	uint3 PageTableTextureCoord = PageGridCoordToPageTableTextureCoord(PageGridCoord);
+#if USE_COVERAGE_MASK_BUFFER
+	FGlobalDistanceFieldPage Page = UnpackGlobalDistanceFieldPage(PageTableCombinedTexture.Load(int4(PageTableTextureCoord, 0)));
+#else
 	FGlobalDistanceFieldPage Page = UnpackGlobalDistanceFieldPage(RWPageTableCombinedTexture[PageTableTextureCoord]);
+#endif
 	uint3 PageAtlasCoord = GlobalDistanceFieldPageLinearIndexToPageAtlasOffset(Page) * GLOBAL_DISTANCE_FIELD_PAGE_RESOLUTION_IN_ATLAS + TexelCoordInPage;
 
 	uint CullGridLinearIndex = (CullGridCoord.z * CullGridResolution.y + CullGridCoord.y) * CullGridResolution.x + CullGridCoord.x;
@@ -252,7 +263,10 @@ void CompositeObjectsIntoPagesCS(
 	// Mark page containing coverage values below 1
 	if (all(GroupThreadId == 0) && SharedCompositeMask != 0)
 	{
-	#if WEBGPU_PROFILE_SM5
+	#if USE_COVERAGE_MASK_BUFFER
+		uint ComposeTileIndex = GroupId.x / GLOBAL_DISTANCE_FIELD_PAGE_GROUP_NUM;
+		InterlockedOr(RWCoveragePageMaskBuffer[ComposeTileIndex], SharedCompositeMask);
+	#elif WEBGPU_PROFILE_SM5
 		// WebGPU has no texture atomics (Tint: "unhandled SPIR-V storage class: Image", so the whole pass was a stub and the
 		// global distance field stayed empty: Lumen traced nothing on SM5). Every group of the page ORs the same single bit, and
 		// nothing else in this dispatch writes the page table, so a plain read, OR and write gives the same result
@@ -372,4 +386,18 @@ void CompositeObjectsIntoObjectGridPagesCS(
 
 	SortObjectGridCell(ObjectGridCell);
 	RWPageObjectGridBuffer[DISTANCE_FIELD_OBJECT_GRID_PAGE_STRIDE * Page.PageIndex + CellOffsetInPage] = ObjectGridCell.PackedIndex4;
+}
+
+// Single-owner merge pass for platforms without 3D texture atomics (e.g. Metal SM5):
+// Each GroupId.x uniquely owns one composed page in ComposeTileBuffer.
+[numthreads(1, 1, 1)]
+void ApplyCoveragePageMaskCS(uint3 GroupId : SV_GroupID)
+{
+	uint CoverageMask = CoveragePageMaskBuffer[GroupId.x];
+	if (CoverageMask != 0)
+	{
+		uint3 PageGridCoord = UnpackPageUpdateTile(ComposeTileBuffer[GroupId.x]);
+		uint3 PageTableTextureCoord = PageGridCoordToPageTableTextureCoord(PageGridCoord);
+		RWPageTableCombinedTexture[PageTableTextureCoord] = RWPageTableCombinedTexture[PageTableTextureCoord] | CoverageMask;
+	}
 }

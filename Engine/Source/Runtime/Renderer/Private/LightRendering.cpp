@@ -2016,7 +2016,12 @@ void FDeferredShadingSceneRenderer::RenderLights(
 						{
 							TexFlags |= ETextureCreateFlags::UAV;
 						}
-						const FRDGTextureDesc SharedScreenShadowMaskTextureDesc(FRDGTextureDesc::Create2D(SceneTextures.Config.Extent, PF_B8G8R8A8, FClearValueBinding::White, TexFlags));
+						EPixelFormat ShadowMaskFormat = PF_B8G8R8A8;
+						if (EnumHasAnyFlags(TexFlags, ETextureCreateFlags::UAV) && !UE::PixelFormat::HasCapabilities(ShadowMaskFormat, EPixelFormatCapabilities::UAV))
+						{
+							ShadowMaskFormat = PF_R8G8B8A8;
+						}
+						const FRDGTextureDesc SharedScreenShadowMaskTextureDesc(FRDGTextureDesc::Create2D(SceneTextures.Config.Extent, ShadowMaskFormat, FClearValueBinding::White, TexFlags));
 						
 						if (!SharedScreenShadowMaskTexture && !bElideScreenShadowMask)
 						{

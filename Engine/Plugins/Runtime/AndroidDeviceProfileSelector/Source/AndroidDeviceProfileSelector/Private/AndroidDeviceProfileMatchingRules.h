@@ -26,6 +26,11 @@ enum ESourceType : int
 	SRC_SM5Available,
 	SRC_VKQuality,
 	SRC_TotalPhysicalGB,
+	SRC_VulkanScalarBlockLayout,
+	SRC_VulkanInt64Atomics,
+	SRC_VulkanImageInt64Atomics,
+	SRC_VulkanSubgroupMin,
+	SRC_VulkanSM5Capable,
 	SRC_MAX,
 };
 

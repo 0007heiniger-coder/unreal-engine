@@ -36,6 +36,17 @@ FAutoConsoleVariableRef CVarLumenSurfaceCacheCompress(
 	ECVF_Scalability | ECVF_RenderThreadSafe
 );
 
+static TAutoConsoleVariable<int32> CVarLumenSurfaceCacheScratchCopy(
+	TEXT("r.LumenScene.SurfaceCache.ScratchCopy"),
+	1,
+	TEXT("When enabled, renders uncompressed Surface Cache material and lighting updates into CardCaptureAtlasSize scratch targets (ENoAction) and copies updated page rects into the persistent physical atlases.\n")
+	TEXT("Bit-exact with direct rendering, avoiding full-atlas TBDR ELoad+EStore DRAM traffic when updating a few pages.\n")
+	TEXT("0 - Disabled (direct ELoad+EStore into physical atlas)\n")
+	TEXT("1 - Enabled when capture atlas is smaller than physical atlas (default)\n")
+	TEXT("2 - Always enabled when page rect sizes match (for testing)"),
+	ECVF_RenderThreadSafe
+);
+
 static TAutoConsoleVariable<int32> CVarLumenSurfaceCacheCullUndergroundTexels(
 	TEXT("r.LumenScene.SurfaceCache.CullUndergroundTexels"),
 	0,
@@ -198,6 +209,15 @@ END_SHADER_PARAMETER_STRUCT()
 BEGIN_SHADER_PARAMETER_STRUCT(FCopyTextureParameters, )
 	RDG_TEXTURE_ACCESS(InputTexture, ERHIAccess::CopySrc)
 	RDG_TEXTURE_ACCESS(OutputTexture, ERHIAccess::CopyDest)
+END_SHADER_PARAMETER_STRUCT()
+
+BEGIN_SHADER_PARAMETER_STRUCT(FCopyLightingScratchToAtlasParameters, )
+	RDG_TEXTURE_ACCESS(InputDirectLighting, ERHIAccess::CopySrc)
+	RDG_TEXTURE_ACCESS(OutputDirectLighting, ERHIAccess::CopyDest)
+	RDG_TEXTURE_ACCESS(InputFinalLighting, ERHIAccess::CopySrc)
+	RDG_TEXTURE_ACCESS(OutputFinalLighting, ERHIAccess::CopyDest)
+	RDG_TEXTURE_ACCESS(InputIndirectLighting, ERHIAccess::CopySrc)
+	RDG_TEXTURE_ACCESS(OutputIndirectLighting, ERHIAccess::CopyDest)
 END_SHADER_PARAMETER_STRUCT()
 
 FRDGTextureRef CreateCardAtlas(FRDGBuilder& GraphBuilder, const FIntPoint PageAtlasSize, ESurfaceCacheCompression PhysicalAtlasCompression, ELumenSurfaceCacheLayer LayerId, const TCHAR* Name)
@@ -549,6 +569,26 @@ void FDeferredShadingSceneRenderer::UpdateLumenSurfaceCacheAtlas(
 	const ESurfaceCacheCompression PhysicalAtlasCompression = LumenSceneData.GetPhysicalAtlasCompression();
 	const FIntPoint CardCaptureAtlasSize = LumenSceneData.GetCardCaptureAtlasSize();
 
+	const int32 ScratchCopyMode = CVarLumenSurfaceCacheScratchCopy.GetValueOnRenderThread();
+	const bool bTiledTarget = RHIHasTiledGPU(View.GetShaderPlatform()) || View.GetShaderPlatform() == SP_METAL_SM6_IOS;
+	bool bUseScratchCopy = ScratchCopyMode >= 2
+		|| (ScratchCopyMode == 1 && bTiledTarget && (int64)CardCaptureAtlasSize.X * CardCaptureAtlasSize.Y < (int64)PhysicalAtlasSize.X * PhysicalAtlasSize.Y);
+	if (bUseScratchCopy)
+	{
+		for (const FCardPageRenderData& Page : CardPagesToRender)
+		{
+			if (Page.CardCaptureAtlasRect.Size() != Page.SurfaceCacheAtlasRect.Size()
+				|| Page.CardCaptureAtlasRect.Min.X < 0 || Page.CardCaptureAtlasRect.Min.Y < 0
+				|| Page.CardCaptureAtlasRect.Max.X > CardCaptureAtlasSize.X || Page.CardCaptureAtlasRect.Max.Y > CardCaptureAtlasSize.Y
+				|| Page.SurfaceCacheAtlasRect.Min.X < 0 || Page.SurfaceCacheAtlasRect.Min.Y < 0
+				|| Page.SurfaceCacheAtlasRect.Max.X > PhysicalAtlasSize.X || Page.SurfaceCacheAtlasRect.Max.Y > PhysicalAtlasSize.Y)
+			{
+				bUseScratchCopy = false;
+				break;
+			}
+		}
+	}
+
 	struct FPassConfig
 	{
 		FRDGTextureRef SurfaceCacheAtlas = nullptr;
@@ -696,6 +736,118 @@ void FDeferredShadingSceneRenderer::UpdateLumenSurfaceCacheAtlas(
 		else
 		{
 			// Copy uncompressed to surface cache
+			if (bUseScratchCopy)
+			{
+				FRDGTextureRef ScratchAtlas = GraphBuilder.CreateTexture(
+					FRDGTextureDesc::Create2D(
+						CardCaptureAtlasSize,
+						Pass.SurfaceCacheAtlas->Desc.Format,
+						FClearValueBinding::None,
+						TexCreate_RenderTargetable | TexCreate_ShaderResource | TexCreate_NoFastClear),
+					TEXT("Lumen.ScratchCaptureAtlas"));
+
+				{
+					FLumenCardCopyParameters* PassParameters = GraphBuilder.AllocParameters<FLumenCardCopyParameters>();
+
+					PassParameters->RenderTargets[0] = FRenderTargetBinding(ScratchAtlas, ERenderTargetLoadAction::ENoAction, 0);
+					PassParameters->PS.View = View.ViewUniformBuffer;
+					PassParameters->PS.SourceAlbedoAtlas = CardCaptureAtlas.Albedo;
+					PassParameters->PS.SourceNormalAtlas = CardCaptureAtlas.Normal;
+					PassParameters->PS.SourceEmissiveAtlas = CardCaptureAtlas.Emissive;
+					PassParameters->PS.SourceDepthAtlas = CardCaptureAtlas.DepthStencil;
+					PassParameters->PS.OneOverSourceAtlasSize = FVector2f(1.0f, 1.0f) / FVector2f(CardCaptureAtlasSize);
+
+					bool bCullUndergroundTexels = Pass.Layer == ELumenSurfaceCacheLayer::Depth && LumenScene::CullUndergroundTexels();
+
+					if (bCullUndergroundTexels)
+					{
+						bCullUndergroundTexels = Lumen::SetLandscapeHeightSamplingParameters(
+							FrameTemporaries.ViewOrigins[0].LumenSceneViewOrigin,
+							Scene,
+							PassParameters->PS.LandscapeHeightSamplingParameters);
+
+						if (bCullUndergroundTexels)
+						{
+							FRDGUploadData<FVector4f> CardUVRectsData(GraphBuilder, CardPagesToRender.Num());
+							FRDGUploadData<uint32> CardIndicesData(GraphBuilder, CardPagesToRender.Num());
+
+							for (int32 Index = 0; Index < CardPagesToRender.Num(); ++Index)
+							{
+								const FCardPageRenderData& CardPageRenderData = CardPagesToRender[Index];
+
+								check(CardPageRenderData.CardIndex >= 0);
+								CardUVRectsData[Index] = CardPageRenderData.CardUVRect;
+								CardIndicesData[Index] = CardPageRenderData.bHeightField ? 0xffffffff : CardPageRenderData.CardIndex;
+							}
+
+							FRDGBufferRef CardUVRectsBuffer = CreateUploadBuffer(GraphBuilder, TEXT("Lumen.CardUVRects"), CardUVRectsData);
+							FRDGBufferRef CardIndicesBuffer = CreateUploadBuffer(GraphBuilder, TEXT("Lumen.CardIndices"), CardIndicesData);
+
+							PassParameters->PS.LumenCardScene = FrameTemporaries.LumenCardSceneUniformBuffer;
+							PassParameters->PS.CardUVRects = GraphBuilder.CreateSRV(CardUVRectsBuffer, PF_R32G32B32A32_UINT);
+							PassParameters->PS.CardIndices = GraphBuilder.CreateSRV(CardIndicesBuffer, PF_R32_UINT);
+							PassParameters->PS.TexelCullingHeightBias = CVarLumenSurfaceCacheCullUndergroundTexelsHeightBias.GetValueOnRenderThread();
+						}
+					}
+
+					FLumenCardCopyPS::FPermutationDomain PermutationVector;
+					PermutationVector.Set<FLumenCardCopyPS::FSurfaceCacheLayer>(Pass.Layer);
+					PermutationVector.Set<FLumenCardCopyPS::FCompress>(false);
+					PermutationVector.Set<FLumenCardCopyPS::FCullUndergroundTexels>(bCullUndergroundTexels);
+					auto PixelShader = View.ShaderMap->GetShader<FLumenCardCopyPS>(PermutationVector);
+
+					FPixelShaderUtils::AddRasterizeToRectsPass<FLumenCardCopyPS>(GraphBuilder,
+						View.ShaderMap,
+						RDG_EVENT_NAME("CopyToScratch %s", LayerConfig.Name),
+						PixelShader,
+						PassParameters,
+						CardCaptureAtlasSize,
+						CardCaptureRectBufferSRV,
+						CardPagesToRender.Num(),
+						/*BlendState*/ nullptr,
+						/*RasterizerState*/ nullptr,
+						/*DepthStencilState*/ nullptr,
+						/*StencilRef*/ 0,
+						/*TextureSize*/ CardCaptureAtlasSize,
+						/*RectUVBufferSRV*/ nullptr);
+				}
+
+				{
+					FCopyTextureParameters* Parameters = GraphBuilder.AllocParameters<FCopyTextureParameters>();
+					Parameters->InputTexture = ScratchAtlas;
+					Parameters->OutputTexture = Pass.SurfaceCacheAtlas;
+
+					GraphBuilder.AddPass(
+						RDG_EVENT_NAME("CopyScratchToSurfaceCache %s", LayerConfig.Name),
+						Parameters,
+						ERDGPassFlags::Copy,
+						[&CardPagesToRender, InputTexture = ScratchAtlas, OutputTexture = Pass.SurfaceCacheAtlas](FRDGAsyncTask, FRHICommandList& RHICmdList)
+					{
+						for (int32 PageIndex = 0; PageIndex < CardPagesToRender.Num(); ++PageIndex)
+						{
+							const FCardPageRenderData& Page = CardPagesToRender[PageIndex];
+							if (Page.CardCaptureAtlasRect.Width() <= 0 || Page.CardCaptureAtlasRect.Height() <= 0)
+							{
+								continue;
+							}
+
+							FRHICopyTextureInfo CopyInfo;
+							CopyInfo.Size.X = Page.CardCaptureAtlasRect.Width();
+							CopyInfo.Size.Y = Page.CardCaptureAtlasRect.Height();
+							CopyInfo.Size.Z = 1;
+							CopyInfo.SourcePosition.X = Page.CardCaptureAtlasRect.Min.X;
+							CopyInfo.SourcePosition.Y = Page.CardCaptureAtlasRect.Min.Y;
+							CopyInfo.SourcePosition.Z = 0;
+							CopyInfo.DestPosition.X = Page.SurfaceCacheAtlasRect.Min.X;
+							CopyInfo.DestPosition.Y = Page.SurfaceCacheAtlasRect.Min.Y;
+							CopyInfo.DestPosition.Z = 0;
+
+							RHICmdList.CopyTexture(InputTexture->GetRHI(), OutputTexture->GetRHI(), CopyInfo);
+						}
+					});
+				}
+			}
+			else
 			{
 				FLumenCardCopyParameters* PassParameters = GraphBuilder.AllocParameters<FLumenCardCopyParameters>();
 
@@ -770,13 +922,51 @@ void FDeferredShadingSceneRenderer::UpdateLumenSurfaceCacheAtlas(
 		const bool bResample = GLumenSceneSurfaceCacheResampleLighting != 0 && ResampledCardCaptureAtlas.DirectLighting != nullptr;
 		const bool bRadiosityEnabled = LumenRadiosity::IsEnabled(ViewFamily);
 
+		FRDGTextureRef ScratchDirectLighting = nullptr;
+		FRDGTextureRef ScratchFinalLighting = nullptr;
+		FRDGTextureRef ScratchIndirectLighting = nullptr;
+
 		FCopyCardCaptureLightingToAtlasParameters* PassParameters = GraphBuilder.AllocParameters<FCopyCardCaptureLightingToAtlasParameters>();
 
-		PassParameters->RenderTargets[0] = FRenderTargetBinding(FrameTemporaries.DirectLightingAtlas, ERenderTargetLoadAction::ELoad, 0);
-		PassParameters->RenderTargets[1] = FRenderTargetBinding(FrameTemporaries.FinalLightingAtlas, ERenderTargetLoadAction::ELoad, 0);
-		if (bRadiosityEnabled)
+		if (bUseScratchCopy)
 		{
-			PassParameters->RenderTargets[2] = FRenderTargetBinding(FrameTemporaries.IndirectLightingAtlas, ERenderTargetLoadAction::ELoad, 0);
+			ScratchDirectLighting = GraphBuilder.CreateTexture(
+				FRDGTextureDesc::Create2D(
+					CardCaptureAtlasSize,
+					FrameTemporaries.DirectLightingAtlas->Desc.Format,
+					FClearValueBinding::None,
+					TexCreate_RenderTargetable | TexCreate_ShaderResource | TexCreate_NoFastClear),
+				TEXT("Lumen.ScratchDirectLighting"));
+			ScratchFinalLighting = GraphBuilder.CreateTexture(
+				FRDGTextureDesc::Create2D(
+					CardCaptureAtlasSize,
+					FrameTemporaries.FinalLightingAtlas->Desc.Format,
+					FClearValueBinding::None,
+					TexCreate_RenderTargetable | TexCreate_ShaderResource | TexCreate_NoFastClear),
+				TEXT("Lumen.ScratchFinalLighting"));
+
+			PassParameters->RenderTargets[0] = FRenderTargetBinding(ScratchDirectLighting, ERenderTargetLoadAction::ENoAction, 0);
+			PassParameters->RenderTargets[1] = FRenderTargetBinding(ScratchFinalLighting, ERenderTargetLoadAction::ENoAction, 0);
+			if (bRadiosityEnabled)
+			{
+				ScratchIndirectLighting = GraphBuilder.CreateTexture(
+					FRDGTextureDesc::Create2D(
+						CardCaptureAtlasSize,
+						FrameTemporaries.IndirectLightingAtlas->Desc.Format,
+						FClearValueBinding::None,
+						TexCreate_RenderTargetable | TexCreate_ShaderResource | TexCreate_NoFastClear),
+					TEXT("Lumen.ScratchIndirectLighting"));
+				PassParameters->RenderTargets[2] = FRenderTargetBinding(ScratchIndirectLighting, ERenderTargetLoadAction::ENoAction, 0);
+			}
+		}
+		else
+		{
+			PassParameters->RenderTargets[0] = FRenderTargetBinding(FrameTemporaries.DirectLightingAtlas, ERenderTargetLoadAction::ELoad, 0);
+			PassParameters->RenderTargets[1] = FRenderTargetBinding(FrameTemporaries.FinalLightingAtlas, ERenderTargetLoadAction::ELoad, 0);
+			if (bRadiosityEnabled)
+			{
+				PassParameters->RenderTargets[2] = FRenderTargetBinding(FrameTemporaries.IndirectLightingAtlas, ERenderTargetLoadAction::ELoad, 0);
+			}
 		}
 
 		PassParameters->PS.View = View.ViewUniformBuffer;
@@ -790,29 +980,83 @@ void FDeferredShadingSceneRenderer::UpdateLumenSurfaceCacheAtlas(
 		PassParameters->PS.RadiosityCardCaptureAtlas = ResampledCardCaptureAtlas.IndirectLighting;
 		PassParameters->PS.RadiosityNumFramesAccumulatedCardCaptureAtlas = ResampledCardCaptureAtlas.NumFramesAccumulated;
 		PassParameters->PS.TileShadowDownsampleFactorAtlasForResampling = bResample ? GraphBuilder.CreateSRV(ResampledCardCaptureAtlas.TileShadowDownsampleFactor, PF_R32G32B32A32_UINT) : nullptr;
+		PassParameters->PS.CardCaptureRectBuffer = bUseScratchCopy ? CardCaptureRectBufferSRV : nullptr;
+		PassParameters->PS.SurfaceCacheRectBuffer = bUseScratchCopy ? SurfaceCacheRectBufferSRV : nullptr;
 		PassParameters->PS.RWTileShadowDownsampleFactorAtlas = GraphBuilder.CreateUAV(FrameTemporaries.TileShadowDownsampleFactorAtlas, PF_R32G32B32A32_UINT);
 		PassParameters->PS.RWRadiosityNumFramesAccumulatedAtlas = FrameTemporaries.RadiosityNumFramesAccumulatedAtlas ? GraphBuilder.CreateUAV(FrameTemporaries.RadiosityNumFramesAccumulatedAtlas) : nullptr;
 
 		FCopyCardCaptureLightingToAtlasPS::FPermutationDomain PermutationVector;
 		PermutationVector.Set<FCopyCardCaptureLightingToAtlasPS::FIndirectLighting>(bRadiosityEnabled);
 		PermutationVector.Set<FCopyCardCaptureLightingToAtlasPS::FResample>(bResample);
+		PermutationVector.Set<FCopyCardCaptureLightingToAtlasPS::FScratchOutput>(bUseScratchCopy);
 		auto PixelShader = View.ShaderMap->GetShader<FCopyCardCaptureLightingToAtlasPS>(PermutationVector);
 
 		FPixelShaderUtils::AddRasterizeToRectsPass<FCopyCardCaptureLightingToAtlasPS>(GraphBuilder,
 			View.ShaderMap,
-			RDG_EVENT_NAME("CopyCardCaptureLightingToAtlas"),
+			bUseScratchCopy ? RDG_EVENT_NAME("CopyCardCaptureLightingToScratch") : RDG_EVENT_NAME("CopyCardCaptureLightingToAtlas"),
 			PixelShader,
 			PassParameters,
-			LumenSceneData.GetPhysicalAtlasSize(),
-			SurfaceCacheRectBufferSRV,
+			bUseScratchCopy ? CardCaptureAtlasSize : LumenSceneData.GetPhysicalAtlasSize(),
+			bUseScratchCopy ? CardCaptureRectBufferSRV : SurfaceCacheRectBufferSRV,
 			CardPagesToRender.Num(),
 			/*BlendState*/ nullptr,
 			/*RasterizerState*/ nullptr,
 			/*DepthStencilState*/ nullptr,
 			/*StencilRef*/ 0,
 			/*TextureSize*/ CardCaptureAtlasSize,
-			/*RectUVBufferSRV*/ CardCaptureRectBufferSRV,
+			/*RectUVBufferSRV*/ bUseScratchCopy ? nullptr : CardCaptureRectBufferSRV,
 			/*DownsampleFactor*/ 1);
+
+		if (bUseScratchCopy)
+		{
+			FCopyLightingScratchToAtlasParameters* CopyParameters = GraphBuilder.AllocParameters<FCopyLightingScratchToAtlasParameters>();
+			CopyParameters->InputDirectLighting = ScratchDirectLighting;
+			CopyParameters->OutputDirectLighting = FrameTemporaries.DirectLightingAtlas;
+			CopyParameters->InputFinalLighting = ScratchFinalLighting;
+			CopyParameters->OutputFinalLighting = FrameTemporaries.FinalLightingAtlas;
+			CopyParameters->InputIndirectLighting = ScratchIndirectLighting;
+			CopyParameters->OutputIndirectLighting = bRadiosityEnabled ? FrameTemporaries.IndirectLightingAtlas : nullptr;
+
+			GraphBuilder.AddPass(
+				RDG_EVENT_NAME("CopyLightingScratchToSurfaceCache"),
+				CopyParameters,
+				ERDGPassFlags::Copy,
+				[&CardPagesToRender,
+				 InputDirect = ScratchDirectLighting,
+				 OutputDirect = FrameTemporaries.DirectLightingAtlas,
+				 InputFinal = ScratchFinalLighting,
+				 OutputFinal = FrameTemporaries.FinalLightingAtlas,
+				 InputIndirect = ScratchIndirectLighting,
+				 OutputIndirect = bRadiosityEnabled ? FrameTemporaries.IndirectLightingAtlas : nullptr](FRDGAsyncTask, FRHICommandList& RHICmdList)
+			{
+				for (int32 PageIndex = 0; PageIndex < CardPagesToRender.Num(); ++PageIndex)
+				{
+					const FCardPageRenderData& Page = CardPagesToRender[PageIndex];
+					if (Page.CardCaptureAtlasRect.Width() <= 0 || Page.CardCaptureAtlasRect.Height() <= 0)
+					{
+						continue;
+					}
+
+					FRHICopyTextureInfo CopyInfo;
+					CopyInfo.Size.X = Page.CardCaptureAtlasRect.Width();
+					CopyInfo.Size.Y = Page.CardCaptureAtlasRect.Height();
+					CopyInfo.Size.Z = 1;
+					CopyInfo.SourcePosition.X = Page.CardCaptureAtlasRect.Min.X;
+					CopyInfo.SourcePosition.Y = Page.CardCaptureAtlasRect.Min.Y;
+					CopyInfo.SourcePosition.Z = 0;
+					CopyInfo.DestPosition.X = Page.SurfaceCacheAtlasRect.Min.X;
+					CopyInfo.DestPosition.Y = Page.SurfaceCacheAtlasRect.Min.Y;
+					CopyInfo.DestPosition.Z = 0;
+
+					RHICmdList.CopyTexture(InputDirect->GetRHI(), OutputDirect->GetRHI(), CopyInfo);
+					RHICmdList.CopyTexture(InputFinal->GetRHI(), OutputFinal->GetRHI(), CopyInfo);
+					if (InputIndirect && OutputIndirect)
+					{
+						RHICmdList.CopyTexture(InputIndirect->GetRHI(), OutputIndirect->GetRHI(), CopyInfo);
+					}
+				}
+			});
+		}
 	}
 }
 

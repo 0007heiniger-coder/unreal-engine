@@ -615,8 +615,9 @@ namespace VulkanRHI
 			SET_DWORD_STAT(STAT_VulkanMemoryUsage4, MemoryBudget.heapUsage[4]);
 			SET_DWORD_STAT(STAT_VulkanMemoryUsage5, MemoryBudget.heapUsage[5]);
 		}
-		else
+		else if (MemoryProperties.memoryHeapCount == 0)
 		{
+			// Physical device memory properties are immutable when VK_EXT_memory_budget is unavailable.
 			VulkanRHI::vkGetPhysicalDeviceMemoryProperties(Device->GetPhysicalHandle(), &MemoryProperties);
 		}
 
@@ -3224,6 +3225,39 @@ namespace VulkanRHI
 		return OutAllocation.IsValid();
 	}
 
+	bool FMemoryManager::AllocateTransientHeapMemory(FVulkanAllocation& OutAllocation, VkBuffer InBuffer, uint32 InAllowedTypeBits, VkMemoryPropertyFlags InMemoryPropertyFlags, uint32 InForceMinAlignment, const TCHAR* InDebugName)
+	{
+		SCOPED_NAMED_EVENT(FMemoryManager_AllocateTransientHeapMemory, FColor::Cyan);
+
+		VkMemoryRequirements MemoryReqs;
+		FMemory::Memzero(MemoryReqs);
+		VulkanRHI::vkGetBufferMemoryRequirements(Device.GetHandle(), InBuffer, &MemoryReqs);
+		MemoryReqs.alignment = FMath::Max(MemoryReqs.alignment, (VkDeviceSize)InForceMinAlignment);
+
+		if (InAllowedTypeBits != 0 && (MemoryReqs.memoryTypeBits & InAllowedTypeBits) != 0)
+		{
+			MemoryReqs.memoryTypeBits &= InAllowedTypeBits;
+		}
+
+		AllocateBufferMemory(OutAllocation, nullptr, MemoryReqs, InMemoryPropertyFlags, EVulkanAllocationMetaBufferOther, /*bExternal=*/false, /*bForceSeparateAllocation=*/true, __FILE__, __LINE__);
+		if (OutAllocation.IsValid())
+		{
+			VkBindBufferMemoryInfo BindBufferMemoryInfo;
+			ZeroVulkanStruct(BindBufferMemoryInfo, VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO);
+			BindBufferMemoryInfo.buffer = InBuffer;
+			BindBufferMemoryInfo.memory = OutAllocation.GetDeviceMemoryHandle(&Device);
+			BindBufferMemoryInfo.memoryOffset = OutAllocation.Offset;
+			VERIFYVULKANRESULT(VulkanRHI::vkBindBufferMemory2(Device.GetHandle(), 1, &BindBufferMemoryInfo));
+
+			if (InDebugName)
+			{
+				VULKAN_SET_DEBUG_NAME(Device, VK_OBJECT_TYPE_BUFFER, InBuffer, TEXT("%s"), InDebugName);
+			}
+		}
+
+		return OutAllocation.IsValid();
+	}
+
 	bool FMemoryManager::AllocateDedicatedImageMemory(FVulkanAllocation& OutAllocation, FVulkanEvictable* AllocationOwner, VkImage Image, VkMemoryPropertyFlags MemoryPropertyFlags, EVulkanAllocationMetaType MetaType, bool bExternal, bool bForceDedicatedAllocation, const char* File, uint32 Line)
 	{
 		SCOPED_NAMED_EVENT(FVulkanMemoryManager_AllocateDedicatedImageMemory, FColor::Cyan);
@@ -5140,6 +5174,22 @@ namespace VulkanRHI {
 				BusyBlocks.RemoveAtSwap(Index, EAllowShrinking::No);
 				AvailableBlocks.Add(Block);
 			}
+		}
+	}
+
+	void FTempBlockAllocator::TrimAvailableBlocks(int32 MaxRetainedBlocks)
+	{
+		FWriteScopeLock ScopeLock(RWLock);
+
+		const int32 ClampedMax = FMath::Max(0, MaxRetainedBlocks);
+		while (AvailableBlocks.Num() > ClampedMax)
+		{
+			FTempMemoryBlock* Block = AvailableBlocks.Pop(EAllowShrinking::No);
+			DEC_DWORD_STAT_BY(STAT_VulkanAllocation_TempBlocks, Block->Allocation.Size);
+			INC_DWORD_STAT_BY(STAT_VulkanAllocation_BufferOther, Block->Allocation.Size);
+			VulkanRHI::vkDestroyBuffer(Device.GetHandle(), Block->Buffer, VULKAN_CPU_ALLOCATOR);
+			Device.GetMemoryManager().FreeVulkanAllocation(Block->Allocation, VulkanRHI::EVulkanFreeFlag_DontDefer);
+			delete Block;
 		}
 	}
 }

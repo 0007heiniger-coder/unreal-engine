@@ -346,6 +346,7 @@ private:
 	uint32					NumInitialRootPages = 0;
 	uint32					PrevNumInitialRootPages = 0;
 	int32					PrevStreamingPoolSize = 0;
+	uint32					DynamicStreamingPoolSizeInMB = 0;
 	uint32					MaxPendingPages = 0;
 	uint32					MaxPageInstallsPerUpdate = 0;
 

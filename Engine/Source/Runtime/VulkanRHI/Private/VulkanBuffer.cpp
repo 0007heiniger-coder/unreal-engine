@@ -150,7 +150,9 @@ FVulkanBuffer::FVulkanBuffer(FVulkanDevice& InDevice, const FRHIBufferCreateDesc
 		{
 			checkf(!bIsSparseResource, TEXT("Resources with the ReservedResource flag cannot be backed by a transient allocation."));
 			CurrentBufferAlloc.Alloc = FVulkanTransientHeap::GetVulkanAllocation(*InTransientHeapAllocation);
-			CurrentBufferAlloc.HostPtr = bUnifiedMem ? CurrentBufferAlloc.Alloc.GetMappedPointer(&Device) : nullptr;
+			VulkanRHI::FVulkanSubresourceAllocator* SubAlloc = CurrentBufferAlloc.Alloc.GetSubresourceAllocator(&Device);
+			const bool bCanMapTransient = bUnifiedMem && SubAlloc && SubAlloc->GetMemoryAllocation() && SubAlloc->GetMemoryAllocation()->IsMapped();
+			CurrentBufferAlloc.HostPtr = bCanMapTransient ? CurrentBufferAlloc.Alloc.GetMappedPointer(&Device) : nullptr;
 			CurrentBufferAlloc.DeviceAddress = GetBufferDeviceAddress(InDevice, CurrentBufferAlloc.Alloc.GetBufferHandle()) + CurrentBufferAlloc.Alloc.Offset;
 			check(CurrentBufferAlloc.Alloc.Offset % BufferAlignment == 0);
 			check(CurrentBufferAlloc.Alloc.Size >= CreateDesc.Size);
@@ -354,7 +356,7 @@ void* FVulkanBuffer::Lock(FRHICommandListBase& RHICmdList, EResourceLockMode Loc
 	{
 		check(IsInRenderingThread());
 
-		if (bUnifiedMem)
+		if (bUnifiedMem && CurrentBufferAlloc.HostPtr != nullptr)
 		{
 			Data = CurrentBufferAlloc.HostPtr;
 			DataOffset = Offset;
@@ -415,10 +417,10 @@ void* FVulkanBuffer::Lock(FRHICommandListBase& RHICmdList, EResourceLockMode Loc
 
 		// When the entire buffer is locked on unified memory devices, 
 		// we can use a new allocation instead of staging+copy (at no extra cost since all memory is host visible)
-		const bool bEntireBuffer = bUnifiedMem && (LockSize == GetSize()) && (Offset == 0);
+		const bool bEntireBuffer = bUnifiedMem && (CurrentBufferAlloc.HostPtr != nullptr) && !CurrentBufferAlloc.Alloc.bTransient && (LockSize == GetSize()) && (Offset == 0);
 
 		// If this is the first lock on host visible memory, then the memory is still untouched so use it directly
-		const bool bIsHostVisible = (bUnifiedMem || bDynamic);
+		const bool bIsHostVisible = (CurrentBufferAlloc.HostPtr != nullptr) && (bUnifiedMem || bDynamic);
 		if (bIsHostVisible && (bIsFirstLock || (LockMode == RLM_WriteOnly_NoOverwrite)))
 		{
 			check(CurrentBufferAlloc.HostPtr);
@@ -426,7 +428,7 @@ void* FVulkanBuffer::Lock(FRHICommandListBase& RHICmdList, EResourceLockMode Loc
 			DataOffset = Offset;
 			LockStatus = ELockStatus::PersistentMapping;
 		}
-		else if ((bStatic && !bEntireBuffer) || GVulkanForceStagingBufferOnLock || bIsSparseResource)
+		else if ((bStatic && !bEntireBuffer) || GVulkanForceStagingBufferOnLock || bIsSparseResource || CurrentBufferAlloc.Alloc.bTransient || CurrentBufferAlloc.HostPtr == nullptr)
 		{
 			FVulkanPendingBufferLock PendingLock;
 			PendingLock.Offset = Offset;
