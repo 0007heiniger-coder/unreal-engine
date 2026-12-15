@@ -38,7 +38,7 @@ namespace UE::Jni
 			static void JNICALL onPageLoad(JNIEnv* env, jobject thiz, jstring JUrl, jboolean bIsLoading, jint HistorySize, jint HistoryPosition);
 			static void JNICALL onReceivedError(JNIEnv* env, jobject thiz, Android::WebKit::FWebView* /* ignore */, jint ErrorCode, jstring Description, jstring JUrl);
 
-			static constexpr FNativeMethod NativeMethods[]
+			static inline const FNativeMethod NativeMethods[]
 			{
 				UE_JNI_NATIVE_METHOD(shouldInterceptRequestImpl),
 				UE_JNI_NATIVE_METHOD(shouldOverrideUrlLoading),
@@ -57,7 +57,7 @@ namespace UE::Jni
 			static jboolean JNICALL onJsPrompt(JNIEnv* env, jobject thiz, Android::WebKit::FWebView* /* ignore */, jstring JUrl, jstring Message, jstring DefaultValue, Android::WebKit::FJsPromptResult* Result);
 			static void JNICALL onReceivedTitle(JNIEnv* env, jobject thiz, Android::WebKit::FWebView* /* ignore */, jstring Title);
 
-			static constexpr FNativeMethod NativeMethods[]
+			static inline const FNativeMethod NativeMethods[]
 			{
 				UE_JNI_NATIVE_METHOD(onJsAlert),
 				UE_JNI_NATIVE_METHOD(onJsBeforeUnload),
@@ -78,7 +78,7 @@ namespace UE::Jni
 			UE_JNI_MEMBER(New)
 		};
 
-		static constexpr FNativeMethod NativeMethods[]
+		static inline const FNativeMethod NativeMethods[]
 		{
 			UE_JNI_NATIVE_METHOD(FloatingCloseButtonPressed)
 		};

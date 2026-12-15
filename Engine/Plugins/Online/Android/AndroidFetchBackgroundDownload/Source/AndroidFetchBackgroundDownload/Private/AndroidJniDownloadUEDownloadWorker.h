@@ -21,7 +21,7 @@ namespace UE::Jni::Download
 		static void JNICALL nativeAndroidBackgroundDownloadOnAllComplete(JNIEnv* env, jobject thiz, jboolean bDidAllRequestsSucceed);
 		static void JNICALL nativeAndroidBackgroundDownloadOnTick(JNIEnv* env, jobject thiz);
 
-		static constexpr FNativeMethod NativeMethods[]
+		static inline const FNativeMethod NativeMethods[]
 		{
 			UE_JNI_NATIVE_METHOD(nativeAndroidBackgroundDownloadOnWorkerStart),
 			UE_JNI_NATIVE_METHOD(nativeAndroidBackgroundDownloadOnWorkerStop),

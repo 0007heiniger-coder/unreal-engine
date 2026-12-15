@@ -27,7 +27,7 @@ namespace UE::Jni
 		static void JNICALL HandleCustomTouchEvent(JNIEnv* env, jclass clazz, jint deviceId, jint pointerId, jint action, jint soucre, jfloat x, jfloat y);
 		static void JNICALL AllowJavaBackButtonEvent(JNIEnv* env, jclass clazz, jboolean allow);
 
-		static constexpr FNativeMethod NativeMethods[]
+		static inline const FNativeMethod NativeMethods[]
 		{
 			UE_JNI_NATIVE_METHOD(WebViewVisible),
 			UE_JNI_NATIVE_METHOD(CallNativeToEmbedded),

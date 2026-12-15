@@ -94,7 +94,7 @@ namespace UE::Jni::Download
 			UE_JNI_MEMBER(GetActiveDestinations)
 		};
 
-		static constexpr FNativeMethod NativeMethods[]
+		static inline const FNativeMethod NativeMethods[]
 		{
 			UE_JNI_NATIVE_METHOD(OnStart),
 			UE_JNI_NATIVE_METHOD(OnProgress),

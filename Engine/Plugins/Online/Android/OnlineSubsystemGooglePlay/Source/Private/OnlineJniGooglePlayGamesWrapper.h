@@ -24,7 +24,7 @@ namespace UE::Jni
 		static void JNICALL nativeQueryAchievementsFailed(JNIEnv* env, jclass clazz, jlong TaskPtr);
 		static void JNICALL nativeWriteAchievementsCompleted(JNIEnv* env, jclass clazz, jlong TaskPtr, Java::Lang::TArray<jstring>* InSucceeded);
 		
-		static constexpr FNativeMethod NativeMethods[]
+		static inline const FNativeMethod NativeMethods[]
 		{
 			UE_JNI_NATIVE_METHOD(nativeLoginSuccess),
 			UE_JNI_NATIVE_METHOD(nativeLoginFailed),

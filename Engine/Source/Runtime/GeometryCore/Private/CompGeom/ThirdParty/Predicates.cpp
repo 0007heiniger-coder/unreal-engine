@@ -144,6 +144,10 @@ using namespace std;
 	#if __has_warning("-Wignored-pragmas")
 		#pragma clang diagnostic ignored "-Wignored-pragmas"
 	#endif
+	// Clang 24+ warns on Shewchuk's volatile rounding trick reading the same volatile operand twice in one expression
+	#if __has_warning("-Wunsequenced-volatile")
+		#pragma clang diagnostic ignored "-Wunsequenced-volatile"
+	#endif
 #pragma float_control(precise, on, push)
 #endif
 

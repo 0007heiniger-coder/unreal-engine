@@ -17,7 +17,7 @@ namespace UE::Jni
 		static void JNICALL nativeGestureUpdate(JNIEnv* env, jclass clazz, jint deviceId, jint gestureType, jfloat deltaX, jfloat deltaY);
 		static void JNICALL nativeGestureEnd(JNIEnv* env, jclass clazz, jint deviceId, jint gestureType, jfloat deltaX, jfloat deltaY);
 
-		static constexpr FNativeMethod NativeMethods[]
+		static inline const FNativeMethod NativeMethods[]
 		{
 			UE_JNI_NATIVE_METHOD(nativeGestureBegin),
 			UE_JNI_NATIVE_METHOD(nativeGestureUpdate),

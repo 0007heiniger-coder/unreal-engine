@@ -17,7 +17,7 @@ namespace UE::Jni::AndroidProfiling
 
 		static void JNICALL nativeOnProfileFinish(JNIEnv* env, jclass clazz, jstring ProfileNameJava, jstring ProfileErrorJava, jstring ProfileFilepathJava);
 
-		static constexpr FNativeMethod NativeMethods[]
+		static inline const FNativeMethod NativeMethods[]
 		{
 			UE_JNI_NATIVE_METHOD(nativeOnProfileFinish)
 		};

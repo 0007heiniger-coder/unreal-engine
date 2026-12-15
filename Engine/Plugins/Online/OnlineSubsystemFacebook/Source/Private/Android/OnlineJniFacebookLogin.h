@@ -18,7 +18,7 @@ namespace UE::Jni
 		static void JNICALL nativeRequestPublishPermissionsComplete(JNIEnv* env, jobject thiz, jsize responseCode, jstring accessToken, Java::Lang::TArray<jstring>* grantedPermissions, Java::Lang::TArray<jstring>* declinedPermissions);
 		static void JNICALL nativeLogoutComplete(JNIEnv* env, jobject thiz, jsize responseCode);
 
-		static constexpr FNativeMethod NativeMethods[]
+		static inline const FNativeMethod NativeMethods[]
 		{
 			UE_JNI_NATIVE_METHOD(nativeLoginComplete),
 			UE_JNI_NATIVE_METHOD(nativeRequestReadPermissionsComplete),

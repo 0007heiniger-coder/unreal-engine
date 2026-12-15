@@ -15,7 +15,7 @@ namespace UE::Jni
 		
 		static void JNICALL handleAuthSessionResponse(JNIEnv* env, jobject thiz, jstring redirectURL);
 		
-		static constexpr FNativeMethod NativeMethods[]
+		static inline const FNativeMethod NativeMethods[]
 		{
 			UE_JNI_NATIVE_METHOD(handleAuthSessionResponse)
 		};

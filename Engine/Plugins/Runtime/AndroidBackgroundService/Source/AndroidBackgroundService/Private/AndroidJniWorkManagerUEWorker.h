@@ -16,7 +16,7 @@ namespace UE::Jni::WorkManager
 		static void JNICALL nativeAndroidBackgroundServicesOnWorkerStart(JNIEnv* env, jobject thiz, jstring WorkID);
 		static void JNICALL nativeAndroidBackgroundServicesOnWorkerStop(JNIEnv* env, jobject thiz, jstring WorkID);
 
-		static constexpr FNativeMethod NativeMethods[]
+		static inline const FNativeMethod NativeMethods[]
 		{
 			UE_JNI_NATIVE_METHOD(nativeAndroidBackgroundServicesOnWorkerStart),
 			UE_JNI_NATIVE_METHOD(nativeAndroidBackgroundServicesOnWorkerStop)

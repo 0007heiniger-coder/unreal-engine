@@ -54,7 +54,7 @@ namespace UE::Jni
 			UE_JNI_MEMBER(New)
 		};
 		
-		static constexpr FNativeMethod NativeMethods[]
+		static inline const FNativeMethod NativeMethods[]
 		{
 			UE_JNI_NATIVE_METHOD(nativeReadAt)
 		};

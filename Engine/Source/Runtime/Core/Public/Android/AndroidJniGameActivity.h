@@ -88,7 +88,7 @@ namespace UE::Jni
 		};
 #endif
 		
-		static constexpr FNativeMethod NativeMethods[]
+		static inline const FNativeMethod NativeMethods[]
 		{
 			UE_JNI_NATIVE_METHOD(nativeHandleNewIntentData),
 			UE_JNI_NATIVE_METHOD(nativeVirtualKeyboardVisible),
@@ -143,7 +143,7 @@ namespace UE::Jni::Asis
 		static void JNICALL nativeSetCommandline(JNIEnv* env, jclass clazz, jstring commandline);
 		static void JNICALL nativeAppCommand(JNIEnv* env, jclass clazz, jint cmd);
 	
-		static constexpr FNativeMethod NativeMethods[]
+		static inline const FNativeMethod NativeMethods[]
 		{
 			UE_JNI_NATIVE_METHOD(nativeGetObbComment),
 			UE_JNI_NATIVE_METHOD(nativeMain),

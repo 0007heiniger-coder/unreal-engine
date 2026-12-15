@@ -1,0 +1,195 @@
+// Copyright Epic Games, Inc. All Rights Reserved.
+// Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
+
+#include <spirv-tools/libspirv.hpp>
+#include <spirv-tools/optimizer.hpp>
+
+#include <atomic>
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+namespace
+{
+	constexpr uint32_t kAngeloSpirvOptVersion = 0x414E4701u; // angelo/main SPIRV-Tools 98d7916d
+
+	std::atomic<uint64_t> GOptimizedCount{0};
+	std::atomic<uint64_t> GOptFailCount{0};
+	std::atomic<uint64_t> GValFailCount{0};
+	std::atomic<uint64_t> GTotalInWords{0};
+	std::atomic<uint64_t> GTotalOutWords{0};
+	std::atomic<uint64_t> GPendingCalls{0};
+
+	void FlushStatsNow()
+	{
+		const char* StatsPath = std::getenv("ANGELO_SPIRV_OPT_STATS_FILE");
+		if (!StatsPath || !StatsPath[0])
+		{
+			return;
+		}
+		const uint64_t Opt = GOptimizedCount.exchange(0, std::memory_order_relaxed);
+		const uint64_t OptFail = GOptFailCount.exchange(0, std::memory_order_relaxed);
+		const uint64_t ValFail = GValFailCount.exchange(0, std::memory_order_relaxed);
+		const uint64_t InW = GTotalInWords.exchange(0, std::memory_order_relaxed);
+		const uint64_t OutW = GTotalOutWords.exchange(0, std::memory_order_relaxed);
+		if (Opt == 0 && OptFail == 0 && ValFail == 0)
+		{
+			return;
+		}
+		if (FILE* F = std::fopen(StatsPath, "a"))
+		{
+			std::fprintf(F, "optimized=%llu opt_fail=%llu val_fail=%llu in_words=%llu out_words=%llu\n",
+				static_cast<unsigned long long>(Opt),
+				static_cast<unsigned long long>(OptFail),
+				static_cast<unsigned long long>(ValFail),
+				static_cast<unsigned long long>(InW),
+				static_cast<unsigned long long>(OutW));
+			std::fclose(F);
+		}
+	}
+
+	void MaybeFlushStats()
+	{
+		if ((GPendingCalls.fetch_add(1, std::memory_order_relaxed) & 31u) == 31u)
+		{
+			FlushStatsNow();
+		}
+	}
+
+	struct FStatsDumper
+	{
+		~FStatsDumper()
+		{
+			FlushStatsNow();
+		}
+	};
+
+	FStatsDumper GStatsDumper;
+
+	spv_target_env ResolveTargetEnv(int TargetEnv, const uint32_t* InWords, size_t InWordCount)
+	{
+		const uint32_t SpvVersion = (InWordCount >= 2) ? InWords[1] : 0x00010300u;
+		if (TargetEnv == 3)
+		{
+			if (SpvVersion >= 0x00010600u)
+			{
+				return SPV_ENV_UNIVERSAL_1_6;
+			}
+			return SPV_ENV_UNIVERSAL_1_5;
+		}
+		if (TargetEnv == 2 || SpvVersion >= 0x00010600u)
+		{
+			return SPV_ENV_VULKAN_1_3;
+		}
+		if (TargetEnv == 1 || SpvVersion >= 0x00010500u)
+		{
+			return SPV_ENV_VULKAN_1_2;
+		}
+		if (SpvVersion >= 0x00010400u)
+		{
+			return SPV_ENV_VULKAN_1_1_SPIRV_1_4;
+		}
+		return SPV_ENV_VULKAN_1_1;
+	}
+}
+
+extern "C"
+{
+	__attribute__((visibility("default")))
+	uint32_t AngeloSpirvOpt_GetVersion()
+	{
+		return kAngeloSpirvOptVersion;
+	}
+
+	__attribute__((visibility("default")))
+	int AngeloSpirvOpt_Optimize(
+		const uint32_t* InWords,
+		size_t InWordCount,
+		uint32_t** OutWords,
+		size_t* OutWordCount,
+		int TargetEnv,
+		int Mode,
+		int bPreserveInterface,
+		int bValidate)
+	{
+		if (!InWords || InWordCount < 5 || !OutWords || !OutWordCount)
+		{
+			return -1;
+		}
+		*OutWords = nullptr;
+		*OutWordCount = 0;
+
+		const spv_target_env Env = ResolveTargetEnv(TargetEnv, InWords, InWordCount);
+		spvtools::Optimizer Optimizer(Env);
+		Optimizer.SetMessageConsumer([](spv_message_level_t, const char*, const spv_position_t&, const char*) {});
+
+		if (Mode == 1)
+		{
+			// Mobile quality & register-pressure passes only (e.g. post-standard -O)
+			Optimizer.RegisterPass(spvtools::CreateLocalImageRedundancyEliminationPass());
+			Optimizer.RegisterPass(spvtools::CreateShaderCleanupPass());
+			Optimizer.RegisterPass(spvtools::CreateLoopRerollPass());
+			Optimizer.RegisterPassFromFlag("--late-shader");
+			Optimizer.RegisterPass(spvtools::CreateRegisterPressureSchedulePass());
+			Optimizer.RegisterPass(spvtools::CreateRegisterPressureSchedulingPass());
+		}
+		else
+		{
+			// Full angelo/main -O performance pipeline (includes all 6 mobile GPU passes)
+			Optimizer.RegisterPerformancePasses(bPreserveInterface != 0);
+		}
+
+		spvtools::OptimizerOptions OptOptions;
+		OptOptions.set_run_validator(false);
+		OptOptions.set_preserve_bindings(true);
+		OptOptions.set_preserve_spec_constants(true);
+
+		std::vector<uint32_t> Output;
+		Output.reserve(InWordCount);
+		if (!Optimizer.Run(InWords, InWordCount, &Output, OptOptions) || Output.size() < 5)
+		{
+			GOptFailCount.fetch_add(1, std::memory_order_relaxed);
+			MaybeFlushStats();
+			return 1;
+		}
+
+		if (bValidate != 0)
+		{
+			spvtools::SpirvTools Tools(Env);
+			Tools.SetMessageConsumer([](spv_message_level_t, const char*, const spv_position_t&, const char*) {});
+			spvtools::ValidatorOptions ValOptions;
+			ValOptions.SetScalarBlockLayout(true);
+			ValOptions.SetRelaxLogicalPointer(true);
+			ValOptions.SetBeforeHlslLegalization(TargetEnv == 3);
+			if (!Tools.Validate(Output.data(), Output.size(), ValOptions))
+			{
+				GValFailCount.fetch_add(1, std::memory_order_relaxed);
+				MaybeFlushStats();
+				return 2;
+			}
+		}
+
+		uint32_t* Buf = static_cast<uint32_t*>(std::malloc(Output.size() * sizeof(uint32_t)));
+		if (!Buf)
+		{
+			return -2;
+		}
+		std::memcpy(Buf, Output.data(), Output.size() * sizeof(uint32_t));
+		*OutWords = Buf;
+		*OutWordCount = Output.size();
+
+		GOptimizedCount.fetch_add(1, std::memory_order_relaxed);
+		GTotalInWords.fetch_add(InWordCount, std::memory_order_relaxed);
+		GTotalOutWords.fetch_add(Output.size(), std::memory_order_relaxed);
+		MaybeFlushStats();
+		return 0;
+	}
+
+	__attribute__((visibility("default")))
+	void AngeloSpirvOpt_Free(uint32_t* Words)
+	{
+		std::free(Words);
+	}
+}

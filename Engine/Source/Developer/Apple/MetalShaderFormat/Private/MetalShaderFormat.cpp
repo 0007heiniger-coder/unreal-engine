@@ -22,6 +22,7 @@
 #include "Misc/Paths.h"
 #include "FileUtilities/ZipArchiveWriter.h"
 #include "MetalShaderCompiler.h"
+#include "ShaderConductorContext.h"
 #include "DataDrivenShaderPlatformInfo.h"
 #include "ShaderPlatformConfig.h"
 #include "RHIStrings.h"
@@ -117,6 +118,18 @@ public:
 
 		Result = HashCombine(Result, GetTypeHash(UE_SHADER_METAL_VER));
 		Result = HashCombine(Result, GetTypeHash(ShaderConductorVersionHash));
+
+		if (ShaderPlatform == SP_METAL_SM5_IOS
+			|| ShaderPlatform == SP_METAL_ES3_1_IOS
+			|| ShaderPlatform == SP_METAL_SM5_TVOS
+			|| ShaderPlatform == SP_METAL_ES3_1_TVOS)
+		{
+			const uint32 AngeloSpirvOptVer = CrossCompiler::FShaderConductorContext::GetAngeloSpirvOptVersion();
+			if (AngeloSpirvOptVer != 0)
+			{
+				Result = HashCombine(Result, GetTypeHash(AngeloSpirvOptVer));
+			}
+		}
 
 		// Read bindless configuration directly from config using the shader format name
 		// TODO: Replace this in 5.9+ to enable for all platforms

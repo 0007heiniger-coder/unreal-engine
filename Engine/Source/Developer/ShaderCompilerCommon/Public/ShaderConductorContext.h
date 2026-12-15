@@ -230,6 +230,12 @@ namespace CrossCompiler
 		/** Performs the specified optimization passes (e.g. "-O" or "--strip-reflect") on the SPIR-V module. */
 		UE_API bool OptimizeSpirv(TArray<uint32>& Spirv, const ANSICHAR* const * OptConfigs, int32 OptConfigCount);
 
+		/** Runs the Angelo mobile SPIRV-Tools optimizer (local image redundancy, shader cleanup, loop reroll, late shader, register pressure scheduling) with optional validation fallback. Returns true if Spirv was updated. */
+		UE_API bool OptimizeSpirvAngeloMobile(TArray<uint32>& Spirv, int32 TargetEnv = 0, int32 Mode = 0, bool bPreserveInterface = true, bool bValidate = true);
+
+		/** Returns a non-zero version tag when libAngeloSpirvOpt is loaded and enabled (for shader DDC hashing), or 0 otherwise. */
+		static UE_API uint32 GetAngeloSpirvOptVersion();
+
 		/** Compiles the specified SPIR-V shader binary code to high level source code (Metal or GLSL). */
 		UE_API bool CompileSpirvToSource(const FShaderConductorOptions& Options, const FShaderConductorTarget& Target, const void* InSpirv, uint32 InSpirvByteSize, FString& OutSource);
 

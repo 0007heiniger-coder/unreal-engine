@@ -1042,6 +1042,16 @@ void FMetalCompileShaderSPIRV::DoCompileMetalShader(
 
 		if (Result)
 		{
+			if (!Options.bDisableOptimizations
+				&& TargetDesc.Language == CrossCompiler::EShaderConductorLanguage::Metal_iOS
+				&& (Input.Target.Platform == SP_METAL_SM5_IOS
+					|| Input.Target.Platform == SP_METAL_ES3_1_IOS
+					|| Input.Target.Platform == SP_METAL_SM5_TVOS
+					|| Input.Target.Platform == SP_METAL_ES3_1_TVOS))
+			{
+				CompilerContext.OptimizeSpirvAngeloMobile(SpirvData, /*TargetEnv=*/3, /*Mode=*/0, /*bPreserveInterface=*/true, /*bValidate=*/true);
+			}
+
 			bMetalSourceCompileSucceeded = CompilerContext.CompileSpirvToSourceBuffer(
 				Options, TargetDesc, SpirvData.GetData(), SpirvData.Num() * sizeof(uint32),
 				[&ResultsTargetDataAsString](const void* Data, uint32 Size)

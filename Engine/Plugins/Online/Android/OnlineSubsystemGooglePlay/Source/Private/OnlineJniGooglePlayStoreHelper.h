@@ -22,7 +22,7 @@ namespace UE::Jni
 		static void JNICALL NativeAcknowledgeComplete(JNIEnv* env, jobject thiz, jint JavaResponseCode, jstring JavaPurchaseToken);
 		static void JNICALL NativeAlternativeBillingOnlyInformationDialogComplete(JNIEnv* env, jobject thiz, jint JavaResponseCode);
 
-		static constexpr FNativeMethod NativeMethods[]
+		static inline const FNativeMethod NativeMethods[]
 		{
 			UE_JNI_NATIVE_METHOD(NativeQueryComplete),
 			UE_JNI_NATIVE_METHOD(NativeQueryExistingPurchasesComplete),

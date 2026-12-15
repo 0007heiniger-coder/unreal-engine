@@ -15,7 +15,7 @@ namespace UE::Jni
 
 		static void JNICALL nativeHandleLocationChanged(JNIEnv* env, jobject thiz, jlong time, jdouble longitude, jdouble latitude, jfloat accuracy, jdouble altitude);
 
-		static constexpr FNativeMethod NativeMethods[]
+		static inline const FNativeMethod NativeMethods[]
 		{
 			UE_JNI_NATIVE_METHOD(nativeHandleLocationChanged)
 		};

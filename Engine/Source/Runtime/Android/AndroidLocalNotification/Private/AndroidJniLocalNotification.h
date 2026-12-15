@@ -15,7 +15,7 @@ namespace UE::Jni
 		
 		static void JNICALL nativeAppOpenedWithLocalNotification(JNIEnv* env, jobject thiz, jstring jactivationEvent, int32 jFireDate);
 		
-		static constexpr FNativeMethod NativeMethods[]
+		static inline const FNativeMethod NativeMethods[]
 		{
 			UE_JNI_NATIVE_METHOD(nativeAppOpenedWithLocalNotification)
 		};

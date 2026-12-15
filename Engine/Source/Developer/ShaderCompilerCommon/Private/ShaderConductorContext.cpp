@@ -3,6 +3,9 @@
 
 #include "ShaderConductorContext.h"
 #include "HAL/ExceptionHandling.h"
+#include "HAL/PlatformMisc.h"
+#include "HAL/PlatformProcess.h"
+#include "Misc/Paths.h"
 #include "ShaderCompilerDefinitions.h"
 #include "Containers/AnsiString.h"
 
@@ -790,6 +793,103 @@ namespace CrossCompiler
 		return true;
 	}
 
+	namespace
+	{
+		using FAngeloGetVersionFn = uint32(*)();
+		using FAngeloOptimizeFn = int(*)(const uint32*, size_t, uint32**, size_t*, int, int, int, int);
+		using FAngeloFreeFn = void(*)(uint32*);
+
+		struct FAngeloSpirvOptLibrary
+		{
+			void* DllHandle = nullptr;
+			FAngeloGetVersionFn GetVersionFn = nullptr;
+			FAngeloOptimizeFn OptimizeFn = nullptr;
+			FAngeloFreeFn FreeFn = nullptr;
+			uint32 Version = 0;
+
+			FAngeloSpirvOptLibrary()
+			{
+				const FString Override = FPlatformMisc::GetEnvironmentVariable(TEXT("UE_ANGELO_SPIRV_OPT"));
+				if (Override == TEXT("0"))
+				{
+					return;
+				}
+#if PLATFORM_MAC
+				const FString LibPath = FPaths::ConvertRelativePathToFull(
+					FPaths::Combine(FPaths::EngineDir(), TEXT("Binaries/ThirdParty/ShaderConductor/Mac/libAngeloSpirvOpt.dylib")));
+				if (!FPaths::FileExists(LibPath))
+				{
+					return;
+				}
+				DllHandle = FPlatformProcess::GetDllHandle(*LibPath);
+				if (DllHandle)
+				{
+					GetVersionFn = reinterpret_cast<FAngeloGetVersionFn>(FPlatformProcess::GetDllExport(DllHandle, TEXT("AngeloSpirvOpt_GetVersion")));
+					OptimizeFn = reinterpret_cast<FAngeloOptimizeFn>(FPlatformProcess::GetDllExport(DllHandle, TEXT("AngeloSpirvOpt_Optimize")));
+					FreeFn = reinterpret_cast<FAngeloFreeFn>(FPlatformProcess::GetDllExport(DllHandle, TEXT("AngeloSpirvOpt_Free")));
+					if (GetVersionFn && OptimizeFn && FreeFn)
+					{
+						Version = GetVersionFn();
+					}
+					else
+					{
+						FPlatformProcess::FreeDllHandle(DllHandle);
+						DllHandle = nullptr;
+						GetVersionFn = nullptr;
+						OptimizeFn = nullptr;
+						FreeFn = nullptr;
+					}
+				}
+#endif
+			}
+		};
+
+		const FAngeloSpirvOptLibrary& GetAngeloSpirvOptLib()
+		{
+			static const FAngeloSpirvOptLibrary Instance;
+			return Instance;
+		}
+	}
+
+	uint32 FShaderConductorContext::GetAngeloSpirvOptVersion()
+	{
+		return GetAngeloSpirvOptLib().Version;
+	}
+
+	bool FShaderConductorContext::OptimizeSpirvAngeloMobile(TArray<uint32>& Spirv, int32 TargetEnv, int32 Mode, bool bPreserveInterface, bool bValidate)
+	{
+		const FAngeloSpirvOptLibrary& Lib = GetAngeloSpirvOptLib();
+		if (!Lib.OptimizeFn || !Lib.FreeFn || Spirv.Num() < 5)
+		{
+			return false;
+		}
+
+		uint32* OutWords = nullptr;
+		size_t OutWordCount = 0;
+		const int Rc = Lib.OptimizeFn(
+			Spirv.GetData(),
+			static_cast<size_t>(Spirv.Num()),
+			&OutWords,
+			&OutWordCount,
+			TargetEnv,
+			Mode,
+			bPreserveInterface ? 1 : 0,
+			bValidate ? 1 : 0);
+
+		if (Rc == 0 && OutWords != nullptr && OutWordCount >= 5)
+		{
+			Spirv.SetNumUninitialized(static_cast<int32>(OutWordCount));
+			FMemory::Memcpy(Spirv.GetData(), OutWords, OutWordCount * sizeof(uint32));
+			Lib.FreeFn(OutWords);
+			return true;
+		}
+		if (OutWords != nullptr)
+		{
+			Lib.FreeFn(OutWords);
+		}
+		return false;
+	}
+
 	bool FShaderConductorContext::CompileSpirvToSource(const FShaderConductorOptions& Options, const FShaderConductorTarget& Target, const void* InSpirv, uint32 InSpirvByteSize, FString& OutSource)
 	{
 		return CompileSpirvToSourceBuffer(
@@ -1062,6 +1162,16 @@ namespace CrossCompiler
 	bool FShaderConductorContext::CompileHlslToSpirv(const FShaderConductorOptions& Options, TArray<uint32>& OutSpirv)
 	{
 		return false; // Dummy
+	}
+
+	uint32 FShaderConductorContext::GetAngeloSpirvOptVersion()
+	{
+		return 0;
+	}
+
+	bool FShaderConductorContext::OptimizeSpirvAngeloMobile(TArray<uint32>& Spirv, int32 TargetEnv, int32 Mode, bool bPreserveInterface, bool bValidate)
+	{
+		return false;
 	}
 
 	bool FShaderConductorContext::CompileSpirvToSource(const FShaderConductorOptions& Options, const FShaderConductorTarget& Target, const void* InSpirv, uint32 InSpirvByteSize, FString& OutSource)

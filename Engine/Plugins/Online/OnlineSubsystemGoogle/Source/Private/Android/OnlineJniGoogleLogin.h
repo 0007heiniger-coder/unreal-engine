@@ -17,7 +17,7 @@ namespace UE::Jni
 		static void JNICALL nativeLoginFailed(JNIEnv* env, jobject thiz, jint ResponseCode);
 		static void JNICALL nativeLogoutComplete(JNIEnv* env, jobject thiz, jsize responseCode);
 
-		static constexpr FNativeMethod NativeMethods[]
+		static inline const FNativeMethod NativeMethods[]
 		{
 			UE_JNI_NATIVE_METHOD(nativeLoginSuccess),
 			UE_JNI_NATIVE_METHOD(nativeLoginFailed),

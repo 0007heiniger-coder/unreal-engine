@@ -2887,6 +2887,11 @@ static bool CompileToGlslWithShaderConductor(
 		// Overwrite updated SPIRV code
 		SpirvData = TArray<uint32>(Reflection.GetCode(), Reflection.GetCodeSize() / 4);
 
+		if (!Options.bDisableOptimizations && Version == GLSL_ES3_1_ANDROID)
+		{
+			CompilerContext.OptimizeSpirvAngeloMobile(SpirvData, /*TargetEnv=*/3, /*Mode=*/0, /*bPreserveInterface=*/true, /*bValidate=*/true);
+		}
+
 		if (bDumpDebugInfo)
 		{
 			// SPIR-V file (Binary)

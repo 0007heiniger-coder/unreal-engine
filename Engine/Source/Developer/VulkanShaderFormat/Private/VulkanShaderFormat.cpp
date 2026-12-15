@@ -65,6 +65,15 @@ public:
 		uint32 Version = GetTypeHash(InternalGetVersion(Format));
 		Version = HashCombine(Version, GetTypeHash(ShaderConductorVersionHash));
 
+		if (Format == NAME_VULKAN_SM5_ANDROID || Format == NAME_VULKAN_ES3_1_ANDROID)
+		{
+			const uint32 AngeloSpirvOptVer = CrossCompiler::FShaderConductorContext::GetAngeloSpirvOptVersion();
+			if (AngeloSpirvOptVer != 0)
+			{
+				Version = HashCombine(Version, GetTypeHash(AngeloSpirvOptVer));
+			}
+		}
+
 	#if VULKAN_ENABLE_BINDING_DEBUG_NAMES
 		Version = HashCombine(Version, 0xFC0848E2);
 	#endif

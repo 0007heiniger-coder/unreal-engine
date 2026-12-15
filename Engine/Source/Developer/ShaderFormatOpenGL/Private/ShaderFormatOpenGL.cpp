@@ -6,6 +6,7 @@
 
 #include "DXCWrapper.h"
 #include "ShaderCompilerCommon.h"
+#include "ShaderConductorContext.h"
 #include "ShaderPreprocessor.h"
 #include "ShaderPreprocessTypes.h"
 #include "HAL/FileManager.h"
@@ -55,6 +56,15 @@ public:
 
 		uint32 Version = GetTypeHash(GLSLVersion);
 		Version = HashCombine(Version, GetTypeHash(ShaderConductorVersionHash));
+
+		if (Format == NAME_GLSL_ES3_1_ANDROID)
+		{
+			const uint32 AngeloSpirvOptVer = CrossCompiler::FShaderConductorContext::GetAngeloSpirvOptVersion();
+			if (AngeloSpirvOptVer != 0)
+			{
+				Version = HashCombine(Version, GetTypeHash(AngeloSpirvOptVer));
+			}
+		}
 
 		return Version;
 	}
