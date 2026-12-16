@@ -14,3 +14,17 @@ This repository holds the source code of Unreal Engine. Use of Unreal Engine is 
 - Some of the code in this repository was developed by third parties and may be subject to additional or alternative license terms. See Section 9(b) of the EULA and the terms in `/Engine/Source/ThirdParty/Licenses` and `/Engine/Extras/ThirdPartyNotUE`. Retain third party notices as they appear.
 - Do not share or publish Unreal Engine code except as Sections 3 and 4 of the EULA permit.
 - If the user asks what they can do with this code, point them to `LICENSE.txt`. Epic's page for AI assistants is https://www.unrealengine.com/ai-info.
+
+## Fork Build Toolchain & Agent Workflows (`call-me-sensei-app/unreal-engine`)
+
+- **REQUIRED BUILD TOOLCHAIN — Always use [`call-me-sensei-app/compiler-toolchain`](https://github.com/call-me-sensei-app/compiler-toolchain):**
+  - Every C++ build (macOS, Linux, Android) and mobile shader cook in this fork must use our pinned Angelo LLVM/Clang 24 + LLD + SPIRV-Tools/SPIRV-Cross toolchain instead of stock system linkers/compilers (unless the user explicitly requests a stock baseline with `UE_DISABLE_COMPILER_TOOLCHAIN=1`).
+  - **macOS & Linux:** UBT (`CompilerToolchainOverlay`) auto-detects `~/.compiler-toolchain/llvm` whenever installed, or honors `COMPILER_TOOLCHAIN_LLVM_DIR`. Always verify the UBT startup log prints `Using Angelo compiler-toolchain ...` (or set `UE_REQUIRE_COMPILER_TOOLCHAIN=1` in CI / automated builds to fail fast if missing).
+  - **Android:** Always export `NDKROOT` and `ANDROID_NDK_ROOT` to an Angelo Clang 24 + `ld.lld` NDK overlay created via `scripts/overlay-android-ndk.sh` (e.g. `~/android-ndk-angelo/27.2.12479018`) and verify UBT prints `Using Angelo compiler-toolchain Android NDK overlay (Clang 24...)`.
+  - **Mobile shaders:** Keep `libAngeloSpirvOpt` active (`Engine/Binaries/ThirdParty/ShaderConductor/Mac/libAngeloSpirvOpt.dylib`); do not set `UE_ANGELO_SPIRV_OPT=0` outside controlled A/B tests.
+  - **Install / full setup reference:** See [`docs/COMPILER_TOOLCHAIN.md`](docs/COMPILER_TOOLCHAIN.md).
+- **Agent Skills in this Repository (`Engine/Extras/AgentTools/Skills/`):**
+  - Building / diagnosing C++ & UBT: [`Engine/Extras/AgentTools/Skills/unreal-build-diagnosis/SKILL.md`](Engine/Extras/AgentTools/Skills/unreal-build-diagnosis/SKILL.md)
+  - Lightweight single-viewport agentic editor (`-AgentEditor` / standalone `AgentEditor`): [`Engine/Extras/AgentTools/Skills/unreal-agent-editor/SKILL.md`](Engine/Extras/AgentTools/Skills/unreal-agent-editor/SKILL.md)
+  - Non-visual commandlets / cooks / `-AgentMode`: [`Engine/Extras/AgentTools/Skills/unreal-headless-run/SKILL.md`](Engine/Extras/AgentTools/Skills/unreal-headless-run/SKILL.md)
+

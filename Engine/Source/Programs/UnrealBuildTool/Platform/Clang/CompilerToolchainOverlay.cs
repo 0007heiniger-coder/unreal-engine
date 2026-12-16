@@ -9,19 +9,49 @@ using EpicGames.Core;
 namespace UnrealBuildTool
 {
 	/// <summary>
-	/// Resolves an optional Angelo compiler-toolchain LLVM/LLD installation
+	/// Resolves the Angelo compiler-toolchain LLVM/LLD installation
 	/// (https://github.com/call-me-sensei-app/compiler-toolchain) for UBT Clang-based toolchains.
-	/// Opt-in via COMPILER_TOOLCHAIN_LLVM_DIR, UE_COMPILER_TOOLCHAIN_LLVM, UE_ANGELO_LLVM_DIR,
-	/// COMPILER_TOOLCHAIN_DIR, or UE_USE_COMPILER_TOOLCHAIN=1 (~/.compiler-toolchain/llvm).
-	/// Disable explicitly with UE_DISABLE_COMPILER_TOOLCHAIN=1.
+	/// Automatically detects ~/.compiler-toolchain/llvm when installed, or honors explicit overrides via
+	/// COMPILER_TOOLCHAIN_LLVM_DIR, UE_COMPILER_TOOLCHAIN_LLVM, UE_ANGELO_LLVM_DIR, or COMPILER_TOOLCHAIN_DIR.
+	/// Set UE_REQUIRE_COMPILER_TOOLCHAIN=1 to fail fast in CI when missing; disable explicitly with UE_DISABLE_COMPILER_TOOLCHAIN=1.
 	/// </summary>
 	internal static class CompilerToolchainOverlay
 	{
-		private static bool IsTruthy(string? Value)
+		public static bool IsTruthy(string? Value)
 		{
 			return String.Equals(Value, "1", StringComparison.OrdinalIgnoreCase)
 				|| String.Equals(Value, "true", StringComparison.OrdinalIgnoreCase)
 				|| String.Equals(Value, "yes", StringComparison.OrdinalIgnoreCase);
+		}
+
+		public static bool IsExplicitlyDisabled()
+		{
+			return IsTruthy(Environment.GetEnvironmentVariable("UE_DISABLE_COMPILER_TOOLCHAIN"));
+		}
+
+		public static bool IsRequired()
+		{
+			return !IsExplicitlyDisabled() && IsTruthy(Environment.GetEnvironmentVariable("UE_REQUIRE_COMPILER_TOOLCHAIN"));
+		}
+
+		public static string GetMissingNotice(string Feature)
+		{
+			return $"NOTE: call-me-sensei-app/compiler-toolchain ({Feature}) not detected; falling back to stock toolchain. "
+				+ "Install to ~/.compiler-toolchain/llvm or set COMPILER_TOOLCHAIN_LLVM_DIR "
+				+ "(https://github.com/call-me-sensei-app/compiler-toolchain — see docs/COMPILER_TOOLCHAIN.md; "
+				+ "set UE_DISABLE_COMPILER_TOOLCHAIN=1 to silence).";
+		}
+
+		public static void EnsureAvailableIfRequired(string Feature)
+		{
+			if (IsRequired())
+			{
+				throw new BuildException(
+					$"UE_REQUIRE_COMPILER_TOOLCHAIN=1 is set, but call-me-sensei-app/compiler-toolchain ({Feature}) was not detected. "
+					+ "Install it with: curl -fsSL https://raw.githubusercontent.com/call-me-sensei-app/compiler-toolchain/main/scripts/install.sh "
+					+ "| bash -s -- --version v2026.12.1 --components llvm,shaders --prefix \"$HOME/.compiler-toolchain\" "
+					+ "(or set COMPILER_TOOLCHAIN_LLVM_DIR / NDKROOT overlay — see docs/COMPILER_TOOLCHAIN.md).");
+			}
 		}
 
 		private static DirectoryReference? NormalizeBinDir(string? CandidatePath)
@@ -55,11 +85,12 @@ namespace UnrealBuildTool
 		}
 
 		/// <summary>
-		/// Returns the LLVM/LLD bin directory of the configured compiler-toolchain overlay, or null when not enabled.
+		/// Returns the LLVM/LLD bin directory of the configured compiler-toolchain overlay, or null when disabled or not installed.
+		/// Automatically detects ~/.compiler-toolchain/llvm/bin when present on disk.
 		/// </summary>
 		public static DirectoryReference? ResolveLlvmBinDir()
 		{
-			if (IsTruthy(Environment.GetEnvironmentVariable("UE_DISABLE_COMPILER_TOOLCHAIN")))
+			if (IsExplicitlyDisabled())
 			{
 				return null;
 			}
@@ -90,16 +121,15 @@ namespace UnrealBuildTool
 				}
 			}
 
-			if (IsTruthy(Environment.GetEnvironmentVariable("UE_USE_COMPILER_TOOLCHAIN")))
+			// Auto-detect canonical install path (~/.compiler-toolchain/llvm/bin) by default so
+			// developers and coding agents use call-me-sensei-app/compiler-toolchain automatically.
+			string Home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+			if (!String.IsNullOrWhiteSpace(Home))
 			{
-				string Home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
-				if (!String.IsNullOrWhiteSpace(Home))
+				string DefaultBin = Path.Combine(Home, ".compiler-toolchain", "llvm", "bin");
+				if (Directory.Exists(DefaultBin))
 				{
-					DirectoryReference? BinDir = NormalizeBinDir(Path.Combine(Home, ".compiler-toolchain", "llvm"));
-					if (BinDir != null)
-					{
-						return BinDir;
-					}
+					return new DirectoryReference(DefaultBin);
 				}
 			}
 
@@ -191,6 +221,7 @@ namespace UnrealBuildTool
 				Metadata.AppendLine($"CompilerToolchainOverlay.Lld={GetToolFingerprint(ResolveTool("ld.lld"))}");
 				Metadata.AppendLine($"CompilerToolchainOverlay.Ld64Lld={GetToolFingerprint(ResolveTool("ld64.lld"))}");
 			}
+			Metadata.AppendLine($"CompilerToolchainOverlay.Disabled={Environment.GetEnvironmentVariable("UE_DISABLE_COMPILER_TOOLCHAIN") ?? ""}");
 			Metadata.AppendLine($"CompilerToolchainOverlay.MacUseSystemLd={Environment.GetEnvironmentVariable("UE_MAC_USE_SYSTEM_LD") ?? ""}");
 			Metadata.AppendLine($"CompilerToolchainOverlay.MacForceLld={Environment.GetEnvironmentVariable("UE_MAC_FORCE_LLD") ?? ""}");
 			Metadata.AppendLine($"AgentEditor.UniqueBuild={Environment.GetEnvironmentVariable("UE_AGENT_EDITOR_UNIQUE_BUILD") ?? ""}");

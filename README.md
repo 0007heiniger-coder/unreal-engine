@@ -10,8 +10,30 @@
 
 ## Headline Features of This Fork
 
-1. **[Unreal-as-a-Library (UEAL)](docs/UNREAL_AS_A_LIBRARY.md)** — Opt-in `-BuildAsLibrary` / `bBuildAsLibrary=True` packaging that builds any UE 5.9 project into a self-contained **Android `.aar`** or **iOS `.xcframework` + `.podspec`**, plus a drop-in **React Native / Expo module (`expo-unreal-embed`)** so existing 2D mobile apps can embed live 3D Unreal Engine 5.9 viewports natively behind 2D UI.
-2. **[Low-Spec Android Optimizations (`AndroidLowSpec2021`)](docs/LOW_SPEC_ANDROID_BENCHMARKS.md)** — Reusable UBT `TrimProfile`, lean Forward HDR rendering, 2–3 GB RAM LMK protection, and a sub-110 MiB self-contained APK diet for entry-level Android GPUs.
+1. **[Required Build Toolchain (`call-me-sensei-app/compiler-toolchain`)](docs/COMPILER_TOOLCHAIN.md)** — Integrated Angelo LLVM/Clang 24 + `ld64.lld`/`ld.lld` UBT overlay (auto-detected from `~/.compiler-toolchain/llvm`) + `libAngeloSpirvOpt` mobile SPIR-V shader optimizer (strict IEEE-754, 100% parity).
+2. **[Lightweight AgentEditor Mode (`-AgentEditor` / `AgentEditor`)](Engine/Extras/AgentTools/Skills/unreal-agent-editor/SKILL.md)** — Single-viewport, UI-chrome-free Unreal Editor mode (plus standalone trimmed `AgentEditor` target & server-side WebRTC/HTTP thin-client gateway) built for coding agents and cloud GPU hosting with ~300 unused plugins culled and full GPU rendering + in-window PIE/SIE.
+3. **[Unreal-as-a-Library (UEAL)](docs/UNREAL_AS_A_LIBRARY.md)** — Opt-in `-BuildAsLibrary` / `bBuildAsLibrary=True` packaging that builds any UE 5.9 project into a self-contained **Android `.aar`** or **iOS `.xcframework` + `.podspec`**, plus a drop-in **React Native / Expo module (`expo-unreal-embed`)** so existing 2D mobile apps can embed live 3D Unreal Engine 5.9 viewports natively behind 2D UI.
+4. **[Low-Spec Android Optimizations (`AndroidLowSpec2021`)](docs/LOW_SPEC_ANDROID_BENCHMARKS.md)** — Reusable UBT `TrimProfile`, lean Forward HDR rendering, 2–3 GB RAM LMK protection, and a sub-110 MiB self-contained APK diet for entry-level Android GPUs.
+
+---
+
+## Required Build Toolchain (`call-me-sensei-app/compiler-toolchain`)
+
+> [!IMPORTANT]
+> **Use [`call-me-sensei-app/compiler-toolchain`](https://github.com/call-me-sensei-app/compiler-toolchain) for all C++ builds (macOS, Linux, Android) and mobile shader cooks in this fork.**
+
+```bash
+# Install pinned LLVM/Clang 24 + LLD + SPIRV-Tools/SPIRV-Cross into ~/.compiler-toolchain
+curl -fsSL https://raw.githubusercontent.com/call-me-sensei-app/compiler-toolchain/main/scripts/install.sh \
+  | bash -s -- --version v2026.12.1 --components llvm,shaders --prefix "$HOME/.compiler-toolchain"
+source "$HOME/.compiler-toolchain/env.sh"
+```
+
+- **macOS & Linux:** UBT auto-detects `~/.compiler-toolchain/llvm` automatically (or set `COMPILER_TOOLCHAIN_LLVM_DIR`) and logs `Using Angelo compiler-toolchain ...`. Set `UE_REQUIRE_COMPILER_TOOLCHAIN=1` in CI to fail fast if missing (or `UE_DISABLE_COMPILER_TOOLCHAIN=1` to opt out).
+- **Android:** Overlay your Android NDK with `scripts/overlay-android-ndk.sh` and export `NDKROOT` / `ANDROID_NDK_ROOT`.
+- **Mobile Shaders:** `libAngeloSpirvOpt` runs automatically during Android Vulkan/GLES and iOS Metal shader cooks.
+
+See **[docs/COMPILER_TOOLCHAIN.md](docs/COMPILER_TOOLCHAIN.md)** for full setup, platform matrix, and verification details.
 
 ---
 

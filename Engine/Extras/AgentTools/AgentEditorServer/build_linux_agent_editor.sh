@@ -46,6 +46,15 @@ if [[ -n "${COMPILER_TOOLCHAIN_LLVM_DIR:-}" ]]; then
     fi
 elif [[ -d "$HOME/.compiler-toolchain/llvm/bin" ]]; then
     export COMPILER_TOOLCHAIN_LLVM_DIR="$HOME/.compiler-toolchain/llvm"
+elif [[ "${UE_DISABLE_COMPILER_TOOLCHAIN:-0}" != "1" ]]; then
+    echo "WARNING: call-me-sensei-app/compiler-toolchain (LLVM/Clang 24 + ld.lld) was not found at ~/.compiler-toolchain/llvm." >&2
+    echo "  Install it with:" >&2
+    echo "    curl -fsSL https://raw.githubusercontent.com/call-me-sensei-app/compiler-toolchain/main/scripts/install.sh | bash -s -- --version v2026.12.1 --components llvm,shaders --prefix \"\$HOME/.compiler-toolchain\"" >&2
+    echo "  Or set COMPILER_TOOLCHAIN_LLVM_DIR=/path/to/llvm (set UE_DISABLE_COMPILER_TOOLCHAIN=1 to silence)." >&2
+    if [[ "${UE_REQUIRE_COMPILER_TOOLCHAIN:-0}" == "1" ]]; then
+        echo "ERROR: UE_REQUIRE_COMPILER_TOOLCHAIN=1 is set; refusing to build with stock toolchain." >&2
+        exit 2
+    fi
 fi
 
 # Full compile-time trimming via Engine/Config/TrimProfiles/AgentEditor.json (strips CEF3,

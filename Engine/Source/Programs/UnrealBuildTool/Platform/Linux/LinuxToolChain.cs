@@ -84,6 +84,10 @@ namespace UnrealBuildTool
 			{
 				throw new BuildLogEventException("This version of the Unreal Engine can only be compiled with clang 20.x (or 20.x-24.x via compiler-toolchain overlay). clang {Version} may not build it - please use a different version.", Info.ClangVersion);
 			}
+			if (!LinuxInfo.bUsingOverlayClang && LinuxInfo.CustomLldPath == null && !Options.HasFlag(ClangToolChainOptions.UseAutoRTFMCompiler))
+			{
+				CompilerToolchainOverlay.EnsureAvailableIfRequired("Linux Clang 24 + ld.lld");
+			}
 		}
 
 		/// <inheritdoc/>
@@ -94,6 +98,10 @@ namespace UnrealBuildTool
 			if (LinuxInfo.bUsingOverlayClang || LinuxInfo.CustomLldPath != null)
 			{
 				Lines.Add($"Using Angelo compiler-toolchain overlay (clang: '{Info.Clang}'{(LinuxInfo.bUsingOverlayClang ? " [overlay]" : " [stock]")}{(LinuxInfo.CustomLldPath != null ? $", lld: '{LinuxInfo.CustomLldPath}'" : "")})");
+			}
+			else if (!CompilerToolchainOverlay.IsExplicitlyDisabled() && !Options.HasFlag(ClangToolChainOptions.UseAutoRTFMCompiler))
+			{
+				Lines.Add(CompilerToolchainOverlay.GetMissingNotice("Linux Clang 24 + ld.lld"));
 			}
 			Lines.Add($"Using {(ShouldUseLibcxx() ? "bundled libc++" : "compiler default (most likely libstdc++)")} standard C++ library.");
 			if (TargetRules != null)

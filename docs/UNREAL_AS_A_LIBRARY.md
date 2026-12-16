@@ -50,6 +50,9 @@ Both Android and iOS were built from the exact same `LowSpecBench` UE 5.9 projec
 
 ## Building Library Artifacts from Your UE 5.9 Project
 
+> [!IMPORTANT]
+> **Required Toolchain:** Always build this fork using [`call-me-sensei-app/compiler-toolchain`](https://github.com/call-me-sensei-app/compiler-toolchain) (Angelo Clang 24 + `ld.lld` NDK overlay for Android, Angelo `ld64.lld` for macOS dev links, and `libAngeloSpirvOpt` for Android/iOS mobile shaders). See [docs/COMPILER_TOOLCHAIN.md](COMPILER_TOOLCHAIN.md).
+
 > [!NOTE]
 > **Clean-Clone Content Prerequisite for `LowSpecBench`:** Following Unreal Engine's root `.gitignore`, binary `Content/` assets are not tracked in Git. To reproduce the 6-character `LowSpecBench` demo scene from a fresh clone, copy or import Epic's Third Person Mannequin assets (`/Game/Characters/Mannequins/...`) into `LowSpecBench/Content/` first — or pass `-project=/path/to/YourProject.uproject` to package your own UE 5.9 project directly.
 

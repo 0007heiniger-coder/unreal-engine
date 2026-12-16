@@ -51,11 +51,19 @@ namespace UnrealBuildTool
 	class MacToolChain : AppleToolChain
 	{
 		private readonly FileReference? AngeloLd64LldPath;
+		private readonly bool bExpectAngeloLd64Lld;
 
 		public MacToolChain(ReadOnlyTargetRules? Target, ClangToolChainOptions InOptions, ILogger InLogger)
 			: base(Target, () => new MacToolChainSettings(true, InLogger), InOptions, InLogger)
 		{
 			AngeloLd64LldPath = CompilerToolchainOverlay.ResolveMacLldPath(Target);
+			bExpectAngeloLd64Lld = !CompilerToolchainOverlay.IsExplicitlyDisabled()
+				&& !CompilerToolchainOverlay.IsTruthy(Environment.GetEnvironmentVariable("UE_MAC_USE_SYSTEM_LD"))
+				&& (Target == null || Target.Configuration != UnrealTargetConfiguration.Shipping || CompilerToolchainOverlay.IsTruthy(Environment.GetEnvironmentVariable("UE_MAC_FORCE_LLD")));
+			if (AngeloLd64LldPath == null && bExpectAngeloLd64Lld)
+			{
+				CompilerToolchainOverlay.EnsureAvailableIfRequired("macOS ld64.lld");
+			}
 		}
 
 		/// <inheritdoc/>
@@ -65,6 +73,10 @@ namespace UnrealBuildTool
 			if (AngeloLd64LldPath != null)
 			{
 				Lines.Add($"Using Angelo compiler-toolchain Mach-O linker: {AngeloLd64LldPath}");
+			}
+			else if (bExpectAngeloLd64Lld)
+			{
+				Lines.Add(CompilerToolchainOverlay.GetMissingNotice("macOS ld64.lld"));
 			}
 		}
 

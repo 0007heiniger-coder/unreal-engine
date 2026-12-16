@@ -9,7 +9,9 @@ description: Launch, configure, and drive the lightweight single-viewport -Agent
 
 *(Note: Suppressing `SLevelEditor` UI chrome prevents Slate editor panels from being created, though some core engine modules such as `LevelEditor` or `PropertyEditor` may still be loaded transitively by plugins if referenced.)*
 
-**Rule for coding agents:** Start with the lean default and **only enable the exact preset or plugin your task needs.** Disabled plugins are *not* loaded lazily at runtime — if a map/asset needs an Engine plugin that is not listed in `.uproject`, enable only that plugin or preset at launch. Pass `-AgentEditorCLI` (or `-AgentEditorScript=`) whenever driving the editor over JSON-RPC.
+**Rule for coding agents:**
+1. **Always build with [`call-me-sensei-app/compiler-toolchain`](https://github.com/call-me-sensei-app/compiler-toolchain)** (`~/.compiler-toolchain/llvm` auto-detected by UBT, or `COMPILER_TOOLCHAIN_LLVM_DIR`; see Section 5 and `docs/COMPILER_TOOLCHAIN.md`). Verify UBT logs `Using Angelo compiler-toolchain ...` and use `UE_REQUIRE_COMPILER_TOOLCHAIN=1` in CI.
+2. Start with the lean default and **only enable the exact preset or plugin your task needs.** Disabled plugins are *not* loaded lazily at runtime — if a map/asset needs an Engine plugin that is not listed in `.uproject`, enable only that plugin or preset at launch. Pass `-AgentEditorCLI` (or `-AgentEditorScript=`) whenever driving the editor over JSON-RPC.
 
 ---
 
@@ -172,27 +174,32 @@ If a log reports missing classes or packages such as:
 
 ---
 
-## 5. Building Fast with `call-me-sensei-app/compiler-toolchain`
+## 5. Required Build Toolchain (`call-me-sensei-app/compiler-toolchain`)
 
-UBT integrates our custom LLVM/Clang 24 + LLD toolchain (`https://github.com/call-me-sensei-app/compiler-toolchain`) via `CompilerToolchainOverlay` (tracked automatically in UBT external build metadata for clean makefile invalidation):
+**Always use [`call-me-sensei-app/compiler-toolchain`](https://github.com/call-me-sensei-app/compiler-toolchain)** (Angelo LLVM/Clang 24 + `ld64.lld`/`ld.lld` + `libAngeloSpirvOpt`) when building `AgentEditor`, `UnrealEditor`, or project targets in this fork. UBT integrates it via `CompilerToolchainOverlay` (tracked automatically in UBT external build metadata for clean makefile invalidation):
 
 ```bash
-# Either source ~/.compiler-toolchain/env.sh, or point directly at the LLVM build dir:
-export COMPILER_TOOLCHAIN_LLVM_DIR="$HOME/.compiler-toolchain/llvm"
-Engine/Build/BatchFiles/Mac/Build.sh MyProjectEditor Mac Development -Project=/abs/path/MyProject.uproject
+# Install once into ~/.compiler-toolchain (UBT auto-detects ~/.compiler-toolchain/llvm automatically):
+curl -fsSL https://raw.githubusercontent.com/call-me-sensei-app/compiler-toolchain/main/scripts/install.sh \
+  | bash -s -- --version v2026.12.1 --components llvm,shaders --prefix "$HOME/.compiler-toolchain"
+source "$HOME/.compiler-toolchain/env.sh"
+
+# Build (auto-uses ~/.compiler-toolchain/llvm; or override via COMPILER_TOOLCHAIN_LLVM_DIR=...):
+UE_REQUIRE_COMPILER_TOOLCHAIN=1 Engine/Build/BatchFiles/Mac/Build.sh MyProjectEditor Mac Development -Project=/abs/path/MyProject.uproject
 ```
 
-- **macOS:** automatically routes Development/Debug linking through Angelo `ld64.lld` (`--ld-path=...`; Shipping keeps Apple `ld` unless `UE_MAC_FORCE_LLD=1`; opt out with `UE_MAC_USE_SYSTEM_LD=1` or `UE_DISABLE_COMPILER_TOOLCHAIN=1`).
+- **macOS:** automatically routes Development/Debug linking through Angelo `ld64.lld` (`--ld-path=...`; Shipping keeps Apple `ld` unless `UE_MAC_FORCE_LLD=1`; opt out explicitly with `UE_MAC_USE_SYSTEM_LD=1` or `UE_DISABLE_COMPILER_TOOLCHAIN=1`).
 - **Linux:** automatically overlays Angelo Clang 24 + `ld.lld` while preserving the `LINUX_MULTIARCH_ROOT` (`v26_clang-20.1.8-rockylinux8`) glibc/`libc++` sysroot and resolving Clang 24's own resource directory for headers & sanitizers.
+- **Android & mobile shaders:** use `overlay-android-ndk.sh` (`NDKROOT` / `ANDROID_NDK_ROOT`) and keep `libAngeloSpirvOpt` active (`docs/COMPILER_TOOLCHAIN.md`).
+- **Verification:** Confirm UBT logs `Using Angelo compiler-toolchain ...` (if missing, UBT emits a `NOTE: call-me-sensei-app/compiler-toolchain ... not detected` diagnostic, or aborts when `UE_REQUIRE_COMPILER_TOOLCHAIN=1`).
 
 ---
 
 ## 6. Standalone Trimmed `AgentEditor` Binary & Server-Side Hosting
 
-- **Build standalone `AgentEditor` binary:**
+- **Build standalone `AgentEditor` binary** (auto-detects `~/.compiler-toolchain/llvm`, or pass `COMPILER_TOOLCHAIN_LLVM_DIR=...`):
   ```bash
-  COMPILER_TOOLCHAIN_LLVM_DIR="$HOME/.compiler-toolchain/llvm" \
-    Engine/Build/BatchFiles/Mac/Build.sh AgentEditor Mac Development
+  UE_REQUIRE_COMPILER_TOOLCHAIN=1 Engine/Build/BatchFiles/Mac/Build.sh AgentEditor Mac Development
   ```
   Produces `Engine/Binaries/Mac/AgentEditor` (auto-enables `-AgentEditor` without extra flags and never hands off to `UnrealEditor`). For headless Linux GPU containers, run `Engine/Extras/AgentTools/AgentEditorServer/build_linux_agent_editor.sh Development Linux` (builds `AgentEditor` + `ShaderCompileWorker` with `UE_AGENT_EDITOR_UNIQUE_BUILD=1` + `ApplyTrimProfile("AgentEditor")` + Angelo Clang 24 + `ld.lld`; pass `UE_AGENT_EDITOR_PROJECT=/path/to/My.uproject` or `UE_AGENT_EDITOR_UNIQUE_BUILD=0` for C++ projects).
 - **Server-side Gateway + Thin-Client Web Viewer** (`Engine/Extras/AgentTools/AgentEditorServer/`):

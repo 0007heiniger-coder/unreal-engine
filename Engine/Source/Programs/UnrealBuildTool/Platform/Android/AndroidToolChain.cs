@@ -275,6 +275,21 @@ namespace UnrealBuildTool
 			return new ClangToolChainInfo(DirectoryReference.FromString(AndroidPlatformSDK.GetNDKRoot(Logger)), new(ClangPath!), new(ArPathArm64!), Logger);
 		}
 
+		/// <inheritdoc/>
+		public override void GetVersionInfo(List<string> Lines)
+		{
+			base.GetVersionInfo(Lines);
+			if (Info.ClangVersion.Major >= 24)
+			{
+				Lines.Add($"Using Angelo compiler-toolchain Android NDK overlay (Clang {Info.ClangVersion}, '{Info.Clang}')");
+			}
+			else if (!CompilerToolchainOverlay.IsExplicitlyDisabled())
+			{
+				CompilerToolchainOverlay.EnsureAvailableIfRequired("Android NDK Clang 24 + ld.lld overlay");
+				Lines.Add("NOTE: Building Android with stock NDK clang instead of call-me-sensei-app/compiler-toolchain Clang 24 + ld.lld overlay (run scripts/overlay-android-ndk.sh and export NDKROOT — see docs/COMPILER_TOOLCHAIN.md; set UE_DISABLE_COMPILER_TOOLCHAIN=1 to silence).");
+			}
+		}
+
 		public static string GetGLESVersion(bool bBuildForES31)
 		{
 			string GLESversion = "0x00030000";

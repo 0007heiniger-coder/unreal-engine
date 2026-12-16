@@ -54,6 +54,9 @@ Real-device testing caught a deterministic frame-1 `RenderThread` `SIGSEGV` (`fa
 
 ## 4. Quickstart (Using This Fork in Your Project)
 
+> [!IMPORTANT]
+> **Required Toolchain:** Build Android binaries with the [`call-me-sensei-app/compiler-toolchain`](https://github.com/call-me-sensei-app/compiler-toolchain) Clang 24 + `ld.lld` NDK overlay (`NDKROOT` / `ANDROID_NDK_ROOT`) and `libAngeloSpirvOpt` mobile shader optimizer. See [docs/COMPILER_TOOLCHAIN.md](COMPILER_TOOLCHAIN.md).
+
 1. In your game's `Source/<Project>.Target.cs`, opt into the trim profile:
    ```csharp
    ApplyTrimProfile("AndroidLowSpec2021");
