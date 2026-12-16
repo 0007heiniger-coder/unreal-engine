@@ -68,7 +68,11 @@ bool LumenScene::CullUndergroundTexels()
 
 ESurfaceCacheCompression GetSurfaceCacheCompression()
 {
-	const bool bSupportsBCTextureCompression = (GPixelFormats[PF_BC5].Supported && GPixelFormats[PF_BC6H].Supported && GPixelFormats[PF_BC7].Supported);
+	const EPixelFormatCapabilities RequiredBCCaps = EPixelFormatCapabilities::Texture2D | EPixelFormatCapabilities::TextureSample;
+	const bool bSupportsBCTextureCompression = (
+		GPixelFormats[PF_BC5].Supported && UE::PixelFormat::HasCapabilities(PF_BC5, RequiredBCCaps) &&
+		GPixelFormats[PF_BC6H].Supported && UE::PixelFormat::HasCapabilities(PF_BC6H, RequiredBCCaps) &&
+		GPixelFormats[PF_BC7].Supported && UE::PixelFormat::HasCapabilities(PF_BC7, RequiredBCCaps));
 
 	if (GLumenSurfaceCacheCompress == 1)
 	{

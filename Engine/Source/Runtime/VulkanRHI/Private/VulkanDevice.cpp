@@ -845,7 +845,7 @@ void FVulkanDevice::SetupFormats()
 		GPixelFormats[PF_DepthStencil].bIs24BitUnormDepthStencil = false;
 	}
 
-	if (FVulkanPlatform::SupportsBCTextureFormats())
+	if (FVulkanPlatform::SupportsBCTextureFormats() && PhysicalDeviceFeatures.Core_1_0.textureCompressionBC != VK_FALSE)
 	{
 		MapFormatSupport(PF_DXT1, { VK_FORMAT_BC1_RGB_UNORM_BLOCK }, ComponentMappingRGB1);	// Also what OpenGL expects (RGBA instead RGB, but not SRGB)
 		MapFormatSupport(PF_DXT3, { VK_FORMAT_BC2_UNORM_BLOCK },     ComponentMappingRGBA);

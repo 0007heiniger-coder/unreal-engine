@@ -13,7 +13,7 @@
 
 namespace
 {
-	constexpr uint32_t kAngeloSpirvOptVersion = 0x414E4701u; // angelo/main SPIRV-Tools 98d7916d
+	constexpr uint32_t kAngeloSpirvOptVersion = 0x414E4702u; // angelo/main SPIRV-Tools 98d7916d (post-O safe Android Mode 2)
 
 	std::atomic<uint64_t> GOptimizedCount{0};
 	std::atomic<uint64_t> GOptFailCount{0};
@@ -125,9 +125,21 @@ extern "C"
 		spvtools::Optimizer Optimizer(Env);
 		Optimizer.SetMessageConsumer([](spv_message_level_t, const char*, const spv_position_t&, const char*) {});
 
-		if (Mode == 1)
+		if (Mode == 2)
 		{
-			// Mobile quality & register-pressure passes only (e.g. post-standard -O)
+			// Safe intra-block mobile GPU passes designed to run AFTER Epic's battle-tested -O
+			// (preserves Epic's RemoveDuplicates(true), EliminateDeadMembers, CFGCleanup, and avoids
+			// cross-block CFG/loop mutations that can crash mobile drivers like Adreno QGLC).
+			Optimizer.RegisterPass(spvtools::CreateLocalImageRedundancyEliminationPass());
+			Optimizer.RegisterPassFromFlag("--late-shader");
+			Optimizer.RegisterPass(spvtools::CreateRegisterPressureSchedulingPass());
+			Optimizer.RegisterPass(spvtools::CreateAggressiveDCEPass(bPreserveInterface != 0));
+			Optimizer.RegisterPass(spvtools::CreateRemoveDuplicatesPass());
+			Optimizer.RegisterPass(spvtools::CreateCFGCleanupPass());
+		}
+		else if (Mode == 1)
+		{
+			// Full mobile quality & register-pressure passes (post-standard -O)
 			Optimizer.RegisterPass(spvtools::CreateLocalImageRedundancyEliminationPass());
 			Optimizer.RegisterPass(spvtools::CreateShaderCleanupPass());
 			Optimizer.RegisterPass(spvtools::CreateLoopRerollPass());
@@ -158,7 +170,17 @@ extern "C"
 		if (bValidate != 0)
 		{
 			spvtools::SpirvTools Tools(Env);
-			Tools.SetMessageConsumer([](spv_message_level_t, const char*, const spv_position_t&, const char*) {});
+			const char* ValLogPath = std::getenv("ANGELO_SPIRV_OPT_VAL_LOG");
+			Tools.SetMessageConsumer([ValLogPath](spv_message_level_t, const char*, const spv_position_t&, const char* Msg) {
+				if (ValLogPath && ValLogPath[0] && Msg)
+				{
+					if (FILE* F = std::fopen(ValLogPath, "a"))
+					{
+						std::fprintf(F, "val_err: %s\n", Msg);
+						std::fclose(F);
+					}
+				}
+			});
 			spvtools::ValidatorOptions ValOptions;
 			ValOptions.SetScalarBlockLayout(true);
 			ValOptions.SetRelaxLogicalPointer(true);

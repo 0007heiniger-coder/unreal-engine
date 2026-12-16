@@ -983,34 +983,20 @@ static bool BuildShaderOutputFromSpirv(
 	// We have to strip out most debug instructions (except OpName) for Vulkan mobile
 	if (InternalState.ShouldStripReflect())
 	{
+		// Always run Epic's battle-tested -O first (preserves UE custom RemoveDuplicates(true),
+		// EliminateDeadMembers, CFGCleanup, and preserve_interface=false semantics).
+		const char* OptArgs[] = { "--strip-reflect", "-O" };
+		if (!CompilerContext.OptimizeSpirv(SerializedOutput.Spirv.Data, OptArgs, UE_ARRAY_COUNT(OptArgs)))
+		{
+			Output.AddErrorf(TEXT("Failed to strip debug instructions from SPIR-V module"));
+			return false;
+		}
+		// Layer Angelo's safe intra-block mobile GPU post-passes (LocalImageRedundancy, LateShader,
+		// RegisterPressureScheduling) strictly additively on Android; falls back cleanly to Epic -O
+		// if spirv-val rejects any shader.
 		if (InternalState.IsAndroid() && CrossCompiler::FShaderConductorContext::GetAngeloSpirvOptVersion() != 0)
 		{
-			const char* StripArgs[] = { "--strip-reflect" };
-			if (!CompilerContext.OptimizeSpirv(SerializedOutput.Spirv.Data, StripArgs, UE_ARRAY_COUNT(StripArgs)))
-			{
-				Output.AddErrorf(TEXT("Failed to strip debug instructions from SPIR-V module"));
-				return false;
-			}
-			// Run Angelo mobile SPIRV-Tools -O (local image redundancy, shader cleanup, loop reroll, late shader, register pressure scheduling);
-			// fall back cleanly to bundled ShaderConductor -O if validation rejects an exotic shader.
-			if (!CompilerContext.OptimizeSpirvAngeloMobile(SerializedOutput.Spirv.Data, /*TargetEnv=*/0, /*Mode=*/0, /*bPreserveInterface=*/true, /*bValidate=*/true))
-			{
-				const char* FallbackOptArgs[] = { "-O" };
-				if (!CompilerContext.OptimizeSpirv(SerializedOutput.Spirv.Data, FallbackOptArgs, UE_ARRAY_COUNT(FallbackOptArgs)))
-				{
-					Output.AddErrorf(TEXT("Failed to optimize SPIR-V module"));
-					return false;
-				}
-			}
-		}
-		else
-		{
-			const char* OptArgs[] = { "--strip-reflect", "-O"};
-			if (!CompilerContext.OptimizeSpirv(SerializedOutput.Spirv.Data, OptArgs, UE_ARRAY_COUNT(OptArgs)))
-			{
-				Output.AddErrorf(TEXT("Failed to strip debug instructions from SPIR-V module"));
-				return false;
-			}
+			CompilerContext.OptimizeSpirvAngeloMobile(SerializedOutput.Spirv.Data, /*TargetEnv=*/0, /*Mode=*/2, /*bPreserveInterface=*/false, /*bValidate=*/true);
 		}
 	}
 
