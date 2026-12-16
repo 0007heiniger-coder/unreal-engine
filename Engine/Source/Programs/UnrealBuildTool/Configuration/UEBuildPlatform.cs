@@ -1402,6 +1402,7 @@ namespace UnrealBuildTool
 		{
 			StringBuilder Result = new StringBuilder();
 			GetExternalBuildMetadata(ProjectFile, Result);
+			CompilerToolchainOverlay.AppendExternalBuildMetadata(Result);
 			return Result.ToString();
 		}
 

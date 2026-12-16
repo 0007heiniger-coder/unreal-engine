@@ -2182,10 +2182,8 @@ void FUnrealEdMisc::BeginPerformanceSurvey()
 	}
 
 	// Tell the level editor we want to be notified when selection changes
-	if (FLevelEditorModule* LevelEditor = FModuleManager::Get().GetModulePtr<FLevelEditorModule>(LevelEditorName))
-	{
-		OnMapChangedDelegateHandle = LevelEditor->OnMapChanged().AddRaw(this, &FUnrealEdMisc::OnMapChanged);
-	}
+	FLevelEditorModule& LevelEditor = FModuleManager::LoadModuleChecked<FLevelEditorModule>(LevelEditorName);
+	OnMapChangedDelegateHandle = LevelEditor.OnMapChanged().AddRaw(this, &FUnrealEdMisc::OnMapChanged);
 
 	// Initialize survey variables
 	bIsSurveyingPerformance = true;

@@ -11,6 +11,14 @@
 		"SceneCaptureToolset",
 		"FileSystemToolset"
 	],
+	"DisablePlugins": [
+		"LevelSequenceEditor",
+		"PropertyAccessEditor",
+		"TweeningUtils",
+		"UdpMessaging",
+		"SlateIM",
+		"DebugDraw"
+	],
 	"bDisabledPluginsOverrideDependencies": true,
 	"bExcludeEngineTestModules": true,
 	"bCompileCEF3": false,

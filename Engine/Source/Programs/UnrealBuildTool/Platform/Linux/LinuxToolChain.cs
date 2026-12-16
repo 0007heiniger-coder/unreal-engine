@@ -24,17 +24,31 @@ namespace UnrealBuildTool
 			public FileReference Objcopy { get; init; }
 			public FileReference DumpSyms { get; init; }
 			public FileReference BreakpadEncoder { get; init; }
-			public bool bUsingCompilerToolchainOverlay { get; init; }
+			public bool bUsingOverlayClang { get; init; }
 			public FileReference? CustomLldPath { get; init; }
+			public DirectoryReference? OverlayClangResourceDir { get; init; }
 
-			public LinuxToolChainInfo(DirectoryReference? BaseLinuxPath, DirectoryReference? MultiArchRoot, FileReference Clang, FileReference Archiver, FileReference Objcopy, ILogger Logger, bool bUsingCompilerToolchainOverlay = false, FileReference? CustomLldPath = null)
+			public LinuxToolChainInfo(DirectoryReference? BaseLinuxPath, DirectoryReference? MultiArchRoot, FileReference Clang, FileReference Archiver, FileReference Objcopy, ILogger Logger, bool bUsingOverlayClang = false, FileReference? CustomLldPath = null)
 				: base(BaseLinuxPath, Clang, Archiver, Logger)
 			{
 				this.BaseLinuxPath = BaseLinuxPath;
 				this.MultiArchRoot = MultiArchRoot;
 				this.Objcopy = Objcopy;
-				this.bUsingCompilerToolchainOverlay = bUsingCompilerToolchainOverlay;
+				this.bUsingOverlayClang = bUsingOverlayClang;
 				this.CustomLldPath = CustomLldPath;
+				if (bUsingOverlayClang)
+				{
+					string? OverlayRoot = Path.GetDirectoryName(Clang.Directory.FullName);
+					if (OverlayRoot != null)
+					{
+						string MajorVer = (ClangVersion.Major >= 16) ? ClangVersion.Major.ToString() : ClangVersion.ToString();
+						string CandidateResDir = Path.Combine(OverlayRoot, "lib", "clang", MajorVer);
+						if (Directory.Exists(CandidateResDir))
+						{
+							this.OverlayClangResourceDir = new DirectoryReference(CandidateResDir);
+						}
+					}
+				}
 				// these are supplied by the engine and do not change depending on the circumstances
 				DumpSyms = FileReference.Combine(Unreal.EngineDirectory, "Binaries", "Linux", $"dump_syms{BuildHostPlatform.Current.BinarySuffix}");
 				BreakpadEncoder = FileReference.Combine(Unreal.EngineDirectory, "Binaries", "Linux", $"BreakpadSymbolEncoder{BuildHostPlatform.Current.BinarySuffix}");
@@ -63,7 +77,7 @@ namespace UnrealBuildTool
 			PlatformSDK = InSDK;
 
 			// prevent unknown clangs since the build is likely to fail on too old or too new compilers
-			bool bAllowedClangVersion = LinuxInfo.bUsingCompilerToolchainOverlay
+			bool bAllowedClangVersion = LinuxInfo.bUsingOverlayClang
 				? (!CompilerVersionLessThan(20, 0, 0) && CompilerVersionLessThan(25, 0, 0))
 				: (!CompilerVersionLessThan(20, 0, 0) && CompilerVersionLessThan(21, 0, 0));
 			if (!bAllowedClangVersion && !Options.HasFlag(ClangToolChainOptions.UseAutoRTFMCompiler))
@@ -77,9 +91,9 @@ namespace UnrealBuildTool
 		{
 			base.GetVersionInfo(Lines);
 			Lines.Add($"Using {(LinuxInfo.BaseLinuxPath == null ? "system toolchain" : $"toolchain located at '{LinuxInfo.BaseLinuxPath}'")}");
-			if (LinuxInfo.bUsingCompilerToolchainOverlay)
+			if (LinuxInfo.bUsingOverlayClang || LinuxInfo.CustomLldPath != null)
 			{
-				Lines.Add($"Using Angelo compiler-toolchain overlay (clang: '{Info.Clang}'{(LinuxInfo.CustomLldPath != null ? $", lld: '{LinuxInfo.CustomLldPath}'" : "")})");
+				Lines.Add($"Using Angelo compiler-toolchain overlay (clang: '{Info.Clang}'{(LinuxInfo.bUsingOverlayClang ? " [overlay]" : " [stock]")}{(LinuxInfo.CustomLldPath != null ? $", lld: '{LinuxInfo.CustomLldPath}'" : "")})");
 			}
 			Lines.Add($"Using {(ShouldUseLibcxx() ? "bundled libc++" : "compiler default (most likely libstdc++)")} standard C++ library.");
 			if (TargetRules != null)
@@ -122,7 +136,7 @@ namespace UnrealBuildTool
 			FileReference? OverlayLld = CompilerToolchainOverlay.ResolveTool("ld.lld");
 			FileReference? OverlayAr = CompilerToolchainOverlay.ResolveTool("llvm-ar");
 			FileReference? OverlayObjcopy = CompilerToolchainOverlay.ResolveTool("llvm-objcopy");
-			bool bUseOverlay = OverlayClang != null || OverlayLld != null;
+			bool bUsingOverlayClang = OverlayClang != null;
 
 			if (bForceUseSystemCompiler)
 			{
@@ -146,7 +160,7 @@ namespace UnrealBuildTool
 
 				bIsCrossCompiling = false;
 
-				return new LinuxToolChainInfo(null, null, ClangPath, LlvmArPath, ObjcopyPath, Logger, bUseOverlay, OverlayLld);
+				return new LinuxToolChainInfo(null, null, ClangPath, LlvmArPath, ObjcopyPath, Logger, bUsingOverlayClang, OverlayLld);
 			}
 			else
 			{
@@ -193,7 +207,7 @@ namespace UnrealBuildTool
 
 				bIsCrossCompiling = true;
 
-				return new LinuxToolChainInfo(BaseLinuxPath, MultiArchRoot, ClangPath, LlvmArPath, ObjcopyPath, Logger, bUseOverlay, OverlayLld);
+				return new LinuxToolChainInfo(BaseLinuxPath, MultiArchRoot, ClangPath, LlvmArPath, ObjcopyPath, Logger, bUsingOverlayClang, OverlayLld);
 			}
 		}
 
@@ -589,7 +603,7 @@ namespace UnrealBuildTool
 				Arguments.Add($"-target {CompileEnvironment.Architecture.LinuxName}");        // Set target triple
 				string NormalizedSysRoot = NormalizeCommandLinePath(LinuxInfo.BaseLinuxPath!, CompileEnvironment.RootPaths);
 				Arguments.Add($"--sysroot=\"{NormalizedSysRoot}\"");
-				if (LinuxInfo.bUsingCompilerToolchainOverlay)
+				if (LinuxInfo.bUsingOverlayClang)
 				{
 					Arguments.Add($"--gcc-toolchain=\"{NormalizedSysRoot}\"");
 				}
@@ -667,9 +681,11 @@ namespace UnrealBuildTool
 						? "aarch64"
 						: "x86_64";
 
-					DirectoryReference RuntimeDir = DirectoryReference.Combine(
-						LinuxInfo.BaseLinuxPath, "lib", "clang",
-						Info.ClangVersion.Major.ToString(), "lib", ArchSubDir);
+					DirectoryReference RuntimeDir = LinuxInfo.OverlayClangResourceDir != null
+						? DirectoryReference.Combine(LinuxInfo.OverlayClangResourceDir, "lib", ArchSubDir)
+						: DirectoryReference.Combine(
+							LinuxInfo.BaseLinuxPath, "lib", "clang",
+							Info.ClangVersion.Major.ToString(), "lib", ArchSubDir);
 
 					List<string> SanitizerNames = new();
 					if (Options.HasFlag(ClangToolChainOptions.EnableAddressSanitizer))
@@ -868,7 +884,7 @@ namespace UnrealBuildTool
 				DirectoryReference SysRootPath = LinuxInfo.BaseLinuxPath!;
 				string NormalizedSysRoot = NormalizeCommandLinePath(SysRootPath, LinkEnvironment.RootPaths);
 				Arguments.Add($"--sysroot=\"{NormalizedSysRoot}\"");
-				if (LinuxInfo.bUsingCompilerToolchainOverlay)
+				if (LinuxInfo.bUsingOverlayClang)
 				{
 					Arguments.Add($"--gcc-toolchain=\"{NormalizedSysRoot}\"");
 				}
@@ -1119,7 +1135,7 @@ namespace UnrealBuildTool
 
 			// because the logic choosing between lld and ld is somewhat messy atm (lld fails to link .DSO due to bugs), make the name of the linker clear
 			LinkAction.CommandVersion = LinuxInfo.CustomLldPath != null
-				? $"{Info.ClangVersionString}+angelo-lld"
+				? $"{Info.ClangVersionString}+angelo-lld[{CompilerToolchainOverlay.GetToolFingerprint(LinuxInfo.CustomLldPath)}]"
 				: Info.ClangVersionString;
 			LinkAction.StatusDescription = OutputFile.Location.GetFileName();
 			LinkAction.CacheBucket = GetCacheBucket(TargetRules, LinkEnvironment);
@@ -1508,19 +1524,9 @@ namespace UnrealBuildTool
 			{
 				// starting with clang 16.x the directory naming changed to include major version only
 				string ClangVersionString = (Info.ClangVersion.Major >= 16) ? Info.ClangVersion.Major.ToString() : Info.ClangVersion.ToString();
-				string ClangIncludeDir = System.IO.Path.Combine(InternalSdkPath, "lib", "clang", ClangVersionString, "include");
-				if (!Directory.Exists(ClangIncludeDir) && LinuxInfo.bUsingCompilerToolchainOverlay)
-				{
-					string? OverlayClangRoot = Path.GetDirectoryName(Info.Clang.Directory.FullName);
-					if (OverlayClangRoot != null)
-					{
-						string OverlayIncludeDir = System.IO.Path.Combine(OverlayClangRoot, "lib", "clang", ClangVersionString, "include");
-						if (Directory.Exists(OverlayIncludeDir))
-						{
-							ClangIncludeDir = OverlayIncludeDir;
-						}
-					}
-				}
+				string ClangIncludeDir = LinuxInfo.OverlayClangResourceDir != null
+					? System.IO.Path.Combine(LinuxInfo.OverlayClangResourceDir.FullName, "include")
+					: System.IO.Path.Combine(InternalSdkPath, "lib", "clang", ClangVersionString, "include");
 				ExtraArguments.Add($"-isystem {ClangIncludeDir.Replace("\\", "/", StringComparison.Ordinal)}");
 				ExtraArguments.Add($"-isystem {System.IO.Path.Combine(InternalSdkPath, "usr", "include").Replace("\\", "/", StringComparison.Ordinal)}");
 			}

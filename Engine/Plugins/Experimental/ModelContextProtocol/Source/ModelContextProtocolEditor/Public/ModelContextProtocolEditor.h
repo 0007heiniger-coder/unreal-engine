@@ -29,4 +29,5 @@ private:
 	/** Keeps the MCP server responsive while a Slate modal or a native OS dialog is open. */
 	TUniquePtr<FModelContextProtocolModalDialogPump> ModalDialogPump;
 	TSharedPtr<IModelContextProtocolResourceProvider> SelectionResourceProvider;
+	bool bRegisteredSettingsCustomization = false;
 };

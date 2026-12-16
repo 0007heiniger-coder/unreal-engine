@@ -29,6 +29,7 @@ void FModelContextProtocolEditorModule::StartupModule()
 			UModelContextProtocolSettings::StaticClass()->GetFName(),
 			FOnGetDetailCustomizationInstance::CreateStatic(&FModelContextProtocolSettingsCustomization::MakeInstance));
 		PropertyEditorModule.NotifyCustomizationModuleChanged();
+		bRegisteredSettingsCustomization = true;
 	}
 
 	ModalDialogPump = MakeUnique<FModelContextProtocolModalDialogPump>(&FModelContextProtocolEditorModule::TickServerDuringModalLoop);
@@ -60,11 +61,12 @@ void FModelContextProtocolEditorModule::ShutdownModule()
 		SelectionResourceProvider.Reset();
 	}
 
-	if (UObjectInitialized() && !IsEngineExitRequested() && FModuleManager::Get().IsModuleLoaded("PropertyEditor"))
+	if (bRegisteredSettingsCustomization && UObjectInitialized() && !IsEngineExitRequested() && FModuleManager::Get().IsModuleLoaded("PropertyEditor"))
 	{
 		FPropertyEditorModule& PropertyEditorModule = FModuleManager::GetModuleChecked<FPropertyEditorModule>("PropertyEditor");
 		PropertyEditorModule.UnregisterCustomClassLayout(UModelContextProtocolSettings::StaticClass()->GetFName());
 		PropertyEditorModule.NotifyCustomizationModuleChanged();
+		bRegisteredSettingsCustomization = false;
 	}
 }
 

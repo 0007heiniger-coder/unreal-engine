@@ -6,7 +6,9 @@
 =============================================================================*/
 
 #include "Mac/MacPlatformMisc.h"
+#include "Misc/AgentMode.h"
 #include "Misc/App.h"
+#include "Misc/RunResult.h"
 #include "HAL/ExceptionHandling.h"
 #include "Misc/SecureHash.h"
 #include "Misc/VarargsHelper.h"
@@ -749,6 +751,20 @@ CORE_API TFunction<EAppReturnType::Type(EAppMsgType::Type MsgType, const TCHAR* 
 
 EAppReturnType::Type FMacPlatformMisc::MessageBoxExt(EAppMsgType::Type MsgType, const TCHAR* Text, const TCHAR* Caption)
 {
+	if (UE::AgentMode::IsEnabled() || UE::AgentMode::IsAgentEditorEnabled())
+	{
+		EAppReturnType::Type Answer = EAppReturnType::Cancel;
+		switch (MsgType)
+		{
+		case EAppMsgType::Ok: Answer = EAppReturnType::Ok; break;
+		case EAppMsgType::YesNo: case EAppMsgType::YesNoYesAllNoAll: case EAppMsgType::YesNoYesAll: Answer = EAppReturnType::No; break;
+		default: Answer = EAppReturnType::Cancel; break;
+		}
+		UE_LOGF(LogMac, Error, "DIALOG_SUPPRESSED caption=\"%ls\" answer=%ls text=\"%ls\"", Caption ? Caption : TEXT(""), LexToString(Answer), Text ? Text : TEXT(""));
+		UE::RunResult::NoteSuppressedDialog(Caption, Text, LexToString(Answer));
+		return Answer;
+	}
+
 	if(MessageBoxExtCallback)
 	{
 		return MessageBoxExtCallback(MsgType, Text, Caption);

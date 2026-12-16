@@ -38,7 +38,16 @@ namespace UE::AgentMode
 
 		static bool IsAgentEditorRequested(const TCHAR* CommandLine)
 		{
+#if WITH_EDITOR && PLATFORM_DESKTOP
 			if (FParse::Param(CommandLine, TEXT("NoAgentEditor")))
+			{
+				return false;
+			}
+			// Never activate -AgentEditor for commandlets (-run=cook, etc.), -game, or -server child processes.
+			FString RunCommandlet;
+			if (FParse::Value(CommandLine, TEXT("-run="), RunCommandlet) ||
+				FParse::Param(CommandLine, TEXT("game")) ||
+				FParse::Param(CommandLine, TEXT("server")))
 			{
 				return false;
 			}
@@ -52,12 +61,14 @@ namespace UE::AgentMode
 				return true;
 			}
 			// Launching the dedicated AgentEditor executable automatically enables -AgentEditor mode.
+			// Guarded to desktop editor builds because mobile platforms (e.g. Android) do not implement FPlatformProcess::ExecutablePath().
 			const FString ExeBaseName = FPaths::GetBaseFilename(FPlatformProcess::ExecutablePath());
 			if (ExeBaseName.Equals(TEXT("AgentEditor"), ESearchCase::IgnoreCase) ||
 				ExeBaseName.StartsWith(TEXT("AgentEditor-"), ESearchCase::IgnoreCase))
 			{
 				return true;
 			}
+#endif
 			return false;
 		}
 
@@ -209,6 +220,7 @@ namespace UE::AgentMode
 				const bool bExplicitTrace =
 					FParse::Value(CommandLine, TEXT("-trace="), TraceUnused, false) ||
 					FParse::Value(CommandLine, TEXT("-tracehost="), TraceUnused) ||
+					FParse::Value(CommandLine, TEXT("-tracefile="), TraceUnused) ||
 					FParse::Param(CommandLine, TEXT("tracehost")) ||
 					FParse::Param(CommandLine, TEXT("traceautostart=1")) ||
 					FParse::Param(CommandLine, TEXT("AgentEditorEnableTrace"));
@@ -221,7 +233,9 @@ namespace UE::AgentMode
 #if PLATFORM_WINDOWS
 				::SetErrorMode(::GetErrorMode() | SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
 #endif
-				FPlatformMisc::SetEnvironmentVar(TEXT("UE_AGENT_EDITOR"), TEXT("1"));
+				// Do NOT export UE_AGENT_EDITOR=1 into the process environment: child processes (cook
+				// commandlets, Play Standalone, UAT, ShaderCompileWorker) must not inherit editor plugin
+				// or target-platform culling. In-process callers check UE::AgentMode::IsAgentEditorEnabled().
 			}
 
 			if (!bAgentMode)

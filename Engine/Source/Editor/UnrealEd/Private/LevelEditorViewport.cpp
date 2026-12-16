@@ -2412,10 +2412,6 @@ FLevelEditorViewportClient::FLevelEditorViewportClient(const TSharedPtr<SLevelVi
 	{
 		FModuleManager::LoadModuleChecked<FLevelEditorModule>("LevelEditor").OnMapChanged().AddRaw(this, &FLevelEditorViewportClient::OnMapChanged);
 	}
-	else if (FLevelEditorModule* LevelEditor = FModuleManager::Get().GetModulePtr<FLevelEditorModule>("LevelEditor"))
-	{
-		LevelEditor->OnMapChanged().AddRaw(this, &FLevelEditorViewportClient::OnMapChanged);
-	}
 
 	DropPreviewElements = StaticDropPreviewElements.Pin();
 	if (!StaticDropPreviewElements.IsValid() && UTypedElementRegistry::GetInstance())

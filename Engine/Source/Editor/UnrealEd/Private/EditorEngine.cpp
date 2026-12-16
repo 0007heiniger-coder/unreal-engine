@@ -1871,9 +1871,11 @@ void UEditorEngine::Tick( float DeltaSeconds, bool bIdleMode )
 
 	// Conditionally disable all viewport rendering when the editor is in the background.
 	// This aims to improve GPU performance of other applications when the editor is not actively used.
+	// Skip in -AgentEditor mode: -RenderOffScreen sessions have no OS window focus, and idle throttling
+	// is managed explicitly by FAgentEditorHost (allowing -AgentEditorRealtime & PixelStreaming2 peers).
 	{
 		const UEditorPerformanceSettings* PerformanceSettings = GetDefault<UEditorPerformanceSettings>();
-		const bool bShouldDisableRendering = !FApp::HasFocus() && PerformanceSettings->bThrottleCPUWhenNotForeground;
+		const bool bShouldDisableRendering = !UE::AgentMode::IsAgentEditorEnabled() && !FApp::HasFocus() && PerformanceSettings->bThrottleCPUWhenNotForeground;
 		const FText SystemDisplayName = LOCTEXT("RealtimeOverrideMessage_BackgroundProcess", "Background Process");
 		for (FEditorViewportClient* const ViewportClient : AllViewportClients)
 		{

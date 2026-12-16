@@ -531,8 +531,11 @@ void UUnrealEdEngine::FinishDestroy()
 
 	if(PackageAutoSaver.Get())
 	{
-		// We've finished shutting down, so disable the auto-save restore
-		PackageAutoSaver->UpdateRestoreFile(false);
+		// We've finished shutting down, so disable the auto-save restore (skip in -AgentEditor to preserve stock crash recovery).
+		if (!UE::AgentMode::IsAgentEditorEnabled())
+		{
+			PackageAutoSaver->UpdateRestoreFile(false);
+		}
 		PackageAutoSaver.Reset();
 	}
 

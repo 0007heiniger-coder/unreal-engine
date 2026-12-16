@@ -1,6 +1,7 @@
 // Copyright Epic Games, Inc. All Rights Reserved.
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
+#nullable enable
 using System;
 using UnrealBuildTool;
 
@@ -48,10 +49,12 @@ public class AgentEditorTarget : TargetRules
 			OutputFile += ".exe";
 		}
 
-		// Opt-in full compile-time trimming (Unique build env) for headless Linux containers / CI.
+		// Opt-in full compile-time trimming (Unique build env) for source-built headless Linux containers / CI.
+		// Note: Installed Engine builds require TargetBuildEnvironment.Shared.
 		string? UniqueEnv = Environment.GetEnvironmentVariable("UE_AGENT_EDITOR_UNIQUE_BUILD");
-		bool bUseUniqueTrim = String.Equals(UniqueEnv, "1", StringComparison.OrdinalIgnoreCase)
-			|| String.Equals(UniqueEnv, "true", StringComparison.OrdinalIgnoreCase);
+		bool bUseUniqueTrim = (String.Equals(UniqueEnv, "1", StringComparison.OrdinalIgnoreCase)
+			|| String.Equals(UniqueEnv, "true", StringComparison.OrdinalIgnoreCase))
+			&& !bIsEngineInstalled;
 
 		if (bUseUniqueTrim)
 		{
@@ -76,9 +79,11 @@ public class AgentEditorTarget : TargetRules
 			});
 		}
 
-		// Always include PixelStreaming2 in the dedicated AgentEditor binary so cloud GPU streaming
-		// works out-of-the-box when activated at runtime via -AgentEditorPreset=streaming or -PixelStreamingURL=.
-		EnablePlugins.Add("PixelStreaming2");
+		// Include PixelStreaming2 on platforms supported by PixelStreaming2.uplugin (excludes LinuxArm64).
+		if (Platform != UnrealTargetPlatform.LinuxArm64)
+		{
+			EnablePlugins.Add("PixelStreaming2");
+		}
 
 		string? ExtraPluginsEnv = Environment.GetEnvironmentVariable("UE_AGENT_EDITOR_EXTRA_PLUGINS");
 		if (!String.IsNullOrWhiteSpace(ExtraPluginsEnv))

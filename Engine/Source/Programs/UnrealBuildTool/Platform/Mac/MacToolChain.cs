@@ -560,7 +560,7 @@ namespace UnrealBuildTool
 			string Arch = UnrealArchitectureConfig.ForPlatform(UnrealTargetPlatform.Mac).ConvertToReadableArchitecture(LinkEnvironment.Architecture);
 			LinkAction.CommandDescription = $"{(bBuildImportLibraryOnly ? "LinkStub" : "Link")} [{Arch}]";
 			LinkAction.CommandVersion = (AngeloLd64LldPath != null && !LinkEnvironment.bIsBuildingLibrary)
-				? $"{Info.ClangVersionString}+angelo-ld64.lld"
+				? $"{Info.ClangVersionString}+angelo-ld64.lld[{CompilerToolchainOverlay.GetToolFingerprint(AngeloLd64LldPath)}]"
 				: Info.ClangVersionString;
 			LinkAction.bProducesImportLibrary = bBuildImportLibraryOnly || LinkEnvironment.bIsBuildingDLL;
 			LinkAction.bCanExecuteInUBA = true;

@@ -35,7 +35,7 @@ namespace UE::AgentEditor
 
 	/**
 	 * Lightweight LevelEditorViewportClient used by -AgentEditor mode.
-	 * Runs without loading the LevelEditor module, supports on-demand rendering
+	 * Runs without constructing SLevelEditor UI chrome, supports on-demand rendering
 	 * when idle, and registers itself as GCurrentLevelEditingViewportClient so
 	 * SceneCaptureToolset, EditorToolset, and PixelStreaming2 work out of the box.
 	 */
@@ -120,6 +120,7 @@ namespace UE::AgentEditor
 		TSharedPtr<FAgentEditorViewportClient> GetAgentViewportClient() const { return AgentViewportClient; }
 		void RequestRenderFrames(int32 NumFrames = 2);
 		void SetRealtimeEnabled(bool bEnabled);
+		void SetStreamingRealtimeForced(bool bForced);
 		bool IsRealtimeEnabled() const;
 
 		/** Read pixels from the currently active viewport (Edit or PIE) and encode to PNG. */
@@ -134,6 +135,7 @@ namespace UE::AgentEditor
 		FDelegateHandle PIEPreviewFeatureLevelChangedHandle;
 		FVector SavedPrePIELocation = FVector::ZeroVector;
 		FRotator SavedPrePIERotation = FRotator::ZeroRotator;
+		float SavedPrePIEFOV = 90.0f;
 		bool bHasSavedPrePIECamera = false;
 		bool bImmersive = false;
 	};
@@ -182,22 +184,28 @@ namespace UE::AgentEditor
 		bool IsInPIE() const;
 		bool IsInSIE() const;
 		bool IsLowMemEnabled() const { return bLowMemMode; }
+		bool IsLowQualityEnabled() const { return bLowQualityMode; }
+		bool ShouldTrimMemoryOnTransition() const;
+		bool IsCompilingAssetsOrShaders() const;
 
-		/** Apply -AgentEditorLowMem / -AgentEditorTexturePoolMB= VRAM and pool budgets. */
+		/** Apply -AgentEditorLowMem / -AgentEditorLowQuality / -AgentEditorTexturePoolMB= budgets. */
 		void ApplyLowMemoryBudgets();
 
-		/** Run GC + optional render/streaming/allocator trim to reclaim RAM & VRAM. */
-		void TrimMemory(bool bFlushRendering, double& OutBeforeMB, double& OutAfterMB);
+		/** Run GC + optional render flush + allocator trim to reclaim RAM & VRAM. */
+		void TrimMemory(bool bFlushRendering, double& OutBeforeMB, double& OutAfterMB, bool bCollectGarbage = true);
 
-		/** Inject synthetic keyboard / mouse button input into active PIE or Edit viewport. */
-		bool InjectKeyEvent(const FKey& Key, EInputEvent EventType);
+		/** Defer allocator trim to the next tick after PIE/SIE teardown completes (avoids mid-teardown GC reentrancy). */
+		void SchedulePostTransitionMemoryTrim();
 
-		/** Inject synthetic analog axis / mouse delta input into active PIE or Edit viewport. */
-		bool InjectAxisEvent(const FKey& Key, float Delta, float DeltaTime, int32 NumSamples = 1);
+		/** Inject synthetic keyboard / mouse button input into active PIE, SIE, or Edit viewport. */
+		bool InjectKeyEvent(const FKey& Key, EInputEvent EventType, bool* OutHandled = nullptr);
+
+		/** Inject synthetic analog axis / mouse delta input into active PIE, SIE, or Edit viewport. */
+		bool InjectAxisEvent(const FKey& Key, float Delta, float DeltaTime, int32 NumSamples = 1, bool* OutHandled = nullptr);
 
 		/**
 		 * Returns the desired max engine tick rate (Hz) for -AgentEditor mode:
-		 * 0.0f (uncapped/normal) while active (PIE, SIE, realtime, connected streaming peers, settle frames, CLI work, or recent user input),
+		 * 0.0f (uncapped/normal) while active (PIE, SIE, realtime, connected streaming peers, shader/asset compilation, settle frames, CLI work, or recent user input),
 		 * or AgentEditor.IdleTickRate (default 15 Hz) when idle in Edit Mode to cut idle CPU to ~8%.
 		 */
 		float GetDesiredMaxTickRate() const;
@@ -210,8 +218,12 @@ namespace UE::AgentEditor
 
 		bool bInitialized = false;
 		bool bLowMemMode = false;
+		bool bLowQualityMode = false;
 		bool bExplicitRealtime = false;
 		bool bStreamingForcedRealtime = false;
+		bool bPendingPostPIEMemoryTrim = false;
+		int32 LastSeenRealtimeCVar = 0;
+		int32 LastSeenGridCVar = 0;
 		FIntPoint DesiredResolution = FIntPoint(1280, 720);
 		TStrongObjectPtr<UTypedElementSelectionSet> SelectionSet;
 		TUniquePtr<FAgentEditorMainFrameProvider> MainFrameProvider;

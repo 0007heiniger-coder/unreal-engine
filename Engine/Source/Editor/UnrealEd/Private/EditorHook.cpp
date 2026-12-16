@@ -9,6 +9,7 @@
 #include "EditorModeManager.h"
 #include "EdMode.h"
 #include "LevelEditor.h"
+#include "Misc/AgentMode.h"
 #include "Elements/Framework/TypedElementSelectionSet.h"
 
 void UUnrealEdEngine::NotifyPreChange(FProperty* PropertyAboutToChange)
@@ -25,7 +26,10 @@ void UUnrealEdEngine::UpdateFloatingPropertyWindows(bool bForceRefresh, bool bNo
 {
 	if (const UTypedElementSelectionSet* SelectionSet = GetSelectedActors()->GetElementSelectionSet())
 	{
-		if (FLevelEditorModule* LevelEditor = FModuleManager::Get().GetModulePtr<FLevelEditorModule>(TEXT("LevelEditor")))
+		FLevelEditorModule* LevelEditor = UE::AgentMode::IsAgentEditorEnabled()
+			? FModuleManager::Get().GetModulePtr<FLevelEditorModule>(TEXT("LevelEditor"))
+			: &FModuleManager::LoadModuleChecked<FLevelEditorModule>(TEXT("LevelEditor"));
+		if (LevelEditor)
 		{
 			LevelEditor->BroadcastElementSelectionChanged(SelectionSet, bForceRefresh);
 

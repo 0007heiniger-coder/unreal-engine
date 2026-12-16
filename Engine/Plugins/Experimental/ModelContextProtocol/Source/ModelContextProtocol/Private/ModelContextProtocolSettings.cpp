@@ -39,15 +39,6 @@ bool UE::ModelContextProtocol::ShouldAutoStartServer()
 		return true;
 	}
 
-	if (UE::AgentMode::IsAgentEditorEnabled())
-	{
-		uint32 ExplicitPort = 0;
-		if (FParse::Value(FCommandLine::Get(), TEXT("ModelContextProtocolPort="), ExplicitPort) && ExplicitPort >= 1 && ExplicitPort <= 65535)
-		{
-			return true;
-		}
-	}
-
 	if (FParse::Param(FCommandLine::Get(), TEXT("StartModelContextProtocolServer")))
 	{
 		static bool bDeprecationWarned = false;
@@ -67,6 +58,20 @@ bool UE::ModelContextProtocol::ShouldAutoStartServer()
 	{
 		UE_LOGF(LogModelContextProtocol, Log, "Auto-start skipped when running as a commandlet. Pass -ModelContextProtocolStartServer to override");
 		return false;
+	}
+
+	if (UE::AgentMode::IsAgentEditorEnabled())
+	{
+		if (FParse::Param(FCommandLine::Get(), TEXT("AgentEditorEnableMCP")) ||
+			FParse::Param(FCommandLine::Get(), TEXT("AgentEditorFullMCP")))
+		{
+			return true;
+		}
+		uint32 ExplicitPort = 0;
+		if (FParse::Value(FCommandLine::Get(), TEXT("ModelContextProtocolPort="), ExplicitPort) && ExplicitPort >= 1 && ExplicitPort <= 65535)
+		{
+			return true;
+		}
 	}
 
 	return GetDefault<UModelContextProtocolSettings>()->bAutoStartServer;

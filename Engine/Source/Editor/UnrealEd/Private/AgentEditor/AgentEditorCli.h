@@ -54,6 +54,7 @@ namespace UE::AgentEditor
 		{
 			EPendingOpType Type = EPendingOpType::WaitFrames;
 			TSharedPtr<FJsonValue> Id;
+			bool bHasId = true;
 			int32 RemainingFrames = 0;
 			double StartTimeSeconds = 0.0;
 			double TimeoutSeconds = 30.0;
@@ -83,15 +84,15 @@ namespace UE::AgentEditor
 		void OnStdinEof();
 
 		void ProcessLine(const FString& Line);
-		void DispatchCommand(const TSharedPtr<FJsonValue>& Id, const FString& Method, const TSharedPtr<FJsonObject>& Params);
+		void DispatchCommand(const TSharedPtr<FJsonValue>& Id, bool bHasId, const FString& Method, const TSharedPtr<FJsonObject>& Params);
 		void TickPendingCommand();
 
 		TSharedRef<FJsonObject> BuildStatusObject() const;
 		UWorld* GetActiveWorld() const;
 
 		void EmitReadyNotification();
-		void SendResult(const TSharedPtr<FJsonValue>& Id, const TSharedRef<FJsonObject>& ResultObj);
-		void SendError(const TSharedPtr<FJsonValue>& Id, int32 Code, const FString& Message);
+		void SendResult(const TSharedPtr<FJsonValue>& Id, bool bHasId, const TSharedRef<FJsonObject>& ResultObj);
+		void SendError(const TSharedPtr<FJsonValue>& Id, bool bHasId, int32 Code, const FString& Message);
 		void WriteJsonLine(const TSharedRef<FJsonObject>& JsonObj);
 
 		FAgentEditorHost& Host;
@@ -99,13 +100,17 @@ namespace UE::AgentEditor
 		FRunnableThread* ReaderThread = nullptr;
 
 		TQueue<FString, EQueueMode::Mpsc> PendingLines;
+		std::atomic<int32> QueuedLineCount{0};
 		TOptional<FPendingCommand> ActivePendingCommand;
 
 		FCriticalSection OutputMutex;
 		FString OutputFilePath;
 		FString ResponsePrefix;
+		FString ConfinedCaptureDir;
+		bool bExecDisabled = false;
 		bool bStarted = false;
 		bool bScriptMode = false;
+		bool bScriptHadError = false;
 		bool bQuitOnEof = false;
 		std::atomic<bool> bInputEof{false};
 	};

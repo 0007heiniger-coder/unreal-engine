@@ -4,6 +4,7 @@
 #include "AgentEditor/AgentEditorCli.h"
 #include "AgentEditor/AgentEditorHost.h"
 
+#include "BufferVisualizationData.h"
 #include "Camera/CameraActor.h"
 #include "Components/ActorComponent.h"
 #include "Components/StaticMeshComponent.h"
@@ -30,6 +31,7 @@
 #include "Misc/App.h"
 #include "Misc/CommandLine.h"
 #include "Misc/ConfigCacheIni.h"
+#include "Misc/DateTime.h"
 #include "Misc/FileHelper.h"
 #include "Misc/OutputDevice.h"
 #include "Misc/PackageName.h"
@@ -37,9 +39,11 @@
 #include "Misc/Paths.h"
 #include "Modules/ModuleManager.h"
 #include "Policies/CondensedJsonPrintPolicy.h"
+#include "ScopedTransaction.h"
 #include "Serialization/JsonReader.h"
 #include "Serialization/JsonSerializer.h"
 #include "Serialization/JsonWriter.h"
+#include "Settings/LevelEditorPlaySettings.h"
 #include "UnrealEdGlobals.h"
 #include "UObject/UnrealType.h"
 
@@ -52,7 +56,7 @@
 #include <unistd.h>
 #elif PLATFORM_WINDOWS
 #include "Windows/AllowWindowsPlatformTypes.h"
-#include <io.h>
+#include <windows.h>
 #include "Windows/HideWindowsPlatformTypes.h"
 #endif
 
@@ -82,6 +86,53 @@ namespace UE::AgentEditor
 			return Arr;
 		}
 
+		static constexpr size_t MaxStdinLineBytes = 1024 * 1024; // 1 MiB cap per JSON-RPC line
+		static constexpr int32 MaxQueuedLines = 256;
+		static constexpr int32 MaxCommandsPerTick = 32;
+
+		/**
+		 * Safe FName lookup from untrusted RPC strings: rejects strings >= NAME_SIZE (preventing
+		 * checkf crash in Development/Debug builds) and uses FNAME_Find to avoid permanent name-pool growth.
+		 */
+		static bool TryFindExistingName(const FString& InStr, FName& OutName)
+		{
+			if (InStr.IsEmpty() || InStr.Len() >= NAME_SIZE)
+			{
+				OutName = NAME_None;
+				return false;
+			}
+			OutName = FName(*InStr, FNAME_Find);
+			return OutName != NAME_None;
+		}
+
+		static bool TryResolveKey(const FString& KeyName, FKey& OutKey)
+		{
+			FName KeyFName;
+			if (!TryFindExistingName(KeyName, KeyFName))
+			{
+				return false;
+			}
+			OutKey = FKey(KeyFName);
+			return OutKey.IsValid();
+		}
+
+		static bool TryResolveBufferVisualizationName(const FString& BufferStr, FName& OutBufferName)
+		{
+			if (!TryFindExistingName(BufferStr, OutBufferName))
+			{
+				return false;
+			}
+			const FBufferVisualizationData& Data = GetBufferVisualizationData();
+			if (Data.IsInitialized())
+			{
+				if (OutBufferName != FName(TEXT("Overview"), FNAME_Find) && Data.GetMaterial(OutBufferName) == nullptr)
+				{
+					return false;
+				}
+			}
+			return true;
+		}
+
 		static bool TryParseVector(const TSharedPtr<FJsonObject>& Obj, const TCHAR* Field, FVector& OutVec)
 		{
 			if (!Obj.IsValid())
@@ -91,18 +142,26 @@ namespace UE::AgentEditor
 			const TArray<TSharedPtr<FJsonValue>>* Arr = nullptr;
 			if (Obj->TryGetArrayField(Field, Arr) && Arr && Arr->Num() == 3)
 			{
-				OutVec.X = (*Arr)[0]->AsNumber();
-				OutVec.Y = (*Arr)[1]->AsNumber();
-				OutVec.Z = (*Arr)[2]->AsNumber();
-				return true;
+				double X = 0.0, Y = 0.0, Z = 0.0;
+				if ((*Arr)[0]->TryGetNumber(X) && (*Arr)[1]->TryGetNumber(Y) && (*Arr)[2]->TryGetNumber(Z) &&
+					FMath::IsFinite(X) && FMath::IsFinite(Y) && FMath::IsFinite(Z))
+				{
+					OutVec.X = X;
+					OutVec.Y = Y;
+					OutVec.Z = Z;
+					return true;
+				}
+				return false;
 			}
 			const TSharedPtr<FJsonObject>* VecObj = nullptr;
 			if (Obj->TryGetObjectField(Field, VecObj) && VecObj && VecObj->IsValid())
 			{
-				OutVec.X = (*VecObj)->GetNumberField(TEXT("x"));
-				OutVec.Y = (*VecObj)->GetNumberField(TEXT("y"));
-				OutVec.Z = (*VecObj)->GetNumberField(TEXT("z"));
-				return true;
+				bool bAny = false;
+				double Val = 0.0;
+				if ((*VecObj)->TryGetNumberField(TEXT("x"), Val) && FMath::IsFinite(Val)) { OutVec.X = Val; bAny = true; }
+				if ((*VecObj)->TryGetNumberField(TEXT("y"), Val) && FMath::IsFinite(Val)) { OutVec.Y = Val; bAny = true; }
+				if ((*VecObj)->TryGetNumberField(TEXT("z"), Val) && FMath::IsFinite(Val)) { OutVec.Z = Val; bAny = true; }
+				return bAny;
 			}
 			return false;
 		}
@@ -116,18 +175,26 @@ namespace UE::AgentEditor
 			const TArray<TSharedPtr<FJsonValue>>* Arr = nullptr;
 			if (Obj->TryGetArrayField(Field, Arr) && Arr && Arr->Num() == 3)
 			{
-				OutRot.Pitch = (*Arr)[0]->AsNumber();
-				OutRot.Yaw = (*Arr)[1]->AsNumber();
-				OutRot.Roll = (*Arr)[2]->AsNumber();
-				return true;
+				double Pitch = 0.0, Yaw = 0.0, Roll = 0.0;
+				if ((*Arr)[0]->TryGetNumber(Pitch) && (*Arr)[1]->TryGetNumber(Yaw) && (*Arr)[2]->TryGetNumber(Roll) &&
+					FMath::IsFinite(Pitch) && FMath::IsFinite(Yaw) && FMath::IsFinite(Roll))
+				{
+					OutRot.Pitch = Pitch;
+					OutRot.Yaw = Yaw;
+					OutRot.Roll = Roll;
+					return true;
+				}
+				return false;
 			}
 			const TSharedPtr<FJsonObject>* RotObj = nullptr;
 			if (Obj->TryGetObjectField(Field, RotObj) && RotObj && RotObj->IsValid())
 			{
-				OutRot.Pitch = (*RotObj)->GetNumberField(TEXT("pitch"));
-				OutRot.Yaw = (*RotObj)->GetNumberField(TEXT("yaw"));
-				OutRot.Roll = (*RotObj)->GetNumberField(TEXT("roll"));
-				return true;
+				bool bAny = false;
+				double Val = 0.0;
+				if ((*RotObj)->TryGetNumberField(TEXT("pitch"), Val) && FMath::IsFinite(Val)) { OutRot.Pitch = Val; bAny = true; }
+				if ((*RotObj)->TryGetNumberField(TEXT("yaw"), Val) && FMath::IsFinite(Val)) { OutRot.Yaw = Val; bAny = true; }
+				if ((*RotObj)->TryGetNumberField(TEXT("roll"), Val) && FMath::IsFinite(Val)) { OutRot.Roll = Val; bAny = true; }
+				return bAny;
 			}
 			return false;
 		}
@@ -275,9 +342,60 @@ namespace UE::AgentEditor
 	uint32 FAgentEditorCli::FStdinReaderRunnable::Run()
 	{
 		std::string Buffer;
+		bool bDiscardingOversizedLine = false;
 		char Chunk[4096];
 
-		while (!bStopRequested.load() && !IsEngineExitRequested())
+		auto ConsumeBytes = [this, &Buffer, &bDiscardingOversizedLine](const char* Data, size_t Len)
+		{
+			size_t Offset = 0;
+			while (Offset < Len)
+			{
+				const char* NewlinePtr = static_cast<const char*>(std::memchr(Data + Offset, '\n', Len - Offset));
+				const size_t SegmentLen = NewlinePtr ? static_cast<size_t>(NewlinePtr - (Data + Offset)) : (Len - Offset);
+
+				if (!bDiscardingOversizedLine)
+				{
+					if (Buffer.size() + SegmentLen > CliHelpers::MaxStdinLineBytes)
+					{
+						Buffer.clear();
+						bDiscardingOversizedLine = true;
+						UE_LOG(LogAgentEditorCli, Warning, TEXT("Discarding stdin JSON-RPC line exceeding %u bytes."),
+							static_cast<uint32>(CliHelpers::MaxStdinLineBytes));
+					}
+					else
+					{
+						Buffer.append(Data + Offset, SegmentLen);
+					}
+				}
+
+				if (NewlinePtr)
+				{
+					if (bDiscardingOversizedLine)
+					{
+						bDiscardingOversizedLine = false;
+					}
+					else
+					{
+						if (!Buffer.empty() && Buffer.back() == '\r')
+						{
+							Buffer.pop_back();
+						}
+						if (!Buffer.empty())
+						{
+							Owner.EnqueueLine(FString(UTF8_TO_TCHAR(Buffer.c_str())));
+						}
+						Buffer.clear();
+					}
+					Offset += SegmentLen + 1;
+				}
+				else
+				{
+					break;
+				}
+			}
+		};
+
+		while (!bStopRequested.load())
 		{
 #if PLATFORM_MAC || PLATFORM_UNIX
 			struct pollfd Pfd;
@@ -306,50 +424,77 @@ namespace UE::AgentEditor
 				{
 					break;
 				}
-				Buffer.append(Chunk, static_cast<size_t>(BytesRead));
-				size_t NewlinePos = std::string::npos;
-				while ((NewlinePos = Buffer.find('\n')) != std::string::npos)
-				{
-					std::string Line = Buffer.substr(0, NewlinePos);
-					if (!Line.empty() && Line.back() == '\r')
-					{
-						Line.pop_back();
-					}
-					Buffer.erase(0, NewlinePos + 1);
-					if (!Line.empty())
-					{
-						Owner.EnqueueLine(FString(UTF8_TO_TCHAR(Line.c_str())));
-					}
-				}
+				ConsumeBytes(Chunk, static_cast<size_t>(BytesRead));
 			}
 			else if (Pfd.revents & (POLLERR | POLLNVAL))
 			{
 				break;
+			}
+#elif PLATFORM_WINDOWS
+			HANDLE hStdIn = ::GetStdHandle(STD_INPUT_HANDLE);
+			if (hStdIn == INVALID_HANDLE_VALUE || hStdIn == nullptr)
+			{
+				break;
+			}
+			const DWORD FileType = ::GetFileType(hStdIn);
+			if (FileType == FILE_TYPE_PIPE)
+			{
+				DWORD BytesAvail = 0;
+				if (!::PeekNamedPipe(hStdIn, nullptr, 0, nullptr, &BytesAvail, nullptr))
+				{
+					break; // Pipe closed / broken
+				}
+				if (BytesAvail == 0)
+				{
+					::Sleep(50);
+					continue;
+				}
+				const DWORD ToRead = FMath::Min<DWORD>(BytesAvail, sizeof(Chunk));
+				DWORD BytesRead = 0;
+				if (!::ReadFile(hStdIn, Chunk, ToRead, &BytesRead, nullptr) || BytesRead == 0)
+				{
+					break;
+				}
+				ConsumeBytes(Chunk, static_cast<size_t>(BytesRead));
+			}
+			else if (FileType == FILE_TYPE_CHAR)
+			{
+				const DWORD WaitRes = ::WaitForSingleObject(hStdIn, 50);
+				if (WaitRes == WAIT_TIMEOUT)
+				{
+					continue;
+				}
+				if (WaitRes != WAIT_OBJECT_0)
+				{
+					break;
+				}
+				DWORD BytesRead = 0;
+				if (!::ReadFile(hStdIn, Chunk, sizeof(Chunk), &BytesRead, nullptr) || BytesRead == 0)
+				{
+					break;
+				}
+				ConsumeBytes(Chunk, static_cast<size_t>(BytesRead));
+			}
+			else
+			{
+				DWORD BytesRead = 0;
+				if (!::ReadFile(hStdIn, Chunk, sizeof(Chunk), &BytesRead, nullptr) || BytesRead == 0)
+				{
+					break;
+				}
+				ConsumeBytes(Chunk, static_cast<size_t>(BytesRead));
 			}
 #else
 			if (std::fgets(Chunk, sizeof(Chunk), stdin) == nullptr)
 			{
 				break;
 			}
-			Buffer.append(Chunk);
-			if (!Buffer.empty() && Buffer.back() == '\n')
-			{
-				Buffer.pop_back();
-				if (!Buffer.empty() && Buffer.back() == '\r')
-				{
-					Buffer.pop_back();
-				}
-				if (!Buffer.empty())
-				{
-					Owner.EnqueueLine(FString(UTF8_TO_TCHAR(Buffer.c_str())));
-				}
-				Buffer.clear();
-			}
+			ConsumeBytes(Chunk, std::strlen(Chunk));
 #endif
 		}
 
 		// Flush any final line without trailing newline.
-		if (!Buffer.empty())
+		if (!bDiscardingOversizedLine && !Buffer.empty())
 		{
 			if (Buffer.back() == '\r')
 			{
@@ -388,11 +533,47 @@ namespace UE::AgentEditor
 
 		FParse::Value(FCommandLine::Get(), TEXT("AgentEditorOut="), OutputFilePath);
 		FParse::Value(FCommandLine::Get(), TEXT("AgentEditorResponsePrefix="), ResponsePrefix);
+		FParse::Value(FCommandLine::Get(), TEXT("AgentEditorConfineCaptureDir="), ConfinedCaptureDir);
+		if (!ConfinedCaptureDir.IsEmpty())
+		{
+			ConfinedCaptureDir = FPaths::ConvertRelativePathToFull(ConfinedCaptureDir);
+			FPaths::CollapseRelativeDirectories(ConfinedCaptureDir);
+			FPaths::NormalizeDirectoryName(ConfinedCaptureDir);
+		}
+		bExecDisabled = FParse::Param(FCommandLine::Get(), TEXT("AgentEditorDisableExec"));
 		bQuitOnEof = FParse::Param(FCommandLine::Get(), TEXT("AgentEditorQuitOnEof"));
+
+		// Load script BEFORE truncating OutputFilePath (and reject identical input/output paths).
+		TArray<FString> ScriptLines;
+		FString ResolvedScript;
+		bool bScriptReadFailed = false;
+		if (!InScriptPath.IsEmpty())
+		{
+			bScriptMode = true;
+			ResolvedScript = FPaths::ConvertRelativePathToFull(InScriptPath);
+			FPaths::CollapseRelativeDirectories(ResolvedScript);
+			if (!OutputFilePath.IsEmpty())
+			{
+				FString ResolvedOut = FPaths::ConvertRelativePathToFull(OutputFilePath);
+				FPaths::CollapseRelativeDirectories(ResolvedOut);
+				if (ResolvedScript == ResolvedOut)
+				{
+					UE_LOG(LogAgentEditorCli, Error, TEXT("-AgentEditorScript and -AgentEditorOut point to the same file: %s"), *ResolvedScript);
+					bScriptReadFailed = true;
+					OutputFilePath.Empty();
+				}
+			}
+			if (!bScriptReadFailed && !FFileHelper::LoadFileToStringArray(ScriptLines, *ResolvedScript))
+			{
+				UE_LOG(LogAgentEditorCli, Error, TEXT("Failed to read -AgentEditorScript file: %s"), *ResolvedScript);
+				bScriptReadFailed = true;
+			}
+		}
 
 		if (!OutputFilePath.IsEmpty())
 		{
 			OutputFilePath = FPaths::ConvertRelativePathToFull(OutputFilePath);
+			FPaths::CollapseRelativeDirectories(OutputFilePath);
 			IFileManager::Get().MakeDirectory(*FPaths::GetPath(OutputFilePath), true);
 			FFileHelper::SaveStringToFile(TEXT(""), *OutputFilePath, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM);
 		}
@@ -400,25 +581,22 @@ namespace UE::AgentEditor
 		bStarted = true;
 		EmitReadyNotification();
 
-		if (!InScriptPath.IsEmpty())
+		if (bScriptMode)
 		{
-			bScriptMode = true;
-			TArray<FString> ScriptLines;
-			const FString ResolvedScript = FPaths::ConvertRelativePathToFull(InScriptPath);
-			if (FFileHelper::LoadFileToStringArray(ScriptLines, *ResolvedScript))
+			if (bScriptReadFailed)
 			{
-				for (FString& Line : ScriptLines)
-				{
-					Line.TrimStartAndEndInline();
-					if (!Line.IsEmpty() && !Line.StartsWith(TEXT("#")) && !Line.StartsWith(TEXT("//")))
-					{
-						PendingLines.Enqueue(MoveTemp(Line));
-					}
-				}
+				bScriptHadError = true;
+				bInputEof.store(true);
+				FPlatformMisc::RequestExitWithStatus(false, 1, TEXT("AgentEditor CLI script read failure"));
+				return;
 			}
-			else
+			for (FString& Line : ScriptLines)
 			{
-				UE_LOG(LogAgentEditorCli, Error, TEXT("Failed to read -AgentEditorScript file: %s"), *ResolvedScript);
+				Line.TrimStartAndEndInline();
+				if (!Line.IsEmpty() && !Line.StartsWith(TEXT("#")) && !Line.StartsWith(TEXT("//")))
+				{
+					EnqueueLine(MoveTemp(Line));
+				}
 			}
 			bInputEof.store(true);
 		}
@@ -426,6 +604,12 @@ namespace UE::AgentEditor
 		{
 			ReaderRunnable = MakeUnique<FStdinReaderRunnable>(*this);
 			ReaderThread = FRunnableThread::Create(ReaderRunnable.Get(), TEXT("AgentEditorCliStdin"), 0, TPri_Normal);
+			if (!ReaderThread)
+			{
+				UE_LOG(LogAgentEditorCli, Error, TEXT("Failed to create AgentEditorCliStdin reader thread."));
+				ReaderRunnable.Reset();
+				FPlatformMisc::RequestExitWithStatus(false, 1, TEXT("AgentEditor CLI reader thread creation failed"));
+			}
 		}
 	}
 
@@ -453,6 +637,12 @@ namespace UE::AgentEditor
 
 	void FAgentEditorCli::EnqueueLine(FString&& Line)
 	{
+		if (QueuedLineCount.load() >= CliHelpers::MaxQueuedLines)
+		{
+			UE_LOG(LogAgentEditorCli, Warning, TEXT("AgentEditor CLI input queue full (%d lines); dropping line."), CliHelpers::MaxQueuedLines);
+			return;
+		}
+		QueuedLineCount.fetch_add(1);
 		PendingLines.Enqueue(MoveTemp(Line));
 	}
 
@@ -475,16 +665,27 @@ namespace UE::AgentEditor
 		}
 
 		FString NextLine;
-		while (!ActivePendingCommand.IsSet() && PendingLines.Dequeue(NextLine))
+		int32 ProcessedThisTick = 0;
+		while (!ActivePendingCommand.IsSet() && !IsEngineExitRequested() &&
+			ProcessedThisTick < CliHelpers::MaxCommandsPerTick && PendingLines.Dequeue(NextLine))
 		{
+			QueuedLineCount.fetch_sub(1);
 			ProcessLine(NextLine);
+			++ProcessedThisTick;
 		}
 
 		if (!ActivePendingCommand.IsSet() && bInputEof.load() && PendingLines.IsEmpty() && (bQuitOnEof || bScriptMode))
 		{
 			if (!IsEngineExitRequested())
 			{
-				RequestEngineExit(TEXT("AgentEditor CLI input EOF"));
+				if (bScriptMode && bScriptHadError)
+				{
+					FPlatformMisc::RequestExitWithStatus(false, 1, TEXT("AgentEditor CLI script completed with errors"));
+				}
+				else
+				{
+					RequestEngineExit(TEXT("AgentEditor CLI input EOF"));
+				}
 			}
 		}
 	}
@@ -495,16 +696,30 @@ namespace UE::AgentEditor
 		const TSharedRef<TJsonReader<>> Reader = TJsonReaderFactory<>::Create(Line);
 		if (!FJsonSerializer::Deserialize(Reader, RequestObj) || !RequestObj.IsValid())
 		{
-			SendError(nullptr, -32700, FString::Printf(TEXT("Invalid JSON: %s"), *Line.Left(120)));
+			SendError(nullptr, /*bHasId=*/true, -32700, FString::Printf(TEXT("Invalid JSON: %s"), *Line.Left(120)));
 			return;
 		}
 
-		TSharedPtr<FJsonValue> Id = RequestObj->TryGetField(TEXT("id"));
+		const bool bHasId = RequestObj->HasField(TEXT("id"));
+		TSharedPtr<FJsonValue> Id = bHasId ? RequestObj->TryGetField(TEXT("id")) : nullptr;
 		FString Method;
 		if (!RequestObj->TryGetStringField(TEXT("method"), Method) || Method.IsEmpty())
 		{
-			SendError(Id, -32600, TEXT("Missing required string field 'method'"));
+			SendError(Id, bHasId, -32600, TEXT("Missing required string field 'method'"));
 			return;
+		}
+
+		// Optional client deadline check: reject queued commands that already timed out in the gateway.
+		double DeadlineUnix = 0.0;
+		if (RequestObj->TryGetNumberField(TEXT("deadline_unix"), DeadlineUnix) && DeadlineUnix > 0.0)
+		{
+			const double NowUnix = static_cast<double>(FDateTime::UtcNow().ToUnixTimestamp())
+				+ static_cast<double>(FDateTime::UtcNow().GetMillisecond()) * 0.001;
+			if (NowUnix > DeadlineUnix)
+			{
+				SendError(Id, bHasId, -32022, TEXT("Request deadline expired before dispatch"));
+				return;
+			}
 		}
 
 		TSharedPtr<FJsonObject> Params;
@@ -518,7 +733,7 @@ namespace UE::AgentEditor
 			Params = MakeShared<FJsonObject>();
 		}
 
-		DispatchCommand(Id, Method, Params);
+		DispatchCommand(Id, bHasId, Method, Params);
 	}
 
 	UWorld* FAgentEditorCli::GetActiveWorld() const
@@ -591,6 +806,8 @@ namespace UE::AgentEditor
 		Status->SetBoolField(TEXT("streaming_active"), UE::AgentMode::IsStreamingActive());
 		Status->SetNumberField(TEXT("streaming_peers"), UE::AgentMode::GetStreamingPeerCount());
 		Status->SetBoolField(TEXT("low_mem"), Host.IsLowMemEnabled());
+		Status->SetBoolField(TEXT("low_quality"), Host.IsLowQualityEnabled());
+		Status->SetBoolField(TEXT("compiling"), Host.IsCompilingAssetsOrShaders());
 
 		Status->SetNumberField(TEXT("pid"), static_cast<double>(FPlatformProcess::GetCurrentProcessId()));
 		Status->SetNumberField(TEXT("uptime_sec"), FPlatformTime::Seconds() - GStartTime);
@@ -601,20 +818,20 @@ namespace UE::AgentEditor
 		return Status;
 	}
 
-	void FAgentEditorCli::DispatchCommand(const TSharedPtr<FJsonValue>& Id, const FString& Method, const TSharedPtr<FJsonObject>& Params)
+	void FAgentEditorCli::DispatchCommand(const TSharedPtr<FJsonValue>& Id, bool bHasId, const FString& Method, const TSharedPtr<FJsonObject>& Params)
 	{
 		if (Method == TEXT("ping"))
 		{
 			TSharedRef<FJsonObject> Res = MakeShared<FJsonObject>();
 			Res->SetBoolField(TEXT("pong"), true);
 			Res->SetNumberField(TEXT("uptime_sec"), FPlatformTime::Seconds() - GStartTime);
-			SendResult(Id, Res);
+			SendResult(Id, bHasId, Res);
 			return;
 		}
 
 		if (Method == TEXT("status"))
 		{
-			SendResult(Id, BuildStatusObject());
+			SendResult(Id, bHasId, BuildStatusObject());
 			return;
 		}
 
@@ -650,7 +867,7 @@ namespace UE::AgentEditor
 			Res->SetNumberField(TEXT("count"), EnabledNames.Num());
 			Res->SetArrayField(TEXT("plugins"), PluginValues);
 			Res->SetArrayField(TEXT("available_presets"), PresetValues);
-			SendResult(Id, Res);
+			SendResult(Id, bHasId, Res);
 			return;
 		}
 
@@ -659,14 +876,14 @@ namespace UE::AgentEditor
 			TSharedPtr<FAgentEditorViewportClient> Client = Host.GetViewportClient();
 			if (!Client.IsValid())
 			{
-				SendError(Id, -32001, TEXT("Viewport client not available"));
+				SendError(Id, bHasId, -32001, TEXT("Viewport client not available"));
 				return;
 			}
 			TSharedRef<FJsonObject> Res = MakeShared<FJsonObject>();
 			Res->SetArrayField(TEXT("location"), CliHelpers::MakeVectorArray(Client->GetViewLocation()));
 			Res->SetArrayField(TEXT("rotation"), CliHelpers::MakeRotatorArray(Client->GetViewRotation()));
 			Res->SetNumberField(TEXT("fov"), Client->ViewFOV);
-			SendResult(Id, Res);
+			SendResult(Id, bHasId, Res);
 			return;
 		}
 
@@ -675,7 +892,7 @@ namespace UE::AgentEditor
 			TSharedPtr<FAgentEditorViewportClient> Client = Host.GetViewportClient();
 			if (!Client.IsValid())
 			{
-				SendError(Id, -32001, TEXT("Viewport client not available"));
+				SendError(Id, bHasId, -32001, TEXT("Viewport client not available"));
 				return;
 			}
 			FVector Location = Client->GetViewLocation();
@@ -689,9 +906,10 @@ namespace UE::AgentEditor
 				Client->SetViewRotation(Rotation);
 			}
 			double Fov = 0.0;
-			if (Params->TryGetNumberField(TEXT("fov"), Fov) && Fov > 5.0 && Fov < 175.0)
+			if (Params->TryGetNumberField(TEXT("fov"), Fov) && FMath::IsFinite(Fov) && Fov > 5.0 && Fov < 175.0)
 			{
 				Client->ViewFOV = static_cast<float>(Fov);
+				Client->FOVAngle = static_cast<float>(Fov);
 			}
 			Client->RequestSettleFrames(2);
 
@@ -699,7 +917,7 @@ namespace UE::AgentEditor
 			Res->SetArrayField(TEXT("location"), CliHelpers::MakeVectorArray(Client->GetViewLocation()));
 			Res->SetArrayField(TEXT("rotation"), CliHelpers::MakeRotatorArray(Client->GetViewRotation()));
 			Res->SetNumberField(TEXT("fov"), Client->ViewFOV);
-			SendResult(Id, Res);
+			SendResult(Id, bHasId, Res);
 			return;
 		}
 
@@ -708,7 +926,7 @@ namespace UE::AgentEditor
 			TSharedPtr<FAgentEditorViewportClient> Client = Host.GetViewportClient();
 			if (!Client.IsValid())
 			{
-				SendError(Id, -32001, TEXT("Viewport client not available"));
+				SendError(Id, bHasId, -32001, TEXT("Viewport client not available"));
 				return;
 			}
 			FString ModeStr;
@@ -717,7 +935,7 @@ namespace UE::AgentEditor
 				EViewModeIndex ModeIndex = VMI_Lit;
 				if (!CliHelpers::TryParseViewMode(ModeStr, ModeIndex))
 				{
-					SendError(Id, -32602, FString::Printf(TEXT("Unknown view mode: %s"), *ModeStr));
+					SendError(Id, bHasId, -32602, FString::Printf(TEXT("Unknown view mode: %s"), *ModeStr.Left(64)));
 					return;
 				}
 				Client->SetViewMode(ModeIndex);
@@ -725,7 +943,13 @@ namespace UE::AgentEditor
 			FString BufferStr;
 			if (Params->TryGetStringField(TEXT("buffer"), BufferStr) && !BufferStr.IsEmpty())
 			{
-				Client->ChangeBufferVisualizationMode(FName(*BufferStr));
+				FName BufferName;
+				if (!CliHelpers::TryResolveBufferVisualizationName(BufferStr, BufferName))
+				{
+					SendError(Id, bHasId, -32602, FString::Printf(TEXT("Unknown or invalid buffer visualization mode: %s"), *BufferStr.Left(64)));
+					return;
+				}
+				Client->ChangeBufferVisualizationMode(BufferName);
 				Client->SetViewMode(VMI_VisualizeBuffer);
 			}
 			bool bGameView = false;
@@ -745,7 +969,7 @@ namespace UE::AgentEditor
 			Res->SetBoolField(TEXT("game_view"), Client->IsInGameView());
 			Res->SetBoolField(TEXT("grid"), Client->IsGridEnabled());
 			Res->SetStringField(TEXT("buffer"), Client->CurrentBufferVisualizationMode.ToString());
-			SendResult(Id, Res);
+			SendResult(Id, bHasId, Res);
 			return;
 		}
 
@@ -754,13 +978,13 @@ namespace UE::AgentEditor
 			bool bEnabled = false;
 			if (!Params->TryGetBoolField(TEXT("enabled"), bEnabled))
 			{
-				SendError(Id, -32602, TEXT("Missing boolean field 'enabled'"));
+				SendError(Id, bHasId, -32602, TEXT("Missing boolean field 'enabled'"));
 				return;
 			}
 			Host.SetRealtime(bEnabled);
 			TSharedRef<FJsonObject> Res = MakeShared<FJsonObject>();
 			Res->SetBoolField(TEXT("realtime"), Host.IsRealtime());
-			SendResult(Id, Res);
+			SendResult(Id, bHasId, Res);
 			return;
 		}
 
@@ -769,12 +993,12 @@ namespace UE::AgentEditor
 			FString MapPath;
 			if (!Params->TryGetStringField(TEXT("path"), MapPath) || MapPath.IsEmpty())
 			{
-				SendError(Id, -32602, TEXT("Missing string field 'path'"));
+				SendError(Id, bHasId, -32602, TEXT("Missing string field 'path'"));
 				return;
 			}
 			if (Host.IsInPIE())
 			{
-				SendError(Id, -32002, TEXT("Cannot load_map while PIE is active; call stop_pie first"));
+				SendError(Id, bHasId, -32002, TEXT("Cannot load_map while PIE is active; call stop_pie first"));
 				return;
 			}
 
@@ -791,19 +1015,23 @@ namespace UE::AgentEditor
 			const bool bLoaded = FEditorFileUtils::LoadMap(FileToLoad, /*LoadAsTemplate=*/false, /*bShowProgress=*/false);
 			if (!bLoaded)
 			{
-				SendError(Id, -32003, FString::Printf(TEXT("Failed to load map: %s"), *MapPath));
+				SendError(Id, bHasId, -32003, FString::Printf(TEXT("Failed to load map: %s"), *MapPath));
 				return;
 			}
 
-			double BeforeMB = 0.0;
-			double AfterMB = 0.0;
-			Host.TrimMemory(/*bFlushRendering=*/false, BeforeMB, AfterMB);
+			if (Host.ShouldTrimMemoryOnTransition())
+			{
+				double BeforeMB = 0.0;
+				double AfterMB = 0.0;
+				// LoadMap already ran GC; trim allocator caches without a redundant GC.
+				Host.TrimMemory(/*bFlushRendering=*/false, BeforeMB, AfterMB, /*bCollectGarbage=*/false);
+			}
 			Host.RequestRedraw(true, 3);
 			UWorld* LoadedWorld = GetActiveWorld();
 			TSharedRef<FJsonObject> Res = MakeShared<FJsonObject>();
 			Res->SetBoolField(TEXT("loaded"), true);
 			Res->SetStringField(TEXT("map"), LoadedWorld ? LoadedWorld->GetOutermost()->GetName() : MapPath);
-			SendResult(Id, Res);
+			SendResult(Id, bHasId, Res);
 			return;
 		}
 
@@ -811,13 +1039,54 @@ namespace UE::AgentEditor
 		{
 			if (Host.IsInPIE())
 			{
-				SendError(Id, -32002, TEXT("Cannot save_map while PIE is active"));
+				SendError(Id, bHasId, -32002, TEXT("Cannot save_map while PIE is active"));
 				return;
 			}
-			const bool bSaved = FEditorFileUtils::SaveCurrentLevel();
+			UWorld* World = GetActiveWorld();
+			if (!World || !World->PersistentLevel)
+			{
+				SendError(Id, bHasId, -32001, TEXT("No active editor world to save"));
+				return;
+			}
+
+			FString ExplicitPath;
+			Params->TryGetStringField(TEXT("path"), ExplicitPath);
+			const FString CurrentPkgName = World->GetOutermost()->GetName();
+			const bool bIsUntitled = CurrentPkgName.StartsWith(TEXT("/Temp/")) || !FPackageName::DoesPackageExist(CurrentPkgName);
+
+			bool bSaved = false;
+			FString SavedFilename;
+			if (!ExplicitPath.IsEmpty())
+			{
+				if (!FPackageName::IsValidLongPackageName(ExplicitPath))
+				{
+					SendError(Id, bHasId, -32602, FString::Printf(TEXT("Invalid long package path for save_map: %s"), *ExplicitPath.Left(128)));
+					return;
+				}
+				FString TargetFilename;
+				if (!FPackageName::TryConvertLongPackageNameToFilename(ExplicitPath, TargetFilename, FPackageName::GetMapPackageExtension()))
+				{
+					SendError(Id, bHasId, -32602, FString::Printf(TEXT("Could not convert package path to filename: %s"), *ExplicitPath.Left(128)));
+					return;
+				}
+				bSaved = FEditorFileUtils::SaveLevel(World->PersistentLevel, TargetFilename, &SavedFilename);
+			}
+			else if (bIsUntitled)
+			{
+				// Never trigger blocking OpenSaveAsDialog in -AgentEditor mode.
+				SendError(Id, bHasId, -32009, TEXT("Cannot save untitled map without an explicit 'path' (e.g. '/Game/Maps/MyMap')"));
+				return;
+			}
+			else
+			{
+				bSaved = FEditorFileUtils::SaveCurrentLevel();
+				SavedFilename = World->GetOutermost()->GetName();
+			}
+
 			TSharedRef<FJsonObject> Res = MakeShared<FJsonObject>();
 			Res->SetBoolField(TEXT("saved"), bSaved);
-			SendResult(Id, Res);
+			Res->SetStringField(TEXT("map"), SavedFilename.IsEmpty() ? CurrentPkgName : SavedFilename);
+			SendResult(Id, bHasId, Res);
 			return;
 		}
 
@@ -826,7 +1095,7 @@ namespace UE::AgentEditor
 			UWorld* World = GetActiveWorld();
 			if (!World)
 			{
-				SendError(Id, -32001, TEXT("No active world"));
+				SendError(Id, bHasId, -32001, TEXT("No active world"));
 				return;
 			}
 
@@ -883,7 +1152,7 @@ namespace UE::AgentEditor
 			Res->SetStringField(TEXT("world"), World->GetName());
 			Res->SetNumberField(TEXT("total"), TotalMatching);
 			Res->SetArrayField(TEXT("actors"), ActorsJson);
-			SendResult(Id, Res);
+			SendResult(Id, bHasId, Res);
 			return;
 		}
 
@@ -892,7 +1161,7 @@ namespace UE::AgentEditor
 			UWorld* World = GetActiveWorld();
 			if (!World)
 			{
-				SendError(Id, -32001, TEXT("No active world"));
+				SendError(Id, bHasId, -32001, TEXT("No active world"));
 				return;
 			}
 
@@ -901,8 +1170,26 @@ namespace UE::AgentEditor
 			UClass* ActorClass = CliHelpers::ResolveActorClass(ClassStr);
 			if (!ActorClass)
 			{
-				SendError(Id, -32602, FString::Printf(TEXT("Could not resolve actor class: %s"), *ClassStr));
+				SendError(Id, bHasId, -32602, FString::Printf(TEXT("Could not resolve actor class: %s"), *ClassStr.Left(128)));
 				return;
+			}
+
+			// Validate optional mesh asset BEFORE spawning so invalid paths never leave an empty actor behind.
+			FString MeshPath;
+			UStaticMesh* LoadedMesh = nullptr;
+			if (Params->TryGetStringField(TEXT("mesh"), MeshPath) && !MeshPath.IsEmpty())
+			{
+				if (!ActorClass->IsChildOf(AStaticMeshActor::StaticClass()))
+				{
+					SendError(Id, bHasId, -32602, FString::Printf(TEXT("'mesh' parameter requires StaticMeshActor (got %s)"), *ActorClass->GetName()));
+					return;
+				}
+				LoadedMesh = LoadObject<UStaticMesh>(nullptr, *MeshPath);
+				if (!LoadedMesh)
+				{
+					SendError(Id, bHasId, -32004, FString::Printf(TEXT("Failed to load StaticMesh asset: %s"), *MeshPath.Left(256)));
+					return;
+				}
 			}
 
 			FVector Location = FVector::ZeroVector;
@@ -912,6 +1199,13 @@ namespace UE::AgentEditor
 			CliHelpers::TryParseRotator(Params, TEXT("rotation"), Rotation);
 			CliHelpers::TryParseVector(Params, TEXT("scale"), Scale);
 
+			TOptional<FScopedTransaction> Transaction;
+			if (World->WorldType == EWorldType::Editor)
+			{
+				Transaction.Emplace(NSLOCTEXT("AgentEditorCli", "SpawnActor", "AgentEditor Spawn Actor"));
+				World->Modify();
+			}
+
 			FActorSpawnParameters SpawnParams;
 			SpawnParams.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
 
@@ -919,22 +1213,19 @@ namespace UE::AgentEditor
 			AActor* NewActor = World->SpawnActor<AActor>(ActorClass, SpawnTransform, SpawnParams);
 			if (!NewActor)
 			{
-				SendError(Id, -32004, FString::Printf(TEXT("SpawnActor failed for class %s"), *ActorClass->GetName()));
+				SendError(Id, bHasId, -32004, FString::Printf(TEXT("SpawnActor failed for class %s"), *ActorClass->GetName()));
 				return;
 			}
 
-			FString MeshPath;
-			if (Params->TryGetStringField(TEXT("mesh"), MeshPath) && !MeshPath.IsEmpty())
+			if (LoadedMesh)
 			{
 				if (AStaticMeshActor* StaticMeshActor = Cast<AStaticMeshActor>(NewActor))
 				{
-					if (UStaticMesh* Mesh = LoadObject<UStaticMesh>(nullptr, *MeshPath))
+					if (UStaticMeshComponent* MeshComp = StaticMeshActor->GetStaticMeshComponent())
 					{
-						if (UStaticMeshComponent* MeshComp = StaticMeshActor->GetStaticMeshComponent())
-						{
-							MeshComp->SetMobility(EComponentMobility::Movable);
-							MeshComp->SetStaticMesh(Mesh);
-						}
+						MeshComp->Modify();
+						MeshComp->SetMobility(EComponentMobility::Movable);
+						MeshComp->SetStaticMesh(LoadedMesh);
 					}
 				}
 			}
@@ -951,6 +1242,11 @@ namespace UE::AgentEditor
 			}
 
 			NewActor->SetActorTransform(SpawnTransform);
+			if (World->WorldType == EWorldType::Editor)
+			{
+				NewActor->PostEditMove(true);
+				NewActor->MarkPackageDirty();
+			}
 			Host.RequestRedraw(true, 2);
 
 			TSharedRef<FJsonObject> Res = MakeShared<FJsonObject>();
@@ -964,43 +1260,71 @@ namespace UE::AgentEditor
 			Res->SetArrayField(TEXT("location"), CliHelpers::MakeVectorArray(NewActor->GetActorLocation()));
 			Res->SetArrayField(TEXT("rotation"), CliHelpers::MakeRotatorArray(NewActor->GetActorRotation()));
 			Res->SetArrayField(TEXT("scale"), CliHelpers::MakeVectorArray(NewActor->GetActorScale3D()));
-			SendResult(Id, Res);
+			SendResult(Id, bHasId, Res);
 			return;
 		}
 
 		if (Method == TEXT("set_actor_transform"))
 		{
 			UWorld* World = GetActiveWorld();
-			FString TargetName;
-			if (!World || !Params->TryGetStringField(TEXT("name"), TargetName) || TargetName.IsEmpty())
+			if (!World)
 			{
-				SendError(Id, -32602, TEXT("Missing required field 'name'"));
+				SendError(Id, bHasId, -32001, TEXT("No active world"));
+				return;
+			}
+			FString TargetName;
+			if (!Params->TryGetStringField(TEXT("name"), TargetName) || TargetName.IsEmpty())
+			{
+				SendError(Id, bHasId, -32602, TEXT("Missing required field 'name'"));
 				return;
 			}
 
 			AActor* Actor = CliHelpers::FindActorByNameOrLabel(World, TargetName);
 			if (!Actor)
 			{
-				SendError(Id, -32005, FString::Printf(TEXT("Actor not found: %s"), *TargetName));
+				SendError(Id, bHasId, -32005, FString::Printf(TEXT("Actor not found: %s"), *TargetName.Left(128)));
 				return;
+			}
+
+			TOptional<FScopedTransaction> Transaction;
+			if (World->WorldType == EWorldType::Editor)
+			{
+				Transaction.Emplace(NSLOCTEXT("AgentEditorCli", "SetActorTransform", "AgentEditor Set Actor Transform"));
+				Actor->Modify();
+				if (USceneComponent* RootComp = Actor->GetRootComponent())
+				{
+					RootComp->Modify();
+				}
 			}
 
 			FVector Location = Actor->GetActorLocation();
 			FRotator Rotation = Actor->GetActorRotation();
 			FVector Scale = Actor->GetActorScale3D();
+			bool bMoved = true;
 			if (CliHelpers::TryParseVector(Params, TEXT("location"), Location))
 			{
-				Actor->SetActorLocation(Location);
+				bMoved &= Actor->SetActorLocation(Location);
 			}
 			if (CliHelpers::TryParseRotator(Params, TEXT("rotation"), Rotation))
 			{
-				Actor->SetActorRotation(Rotation);
+				bMoved &= Actor->SetActorRotation(Rotation);
 			}
 			if (CliHelpers::TryParseVector(Params, TEXT("scale"), Scale))
 			{
 				Actor->SetActorScale3D(Scale);
 			}
 
+			if (!bMoved)
+			{
+				SendError(Id, bHasId, -32004, FString::Printf(TEXT("Failed to move actor '%s' (check Mobility or RootComponent)"), *Actor->GetName()));
+				return;
+			}
+
+			if (World->WorldType == EWorldType::Editor)
+			{
+				Actor->PostEditMove(true);
+				Actor->MarkPackageDirty();
+			}
 			Host.RequestRedraw(true, 2);
 
 			TSharedRef<FJsonObject> Res = MakeShared<FJsonObject>();
@@ -1008,51 +1332,73 @@ namespace UE::AgentEditor
 			Res->SetArrayField(TEXT("location"), CliHelpers::MakeVectorArray(Actor->GetActorLocation()));
 			Res->SetArrayField(TEXT("rotation"), CliHelpers::MakeRotatorArray(Actor->GetActorRotation()));
 			Res->SetArrayField(TEXT("scale"), CliHelpers::MakeVectorArray(Actor->GetActorScale3D()));
-			SendResult(Id, Res);
+			SendResult(Id, bHasId, Res);
 			return;
 		}
 
 		if (Method == TEXT("destroy_actor"))
 		{
 			UWorld* World = GetActiveWorld();
-			FString TargetName;
-			if (!World || !Params->TryGetStringField(TEXT("name"), TargetName) || TargetName.IsEmpty())
+			if (!World)
 			{
-				SendError(Id, -32602, TEXT("Missing required field 'name'"));
+				SendError(Id, bHasId, -32001, TEXT("No active world"));
+				return;
+			}
+			FString TargetName;
+			if (!Params->TryGetStringField(TEXT("name"), TargetName) || TargetName.IsEmpty())
+			{
+				SendError(Id, bHasId, -32602, TEXT("Missing required field 'name'"));
 				return;
 			}
 
 			AActor* Actor = CliHelpers::FindActorByNameOrLabel(World, TargetName);
 			if (!Actor)
 			{
-				SendError(Id, -32005, FString::Printf(TEXT("Actor not found: %s"), *TargetName));
+				SendError(Id, bHasId, -32005, FString::Printf(TEXT("Actor not found: %s"), *TargetName.Left(128)));
 				return;
+			}
+
+			TOptional<FScopedTransaction> Transaction;
+			if (World->WorldType == EWorldType::Editor)
+			{
+				Transaction.Emplace(NSLOCTEXT("AgentEditorCli", "DestroyActor", "AgentEditor Destroy Actor"));
+				World->Modify();
+				Actor->Modify();
 			}
 
 			const FString DestroyedName = Actor->GetName();
 			const bool bDestroyed = World->DestroyActor(Actor);
+			if (bDestroyed && World->WorldType == EWorldType::Editor)
+			{
+				World->MarkPackageDirty();
+			}
 			Host.RequestRedraw(true, 2);
 
 			TSharedRef<FJsonObject> Res = MakeShared<FJsonObject>();
 			Res->SetBoolField(TEXT("destroyed"), bDestroyed);
 			Res->SetStringField(TEXT("name"), DestroyedName);
-			SendResult(Id, Res);
+			SendResult(Id, bHasId, Res);
 			return;
 		}
 
 		if (Method == TEXT("get_actor_properties"))
 		{
 			UWorld* World = GetActiveWorld();
-			FString TargetName;
-			if (!World || !Params->TryGetStringField(TEXT("name"), TargetName) || TargetName.IsEmpty())
+			if (!World)
 			{
-				SendError(Id, -32602, TEXT("Missing required field 'name'"));
+				SendError(Id, bHasId, -32001, TEXT("No active world"));
+				return;
+			}
+			FString TargetName;
+			if (!Params->TryGetStringField(TEXT("name"), TargetName) || TargetName.IsEmpty())
+			{
+				SendError(Id, bHasId, -32602, TEXT("Missing required field 'name'"));
 				return;
 			}
 			AActor* Actor = CliHelpers::FindActorByNameOrLabel(World, TargetName);
 			if (!Actor)
 			{
-				SendError(Id, -32005, FString::Printf(TEXT("Actor not found: %s"), *TargetName));
+				SendError(Id, bHasId, -32005, FString::Printf(TEXT("Actor not found: %s"), *TargetName.Left(128)));
 				return;
 			}
 
@@ -1061,7 +1407,7 @@ namespace UE::AgentEditor
 			UObject* TargetObj = CliHelpers::ResolveActorOrComponent(Actor, ComponentName);
 			if (!TargetObj)
 			{
-				SendError(Id, -32006, FString::Printf(TEXT("Component not found on %s: %s"), *TargetName, *ComponentName));
+				SendError(Id, bHasId, -32006, FString::Printf(TEXT("Component not found on %s: %s"), *TargetName.Left(128), *ComponentName.Left(128)));
 				return;
 			}
 
@@ -1100,24 +1446,29 @@ namespace UE::AgentEditor
 			Res->SetStringField(TEXT("class"), TargetObj->GetClass()->GetName());
 			Res->SetNumberField(TEXT("count"), ReturnedCount);
 			Res->SetObjectField(TEXT("properties"), PropsObj);
-			SendResult(Id, Res);
+			SendResult(Id, bHasId, Res);
 			return;
 		}
 
 		if (Method == TEXT("set_actor_property"))
 		{
 			UWorld* World = GetActiveWorld();
+			if (!World)
+			{
+				SendError(Id, bHasId, -32001, TEXT("No active world"));
+				return;
+			}
 			FString TargetName;
 			FString PropName;
 			FString ValueText;
-			if (!World || !Params->TryGetStringField(TEXT("name"), TargetName) || TargetName.IsEmpty())
+			if (!Params->TryGetStringField(TEXT("name"), TargetName) || TargetName.IsEmpty())
 			{
-				SendError(Id, -32602, TEXT("Missing required field 'name'"));
+				SendError(Id, bHasId, -32602, TEXT("Missing required field 'name'"));
 				return;
 			}
 			if (!Params->TryGetStringField(TEXT("property"), PropName) || PropName.IsEmpty())
 			{
-				SendError(Id, -32602, TEXT("Missing required field 'property'"));
+				SendError(Id, bHasId, -32602, TEXT("Missing required field 'property'"));
 				return;
 			}
 			if (!Params->TryGetStringField(TEXT("value"), ValueText))
@@ -1129,21 +1480,28 @@ namespace UE::AgentEditor
 				{
 					ValueText = BoolVal ? TEXT("True") : TEXT("False");
 				}
-				else if (Params->TryGetNumberField(TEXT("value"), NumVal))
+				else if (Params->TryGetNumberField(TEXT("value"), NumVal) && FMath::IsFinite(NumVal))
 				{
 					ValueText = FString::SanitizeFloat(NumVal);
 				}
 				else
 				{
-					SendError(Id, -32602, TEXT("Missing required field 'value'"));
+					SendError(Id, bHasId, -32602, TEXT("Missing required field 'value'"));
 					return;
 				}
+			}
+
+			FName PropFName;
+			if (!CliHelpers::TryFindExistingName(PropName, PropFName))
+			{
+				SendError(Id, bHasId, -32007, FString::Printf(TEXT("Unknown property name: %s"), *PropName.Left(64)));
+				return;
 			}
 
 			AActor* Actor = CliHelpers::FindActorByNameOrLabel(World, TargetName);
 			if (!Actor)
 			{
-				SendError(Id, -32005, FString::Printf(TEXT("Actor not found: %s"), *TargetName));
+				SendError(Id, bHasId, -32005, FString::Printf(TEXT("Actor not found: %s"), *TargetName.Left(128)));
 				return;
 			}
 
@@ -1152,40 +1510,86 @@ namespace UE::AgentEditor
 			UObject* TargetObj = CliHelpers::ResolveActorOrComponent(Actor, ComponentName);
 			if (!TargetObj)
 			{
-				SendError(Id, -32006, FString::Printf(TEXT("Component not found on %s: %s"), *TargetName, *ComponentName));
+				SendError(Id, bHasId, -32006, FString::Printf(TEXT("Component not found on %s: %s"), *TargetName.Left(128), *ComponentName.Left(128)));
 				return;
 			}
 
-			FProperty* Prop = TargetObj->GetClass()->FindPropertyByName(FName(*PropName));
+			FProperty* Prop = TargetObj->GetClass()->FindPropertyByName(PropFName);
 			if (!Prop)
 			{
-				SendError(Id, -32007, FString::Printf(TEXT("Property not found on %s (%s): %s"),
-					*TargetObj->GetName(), *TargetObj->GetClass()->GetName(), *PropName));
+				SendError(Id, bHasId, -32007, FString::Printf(TEXT("Property not found on %s (%s): %s"),
+					*TargetObj->GetName(), *TargetObj->GetClass()->GetName(), *PropName.Left(64)));
 				return;
 			}
 
-			TargetObj->Modify();
-			TargetObj->PreEditChange(Prop);
-			const TCHAR* ImportResult = Prop->ImportText_Direct(*ValueText, Prop->ContainerPtrToValuePtr<void>(TargetObj), TargetObj, PPF_None);
-			FPropertyChangedEvent ChangedEvent(Prop, EPropertyChangeType::ValueSet);
-			TargetObj->PostEditChangeProperty(ChangedEvent);
+			// Enforce editable-property checks so internal/const pointers (e.g. RootComponent) cannot be corrupted.
+			if (!Prop->HasAnyPropertyFlags(CPF_Edit) ||
+				Prop->HasAnyPropertyFlags(CPF_EditConst | CPF_DisableEditOnInstance | CPF_Deprecated | CPF_Transient) ||
+				Prop->ArrayDim != 1 ||
+				PropFName == FName(TEXT("RootComponent"), FNAME_Find) ||
+				!TargetObj->CanEditChange(Prop))
+			{
+				SendError(Id, bHasId, -32008, FString::Printf(TEXT("Property '%s' on %s is not editable"), *PropName.Left(64), *TargetObj->GetName()));
+				return;
+			}
 
+			// Parse into initialized temporary storage first so parse failures never mutate live storage or fire PostEditChange.
+			TArray<uint8> TempStorage;
+			TempStorage.SetNumZeroed(Prop->GetSize());
+			Prop->InitializeValue(TempStorage.GetData());
+			const TCHAR* ImportResult = Prop->ImportText_Direct(*ValueText, TempStorage.GetData(), TargetObj, PPF_None);
 			if (ImportResult == nullptr)
 			{
-				SendError(Id, -32008, FString::Printf(TEXT("Failed to parse value '%s' for property '%s'"), *ValueText, *PropName));
+				Prop->DestroyValue(TempStorage.GetData());
+				SendError(Id, bHasId, -32008, FString::Printf(TEXT("Failed to parse value '%s' for property '%s'"), *ValueText.Left(128), *PropName.Left(64)));
 				return;
 			}
 
-			FString ExportedAfter;
-			Prop->ExportTextItem_Direct(ExportedAfter, Prop->ContainerPtrToValuePtr<void>(TargetObj), nullptr, TargetObj, PPF_None);
+			const FString ActorRealName = Actor->GetName();
+			const FString TargetRealName = TargetObj->GetName();
+			{
+				TOptional<FScopedTransaction> Transaction;
+				if (World->WorldType == EWorldType::Editor)
+				{
+					Transaction.Emplace(NSLOCTEXT("AgentEditorCli", "SetActorProperty", "AgentEditor Set Actor Property"));
+				}
+				TargetObj->Modify();
+				TargetObj->PreEditChange(Prop);
+				Prop->CopyCompleteValue(Prop->ContainerPtrToValuePtr<void>(TargetObj), TempStorage.GetData());
+				Prop->DestroyValue(TempStorage.GetData());
+
+				FPropertyChangedEvent ChangedEvent(Prop, EPropertyChangeType::ValueSet);
+				TargetObj->PostEditChangeProperty(ChangedEvent);
+				if (World->WorldType == EWorldType::Editor)
+				{
+					TargetObj->MarkPackageDirty();
+				}
+			}
+
+			// Re-resolve actor/component/property after PostEditChangeProperty (Blueprint reconstruction may replace components).
+			FString ExportedAfter = ValueText;
+			FString ResolvedObjName = TargetRealName;
+			if (AActor* PostActor = CliHelpers::FindActorByNameOrLabel(World, ActorRealName))
+			{
+				if (UObject* PostTarget = CliHelpers::ResolveActorOrComponent(PostActor, ComponentName))
+				{
+					ResolvedObjName = PostTarget->GetName();
+					if (FProperty* PostProp = PostTarget->GetClass()->FindPropertyByName(PropFName))
+					{
+						ExportedAfter.Reset();
+						PostProp->ExportTextItem_Direct(ExportedAfter, PostProp->ContainerPtrToValuePtr<void>(PostTarget), nullptr, PostTarget, PPF_None);
+					}
+				}
+			}
+
 			Host.RequestRedraw(true, 2);
 
 			TSharedRef<FJsonObject> Res = MakeShared<FJsonObject>();
 			Res->SetBoolField(TEXT("ok"), true);
-			Res->SetStringField(TEXT("object"), TargetObj->GetName());
+			Res->SetStringField(TEXT("object"), ResolvedObjName);
 			Res->SetStringField(TEXT("property"), PropName);
 			Res->SetStringField(TEXT("value"), ExportedAfter);
-			SendResult(Id, Res);
+			SendResult(Id, bHasId, Res);
 			return;
 		}
 
@@ -1194,13 +1598,13 @@ namespace UE::AgentEditor
 			FString KeyName;
 			if (!Params->TryGetStringField(TEXT("key"), KeyName) || KeyName.IsEmpty())
 			{
-				SendError(Id, -32602, TEXT("Missing required string field 'key'"));
+				SendError(Id, bHasId, -32602, TEXT("Missing required string field 'key'"));
 				return;
 			}
-			const FKey Key(*KeyName);
-			if (!Key.IsValid())
+			FKey Key;
+			if (!CliHelpers::TryResolveKey(KeyName, Key))
 			{
-				SendError(Id, -32602, FString::Printf(TEXT("Unknown FKey name: %s"), *KeyName));
+				SendError(Id, bHasId, -32602, FString::Printf(TEXT("Unknown FKey name: %s"), *KeyName.Left(64)));
 				return;
 			}
 
@@ -1210,22 +1614,31 @@ namespace UE::AgentEditor
 
 			if (Action == TEXT("down"))
 			{
-				const bool bOk = Host.InjectKeyEvent(Key, IE_Pressed);
+				bool bHandled = false;
+				const bool bOk = Host.InjectKeyEvent(Key, IE_Pressed, &bHandled);
 				TSharedRef<FJsonObject> Res = MakeShared<FJsonObject>();
 				Res->SetBoolField(TEXT("ok"), bOk);
+				Res->SetBoolField(TEXT("handled"), bHandled);
 				Res->SetStringField(TEXT("key"), Key.GetFName().ToString());
 				Res->SetStringField(TEXT("action"), TEXT("down"));
-				SendResult(Id, Res);
+				SendResult(Id, bHasId, Res);
 				return;
 			}
 			if (Action == TEXT("up"))
 			{
-				const bool bOk = Host.InjectKeyEvent(Key, IE_Released);
+				bool bHandled = false;
+				const bool bOk = Host.InjectKeyEvent(Key, IE_Released, &bHandled);
 				TSharedRef<FJsonObject> Res = MakeShared<FJsonObject>();
 				Res->SetBoolField(TEXT("ok"), bOk);
+				Res->SetBoolField(TEXT("handled"), bHandled);
 				Res->SetStringField(TEXT("key"), Key.GetFName().ToString());
 				Res->SetStringField(TEXT("action"), TEXT("up"));
-				SendResult(Id, Res);
+				SendResult(Id, bHasId, Res);
+				return;
+			}
+			if (Action != TEXT("press"))
+			{
+				SendError(Id, bHasId, -32602, FString::Printf(TEXT("Unknown send_key action '%s' (expected 'press', 'down', or 'up')"), *Action.Left(32)));
 				return;
 			}
 
@@ -1235,13 +1648,14 @@ namespace UE::AgentEditor
 
 			if (!Host.InjectKeyEvent(Key, IE_Pressed))
 			{
-				SendError(Id, -32001, TEXT("No active viewport to receive key input"));
+				SendError(Id, bHasId, -32001, TEXT("No active viewport to receive key input"));
 				return;
 			}
 
 			FPendingCommand Cmd;
 			Cmd.Type = EPendingOpType::ReleaseKey;
 			Cmd.Id = Id;
+			Cmd.bHasId = bHasId;
 			Cmd.InputKey = Key;
 			Cmd.RemainingFrames = HoldFrames;
 			Cmd.StartTimeSeconds = FPlatformTime::Seconds();
@@ -1258,48 +1672,72 @@ namespace UE::AgentEditor
 			FViewport* ActiveVp = Host.GetActiveViewport();
 			if (!ActiveVp)
 			{
-				SendError(Id, -32001, TEXT("No active viewport to receive mouse input"));
+				SendError(Id, bHasId, -32001, TEXT("No active viewport to receive mouse input"));
+				return;
+			}
+			const FIntPoint VpSize = ActiveVp->GetSizeXY();
+			if (VpSize.X <= 0 || VpSize.Y <= 0)
+			{
+				SendError(Id, bHasId, -32001, TEXT("Active viewport has zero size"));
 				return;
 			}
 
 			double X = -1.0, Y = -1.0;
-			if (Params->TryGetNumberField(TEXT("x"), X) && Params->TryGetNumberField(TEXT("y"), Y))
+			if (Params->TryGetNumberField(TEXT("x"), X) && Params->TryGetNumberField(TEXT("y"), Y) &&
+				FMath::IsFinite(X) && FMath::IsFinite(Y))
 			{
-				ActiveVp->SetMouse(static_cast<int32>(X), static_cast<int32>(Y));
+				const int32 ClampedX = FMath::Clamp(static_cast<int32>(X), 0, VpSize.X - 1);
+				const int32 ClampedY = FMath::Clamp(static_cast<int32>(Y), 0, VpSize.Y - 1);
+				// Only warp cursor when rendering offscreen so windowed sessions don't hijack the desktop pointer.
+				if (FSlateApplication::IsInitialized() && FSlateApplication::Get().IsRenderingOffScreen())
+				{
+					ActiveVp->SetMouse(ClampedX, ClampedY);
+				}
 			}
 
 			double Dx = 0.0, Dy = 0.0;
-			const bool bHasDx = Params->TryGetNumberField(TEXT("dx"), Dx);
-			const bool bHasDy = Params->TryGetNumberField(TEXT("dy"), Dy);
+			const bool bHasDx = Params->TryGetNumberField(TEXT("dx"), Dx) && FMath::IsFinite(Dx);
+			const bool bHasDy = Params->TryGetNumberField(TEXT("dy"), Dy) && FMath::IsFinite(Dy);
 
 			if (Action == TEXT("move"))
 			{
+				bool bHandled = false;
 				if (bHasDx && !FMath::IsNearlyZero(Dx))
 				{
-					Host.InjectAxisEvent(EKeys::MouseX, static_cast<float>(Dx), 1.0f / 60.0f);
+					bool bXHandled = false;
+					Host.InjectAxisEvent(EKeys::MouseX, static_cast<float>(Dx), 1.0f / 60.0f, 1, &bXHandled);
+					bHandled |= bXHandled;
 				}
 				if (bHasDy && !FMath::IsNearlyZero(Dy))
 				{
-					Host.InjectAxisEvent(EKeys::MouseY, static_cast<float>(Dy), 1.0f / 60.0f);
+					bool bYHandled = false;
+					Host.InjectAxisEvent(EKeys::MouseY, static_cast<float>(Dy), 1.0f / 60.0f, 1, &bYHandled);
+					bHandled |= bYHandled;
 				}
 				TSharedRef<FJsonObject> Res = MakeShared<FJsonObject>();
 				Res->SetBoolField(TEXT("ok"), true);
+				Res->SetBoolField(TEXT("handled"), bHandled);
 				Res->SetStringField(TEXT("action"), TEXT("move"));
-				SendResult(Id, Res);
+				SendResult(Id, bHasId, Res);
 				return;
 			}
 
 			if (Action == TEXT("wheel"))
 			{
 				double WheelDelta = 1.0;
-				Params->TryGetNumberField(TEXT("delta"), WheelDelta);
+				if (Params->TryGetNumberField(TEXT("delta"), WheelDelta) && !FMath::IsFinite(WheelDelta))
+				{
+					WheelDelta = 1.0;
+				}
 				const FKey WheelKey = WheelDelta >= 0.0 ? EKeys::MouseScrollUp : EKeys::MouseScrollDown;
-				Host.InjectKeyEvent(WheelKey, IE_Pressed);
+				bool bHandled = false;
+				const bool bOk = Host.InjectKeyEvent(WheelKey, IE_Pressed, &bHandled);
 				Host.InjectKeyEvent(WheelKey, IE_Released);
 				TSharedRef<FJsonObject> Res = MakeShared<FJsonObject>();
-				Res->SetBoolField(TEXT("ok"), true);
+				Res->SetBoolField(TEXT("ok"), bOk);
+				Res->SetBoolField(TEXT("handled"), bHandled);
 				Res->SetStringField(TEXT("action"), TEXT("wheel"));
-				SendResult(Id, Res);
+				SendResult(Id, bHasId, Res);
 				return;
 			}
 
@@ -1309,35 +1747,54 @@ namespace UE::AgentEditor
 			FKey ButtonKey = EKeys::LeftMouseButton;
 			if (ButtonStr == TEXT("right")) { ButtonKey = EKeys::RightMouseButton; }
 			else if (ButtonStr == TEXT("middle")) { ButtonKey = EKeys::MiddleMouseButton; }
+			else if (ButtonStr != TEXT("left"))
+			{
+				SendError(Id, bHasId, -32602, FString::Printf(TEXT("Unknown mouse button '%s' (expected 'left', 'right', or 'middle')"), *ButtonStr.Left(32)));
+				return;
+			}
 
 			if (Action == TEXT("down"))
 			{
-				const bool bOk = Host.InjectKeyEvent(ButtonKey, IE_Pressed);
+				bool bHandled = false;
+				const bool bOk = Host.InjectKeyEvent(ButtonKey, IE_Pressed, &bHandled);
 				TSharedRef<FJsonObject> Res = MakeShared<FJsonObject>();
 				Res->SetBoolField(TEXT("ok"), bOk);
+				Res->SetBoolField(TEXT("handled"), bHandled);
 				Res->SetStringField(TEXT("action"), TEXT("down"));
-				SendResult(Id, Res);
+				SendResult(Id, bHasId, Res);
 				return;
 			}
 			if (Action == TEXT("up"))
 			{
-				const bool bOk = Host.InjectKeyEvent(ButtonKey, IE_Released);
+				bool bHandled = false;
+				const bool bOk = Host.InjectKeyEvent(ButtonKey, IE_Released, &bHandled);
 				TSharedRef<FJsonObject> Res = MakeShared<FJsonObject>();
 				Res->SetBoolField(TEXT("ok"), bOk);
+				Res->SetBoolField(TEXT("handled"), bHandled);
 				Res->SetStringField(TEXT("action"), TEXT("up"));
-				SendResult(Id, Res);
+				SendResult(Id, bHasId, Res);
+				return;
+			}
+			if (Action != TEXT("click"))
+			{
+				SendError(Id, bHasId, -32602, FString::Printf(TEXT("Unknown send_mouse action '%s' (expected 'move', 'click', 'down', 'up', or 'wheel')"), *Action.Left(32)));
 				return;
 			}
 
-			// Default: "click" (press + hold_frames + release)
+			// "click" (press + hold_frames + release)
 			int32 HoldFrames = 2;
 			Params->TryGetNumberField(TEXT("hold_frames"), HoldFrames);
 			HoldFrames = FMath::Clamp(HoldFrames, 1, 120);
-			Host.InjectKeyEvent(ButtonKey, IE_Pressed);
+			if (!Host.InjectKeyEvent(ButtonKey, IE_Pressed))
+			{
+				SendError(Id, bHasId, -32001, TEXT("No active viewport to receive mouse click"));
+				return;
+			}
 
 			FPendingCommand Cmd;
 			Cmd.Type = EPendingOpType::ReleaseKey;
 			Cmd.Id = Id;
+			Cmd.bHasId = bHasId;
 			Cmd.InputKey = ButtonKey;
 			Cmd.RemainingFrames = HoldFrames;
 			Cmd.StartTimeSeconds = FPlatformTime::Seconds();
@@ -1350,30 +1807,45 @@ namespace UE::AgentEditor
 			FString KeyName;
 			if (!Params->TryGetStringField(TEXT("key"), KeyName) || KeyName.IsEmpty())
 			{
-				SendError(Id, -32602, TEXT("Missing required string field 'key'"));
+				SendError(Id, bHasId, -32602, TEXT("Missing required string field 'key'"));
 				return;
 			}
-			const FKey Key(*KeyName);
-			if (!Key.IsValid())
+			FKey Key;
+			if (!CliHelpers::TryResolveKey(KeyName, Key))
 			{
-				SendError(Id, -32602, FString::Printf(TEXT("Unknown FKey name: %s"), *KeyName));
+				SendError(Id, bHasId, -32602, FString::Printf(TEXT("Unknown FKey name: %s"), *KeyName.Left(64)));
 				return;
 			}
 			double Value = 1.0;
-			Params->TryGetNumberField(TEXT("value"), Value);
+			if (Params->TryGetNumberField(TEXT("value"), Value) && !FMath::IsFinite(Value))
+			{
+				SendError(Id, bHasId, -32602, TEXT("Non-finite 'value' for send_axis"));
+				return;
+			}
 			int32 Frames = 6;
 			Params->TryGetNumberField(TEXT("frames"), Frames);
 			Frames = FMath::Clamp(Frames, 1, 300);
 
 			if (!Host.InjectAxisEvent(Key, static_cast<float>(Value), 1.0f / 60.0f))
 			{
-				SendError(Id, -32001, TEXT("No active viewport to receive axis input"));
+				SendError(Id, bHasId, -32001, TEXT("No active viewport to receive axis input"));
+				return;
+			}
+
+			if (Frames <= 1)
+			{
+				Host.InjectAxisEvent(Key, 0.0f, 1.0f / 60.0f);
+				TSharedRef<FJsonObject> Res = MakeShared<FJsonObject>();
+				Res->SetBoolField(TEXT("ok"), true);
+				Res->SetStringField(TEXT("key"), Key.GetFName().ToString());
+				SendResult(Id, bHasId, Res);
 				return;
 			}
 
 			FPendingCommand Cmd;
 			Cmd.Type = EPendingOpType::HoldAxis;
 			Cmd.Id = Id;
+			Cmd.bHasId = bHasId;
 			Cmd.InputKey = Key;
 			Cmd.AxisValue = static_cast<float>(Value);
 			Cmd.RemainingFrames = Frames - 1;
@@ -1388,23 +1860,28 @@ namespace UE::AgentEditor
 			Params->TryGetBoolField(TEXT("flush_rendering"), bFlushRendering);
 			double BeforeMB = 0.0;
 			double AfterMB = 0.0;
-			Host.TrimMemory(bFlushRendering, BeforeMB, AfterMB);
+			Host.TrimMemory(bFlushRendering, BeforeMB, AfterMB, /*bCollectGarbage=*/true);
 
 			TSharedRef<FJsonObject> Res = MakeShared<FJsonObject>();
 			Res->SetBoolField(TEXT("ok"), true);
 			Res->SetNumberField(TEXT("before_mb"), BeforeMB);
 			Res->SetNumberField(TEXT("after_mb"), AfterMB);
 			Res->SetNumberField(TEXT("freed_mb"), BeforeMB - AfterMB);
-			SendResult(Id, Res);
+			SendResult(Id, bHasId, Res);
 			return;
 		}
 
 		if (Method == TEXT("exec"))
 		{
+			if (bExecDisabled)
+			{
+				SendError(Id, bHasId, -32050, TEXT("Console command execution ('exec') is disabled in this AgentEditor session (-AgentEditorDisableExec)"));
+				return;
+			}
 			FString Command;
 			if (!Params->TryGetStringField(TEXT("command"), Command) || Command.IsEmpty())
 			{
-				SendError(Id, -32602, TEXT("Missing string field 'command'"));
+				SendError(Id, bHasId, -32602, TEXT("Missing string field 'command'"));
 				return;
 			}
 
@@ -1416,7 +1893,7 @@ namespace UE::AgentEditor
 			TSharedRef<FJsonObject> Res = MakeShared<FJsonObject>();
 			Res->SetBoolField(TEXT("handled"), bHandled);
 			Res->SetStringField(TEXT("output"), OutputCapture.Captured);
-			SendResult(Id, Res);
+			SendResult(Id, bHasId, Res);
 			return;
 		}
 
@@ -1425,29 +1902,67 @@ namespace UE::AgentEditor
 			FString OutputPath;
 			if (!Params->TryGetStringField(TEXT("path"), OutputPath) || OutputPath.IsEmpty())
 			{
-				OutputPath = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("AgentEditor"), TEXT("capture.png"));
+				const FString DefaultDir = !ConfinedCaptureDir.IsEmpty()
+					? ConfinedCaptureDir
+					: FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("AgentEditor"));
+				OutputPath = FPaths::Combine(DefaultDir, TEXT("capture.png"));
 			}
+			OutputPath = FPaths::ConvertRelativePathToFull(OutputPath);
+			FPaths::CollapseRelativeDirectories(OutputPath);
+
+			if (!FPaths::GetExtension(OutputPath).Equals(TEXT("png"), ESearchCase::IgnoreCase))
+			{
+				SendError(Id, bHasId, -32602, TEXT("capture 'path' must use a .png extension"));
+				return;
+			}
+			if (!ConfinedCaptureDir.IsEmpty())
+			{
+				FString NormOut = OutputPath;
+				FPaths::NormalizeFilename(NormOut);
+				if (!FPaths::IsUnderDirectory(NormOut, ConfinedCaptureDir))
+				{
+					SendError(Id, bHasId, -32050, TEXT("capture 'path' is outside the permitted capture directory"));
+					return;
+				}
+			}
+
 			int32 SettleFrames = Host.IsInPIE() ? 1 : 2;
 			Params->TryGetNumberField(TEXT("settle_frames"), SettleFrames);
 			SettleFrames = FMath::Clamp(SettleFrames, 0, 120);
 
+			// Optional one-shot buffer visualization override (e.g. BaseColor, Roughness, WorldNormal, SceneDepth).
+			FString BufferStr;
+			FName BufferName = NAME_None;
+			if (Params->TryGetStringField(TEXT("buffer"), BufferStr) && !BufferStr.IsEmpty())
+			{
+				if (Host.IsInPIE())
+				{
+					SendError(Id, bHasId, -32002, TEXT("Buffer visualization capture ('buffer') is only supported in Edit Mode; call stop_pie first"));
+					return;
+				}
+				if (!CliHelpers::TryResolveBufferVisualizationName(BufferStr, BufferName))
+				{
+					SendError(Id, bHasId, -32602, FString::Printf(TEXT("Unknown or invalid buffer visualization mode: %s"), *BufferStr.Left(64)));
+					return;
+				}
+			}
+
 			FPendingCommand Cmd;
 			Cmd.Type = EPendingOpType::Capture;
 			Cmd.Id = Id;
+			Cmd.bHasId = bHasId;
 			Cmd.OutputPath = OutputPath;
 			Cmd.RemainingFrames = SettleFrames;
 			Cmd.StartTimeSeconds = FPlatformTime::Seconds();
 
-			// Optional one-shot buffer visualization override (e.g. BaseColor, Roughness, WorldNormal, SceneDepth).
-			FString BufferStr;
-			if (!Host.IsInPIE() && Params->TryGetStringField(TEXT("buffer"), BufferStr) && !BufferStr.IsEmpty())
+			if (BufferName != NAME_None)
 			{
 				if (TSharedPtr<FAgentEditorViewportClient> Client = Host.GetViewportClient())
 				{
 					Cmd.bRestoreViewMode = true;
 					Cmd.SavedViewMode = Client->GetViewMode();
 					Cmd.SavedBufferVisualizationMode = Client->CurrentBufferVisualizationMode;
-					Client->ChangeBufferVisualizationMode(FName(*BufferStr));
+					Client->ChangeBufferVisualizationMode(BufferName);
 					Client->SetViewMode(VMI_VisualizeBuffer);
 					Cmd.RemainingFrames = FMath::Max(2, SettleFrames);
 				}
@@ -1466,31 +1981,61 @@ namespace UE::AgentEditor
 		{
 			if (!GEditor)
 			{
-				SendError(Id, -32001, TEXT("GEditor not available"));
-				return;
-			}
-			if (Host.IsInPIE())
-			{
-				TSharedRef<FJsonObject> Res = MakeShared<FJsonObject>();
-				Res->SetBoolField(TEXT("playing"), true);
-				Res->SetBoolField(TEXT("already_running"), true);
-				Res->SetStringField(TEXT("world"), GEditor->PlayWorld ? GEditor->PlayWorld->GetName() : TEXT(""));
-				SendResult(Id, Res);
+				SendError(Id, bHasId, -32001, TEXT("GEditor not available"));
 				return;
 			}
 
 			bool bSimulate = false;
 			Params->TryGetBoolField(TEXT("simulate"), bSimulate);
+
+			if (Host.IsInPIE())
+			{
+				const bool bCurrentlySimulating = Host.IsInSIE();
+				if (bCurrentlySimulating != bSimulate)
+				{
+					SendError(Id, bHasId, -32002, FString::Printf(
+						TEXT("Session is already running in %s mode; call stop_pie before starting %s"),
+						bCurrentlySimulating ? TEXT("SIE") : TEXT("PIE"),
+						bSimulate ? TEXT("SIE") : TEXT("PIE")));
+					return;
+				}
+				TSharedRef<FJsonObject> Res = MakeShared<FJsonObject>();
+				Res->SetBoolField(TEXT("playing"), true);
+				Res->SetBoolField(TEXT("simulate"), bCurrentlySimulating);
+				Res->SetBoolField(TEXT("already_running"), true);
+				Res->SetStringField(TEXT("world"), GEditor->PlayWorld ? GEditor->PlayWorld->GetName() : TEXT(""));
+				SendResult(Id, bHasId, Res);
+				return;
+			}
+
+			TSharedPtr<IAssetViewport> AssetVp = Host.GetAssetViewport();
+			if (!AssetVp.IsValid())
+			{
+				SendError(Id, bHasId, -32001, TEXT("AgentEditor destination viewport not available"));
+				return;
+			}
+
 			int32 SettleFrames = 3;
 			Params->TryGetNumberField(TEXT("settle_frames"), SettleFrames);
 			SettleFrames = FMath::Clamp(SettleFrames, 1, 120);
 
+			// Force single-client standalone in-process PIE settings so saved multiplayer editor prefs
+			// cannot spawn extra windows outside the single-viewport contract.
+			ULevelEditorPlaySettings* SingleClientSettings = DuplicateObject<ULevelEditorPlaySettings>(
+				GetDefault<ULevelEditorPlaySettings>(), GetTransientPackage());
+			if (SingleClientSettings)
+			{
+				SingleClientSettings->SetPlayNumberOfClients(1);
+				SingleClientSettings->SetPlayNetMode(PIE_Standalone);
+			}
+
 			FRequestPlaySessionParams SessionParams;
 			SessionParams.WorldType = bSimulate ? EPlaySessionWorldType::SimulateInEditor : EPlaySessionWorldType::PlayInEditor;
 			SessionParams.SessionDestination = EPlaySessionDestinationType::InProcess;
-			if (TSharedPtr<IAssetViewport> AssetVp = Host.GetAssetViewport())
+			SessionParams.DestinationSlateViewport = AssetVp;
+			if (SingleClientSettings)
 			{
-				SessionParams.DestinationSlateViewport = AssetVp;
+				SessionParams.EditorPlaySettings = SingleClientSettings;
 			}
 
 			GEditor->RequestPlaySession(SessionParams);
@@ -1498,6 +2043,7 @@ namespace UE::AgentEditor
 			FPendingCommand Cmd;
 			Cmd.Type = EPendingOpType::StartPIE;
 			Cmd.Id = Id;
+			Cmd.bHasId = bHasId;
 			Cmd.bSimulate = bSimulate;
 			Cmd.bWaitForPlayWorld = true;
 			Cmd.RemainingFrames = SettleFrames;
@@ -1511,7 +2057,7 @@ namespace UE::AgentEditor
 		{
 			if (!GEditor)
 			{
-				SendError(Id, -32001, TEXT("GEditor not available"));
+				SendError(Id, bHasId, -32001, TEXT("GEditor not available"));
 				return;
 			}
 			if (!Host.IsInPIE())
@@ -1519,7 +2065,7 @@ namespace UE::AgentEditor
 				TSharedRef<FJsonObject> Res = MakeShared<FJsonObject>();
 				Res->SetBoolField(TEXT("playing"), false);
 				Res->SetStringField(TEXT("mode"), TEXT("edit"));
-				SendResult(Id, Res);
+				SendResult(Id, bHasId, Res);
 				return;
 			}
 
@@ -1528,6 +2074,7 @@ namespace UE::AgentEditor
 			FPendingCommand Cmd;
 			Cmd.Type = EPendingOpType::StopPIE;
 			Cmd.Id = Id;
+			Cmd.bHasId = bHasId;
 			Cmd.RemainingFrames = 2;
 			Cmd.StartTimeSeconds = FPlatformTime::Seconds();
 			Cmd.TimeoutSeconds = 30.0;
@@ -1549,6 +2096,7 @@ namespace UE::AgentEditor
 			FPendingCommand Cmd;
 			Cmd.Type = EPendingOpType::WaitFrames;
 			Cmd.Id = Id;
+			Cmd.bHasId = bHasId;
 			Cmd.RemainingFrames = Frames;
 			Cmd.StartTimeSeconds = FPlatformTime::Seconds();
 			ActivePendingCommand = MoveTemp(Cmd);
@@ -1559,7 +2107,7 @@ namespace UE::AgentEditor
 		{
 			TSharedRef<FJsonObject> Res = MakeShared<FJsonObject>();
 			Res->SetBoolField(TEXT("quitting"), true);
-			SendResult(Id, Res);
+			SendResult(Id, bHasId, Res);
 			if (GEditor && Host.IsInPIE())
 			{
 				GEditor->RequestEndPlayMap();
@@ -1568,7 +2116,7 @@ namespace UE::AgentEditor
 			return;
 		}
 
-		SendError(Id, -32601, FString::Printf(TEXT("Unknown method: %s"), *Method));
+		SendError(Id, bHasId, -32601, FString::Printf(TEXT("Unknown method: %s"), *Method.Left(64)));
 	}
 
 	void FAgentEditorCli::TickPendingCommand()
@@ -1590,10 +2138,14 @@ namespace UE::AgentEditor
 				{
 					Host.RequestRedraw(false, 1);
 				}
-				return;
+				if (Cmd.RemainingFrames > 0)
+				{
+					return;
+				}
 			}
 			{
 				TSharedPtr<FJsonValue> CmdId = Cmd.Id;
+				const bool bCmdHasId = Cmd.bHasId;
 				const FString OutputPath = Cmd.OutputPath;
 				const bool bRestoreView = Cmd.bRestoreViewMode;
 				const EViewModeIndex SavedMode = Cmd.SavedViewMode;
@@ -1603,7 +2155,7 @@ namespace UE::AgentEditor
 				TSharedPtr<SAgentEditorViewport> Viewport = Host.GetAgentViewport();
 				if (!Viewport.IsValid())
 				{
-					SendError(CmdId, -32001, TEXT("AgentEditor viewport widget not available"));
+					SendError(CmdId, bCmdHasId, -32001, TEXT("AgentEditor viewport widget not available"));
 					return;
 				}
 
@@ -1621,7 +2173,7 @@ namespace UE::AgentEditor
 
 				if (!Capture.bSuccess)
 				{
-					SendError(CmdId, -32010, Capture.ErrorMessage);
+					SendError(CmdId, bCmdHasId, -32010, Capture.ErrorMessage);
 					return;
 				}
 
@@ -1632,7 +2184,7 @@ namespace UE::AgentEditor
 				Res->SetNumberField(TEXT("bytes"), static_cast<double>(Capture.FileSizeBytes));
 				Res->SetNumberField(TEXT("non_black_ratio"), Capture.NonBlackRatio);
 				Res->SetStringField(TEXT("mode"), Host.IsInSIE() ? TEXT("sie") : (Host.IsInPIE() ? TEXT("pie") : TEXT("edit")));
-				SendResult(CmdId, Res);
+				SendResult(CmdId, bCmdHasId, Res);
 			}
 			return;
 
@@ -1646,25 +2198,44 @@ namespace UE::AgentEditor
 				else if (FPlatformTime::Seconds() - Cmd.StartTimeSeconds > Cmd.TimeoutSeconds)
 				{
 					TSharedPtr<FJsonValue> CmdId = Cmd.Id;
+					const bool bCmdHasId = Cmd.bHasId;
 					ActivePendingCommand.Reset();
-					SendError(CmdId, -32020, TEXT("Timed out waiting for PIE session to start"));
+					if (GEditor)
+					{
+						GEditor->CancelRequestPlaySession();
+					}
+					SendError(CmdId, bCmdHasId, -32020, TEXT("Timed out waiting for PIE session to start"));
 					return;
 				}
 				return;
 			}
-			if (Cmd.RemainingFrames > 0)
+			if (--Cmd.RemainingFrames > 0)
 			{
-				--Cmd.RemainingFrames;
 				return;
 			}
 			{
 				TSharedPtr<FJsonValue> CmdId = Cmd.Id;
-				const bool bSim = Cmd.bSimulate;
+				const bool bCmdHasId = Cmd.bHasId;
+				const bool bRequestedSim = Cmd.bSimulate;
 				ActivePendingCommand.Reset();
 
+				if (!Host.IsInPIE())
+				{
+					SendError(CmdId, bCmdHasId, -32020, TEXT("PIE session terminated during startup settle frames"));
+					return;
+				}
+				const bool bActualSim = Host.IsInSIE();
+				if (bActualSim != bRequestedSim)
+				{
+					SendError(CmdId, bCmdHasId, -32020, FString::Printf(TEXT("Started %s instead of requested %s"),
+						bActualSim ? TEXT("SIE") : TEXT("PIE"),
+						bRequestedSim ? TEXT("SIE") : TEXT("PIE")));
+					return;
+				}
+
 				TSharedRef<FJsonObject> Res = MakeShared<FJsonObject>();
-				Res->SetBoolField(TEXT("playing"), Host.IsInPIE());
-				Res->SetBoolField(TEXT("simulate"), bSim || Host.IsInSIE());
+				Res->SetBoolField(TEXT("playing"), true);
+				Res->SetBoolField(TEXT("simulate"), bActualSim);
 				Res->SetStringField(TEXT("world"), (GEditor && GEditor->PlayWorld) ? GEditor->PlayWorld->GetName() : TEXT(""));
 				FIntPoint Size = Host.GetDesiredResolution();
 				if (FViewport* ActiveVp = Host.GetActiveViewport())
@@ -1675,7 +2246,7 @@ namespace UE::AgentEditor
 				SizeArr.Add(MakeShared<FJsonValueNumber>(Size.X));
 				SizeArr.Add(MakeShared<FJsonValueNumber>(Size.Y));
 				Res->SetArrayField(TEXT("viewport_size"), SizeArr);
-				SendResult(CmdId, Res);
+				SendResult(CmdId, bCmdHasId, Res);
 			}
 			return;
 
@@ -1685,32 +2256,32 @@ namespace UE::AgentEditor
 				if (FPlatformTime::Seconds() - Cmd.StartTimeSeconds > Cmd.TimeoutSeconds)
 				{
 					TSharedPtr<FJsonValue> CmdId = Cmd.Id;
+					const bool bCmdHasId = Cmd.bHasId;
 					ActivePendingCommand.Reset();
-					SendError(CmdId, -32021, TEXT("Timed out waiting for PIE session to stop"));
+					SendError(CmdId, bCmdHasId, -32021, TEXT("Timed out waiting for PIE session to stop"));
 				}
 				return;
 			}
-			if (Cmd.RemainingFrames > 0)
+			if (--Cmd.RemainingFrames > 0)
 			{
-				--Cmd.RemainingFrames;
 				Host.RequestRedraw(false, 1);
 				return;
 			}
 			{
 				TSharedPtr<FJsonValue> CmdId = Cmd.Id;
+				const bool bCmdHasId = Cmd.bHasId;
 				ActivePendingCommand.Reset();
 
 				TSharedRef<FJsonObject> Res = MakeShared<FJsonObject>();
 				Res->SetBoolField(TEXT("playing"), false);
 				Res->SetStringField(TEXT("mode"), TEXT("edit"));
-				SendResult(CmdId, Res);
+				SendResult(CmdId, bCmdHasId, Res);
 			}
 			return;
 
 		case EPendingOpType::WaitFrames:
-			if (Cmd.RemainingFrames > 0)
+			if (--Cmd.RemainingFrames > 0)
 			{
-				--Cmd.RemainingFrames;
 				if (!Host.IsInPIE())
 				{
 					Host.RequestRedraw(false, 1);
@@ -1719,29 +2290,32 @@ namespace UE::AgentEditor
 			}
 			{
 				TSharedPtr<FJsonValue> CmdId = Cmd.Id;
+				const bool bCmdHasId = Cmd.bHasId;
 				ActivePendingCommand.Reset();
 				TSharedRef<FJsonObject> Res = MakeShared<FJsonObject>();
 				Res->SetBoolField(TEXT("ok"), true);
-				SendResult(CmdId, Res);
+				SendResult(CmdId, bCmdHasId, Res);
 			}
 			return;
 
 		case EPendingOpType::ReleaseKey:
-			if (Cmd.RemainingFrames > 0)
+			if (--Cmd.RemainingFrames > 0)
 			{
-				--Cmd.RemainingFrames;
 				return;
 			}
 			{
 				TSharedPtr<FJsonValue> CmdId = Cmd.Id;
+				const bool bCmdHasId = Cmd.bHasId;
 				const FKey ReleaseKey = Cmd.InputKey;
 				ActivePendingCommand.Reset();
-				const bool bOk = Host.InjectKeyEvent(ReleaseKey, IE_Released);
+				bool bHandled = false;
+				const bool bOk = Host.InjectKeyEvent(ReleaseKey, IE_Released, &bHandled);
 				TSharedRef<FJsonObject> Res = MakeShared<FJsonObject>();
 				Res->SetBoolField(TEXT("ok"), bOk);
+				Res->SetBoolField(TEXT("handled"), bHandled);
 				Res->SetStringField(TEXT("key"), ReleaseKey.GetFName().ToString());
 				Res->SetStringField(TEXT("action"), TEXT("press"));
-				SendResult(CmdId, Res);
+				SendResult(CmdId, bCmdHasId, Res);
 			}
 			return;
 
@@ -1750,17 +2324,21 @@ namespace UE::AgentEditor
 			{
 				--Cmd.RemainingFrames;
 				Host.InjectAxisEvent(Cmd.InputKey, Cmd.AxisValue, 1.0f / 60.0f);
-				return;
+				if (Cmd.RemainingFrames > 0)
+				{
+					return;
+				}
 			}
 			{
 				TSharedPtr<FJsonValue> CmdId = Cmd.Id;
+				const bool bCmdHasId = Cmd.bHasId;
 				const FKey AxisKey = Cmd.InputKey;
 				ActivePendingCommand.Reset();
 				Host.InjectAxisEvent(AxisKey, 0.0f, 1.0f / 60.0f);
 				TSharedRef<FJsonObject> Res = MakeShared<FJsonObject>();
 				Res->SetBoolField(TEXT("ok"), true);
 				Res->SetStringField(TEXT("key"), AxisKey.GetFName().ToString());
-				SendResult(CmdId, Res);
+				SendResult(CmdId, bCmdHasId, Res);
 			}
 			return;
 		}
@@ -1775,8 +2353,13 @@ namespace UE::AgentEditor
 		WriteJsonLine(Notification);
 	}
 
-	void FAgentEditorCli::SendResult(const TSharedPtr<FJsonValue>& Id, const TSharedRef<FJsonObject>& ResultObj)
+	void FAgentEditorCli::SendResult(const TSharedPtr<FJsonValue>& Id, bool bHasId, const TSharedRef<FJsonObject>& ResultObj)
 	{
+		// Per JSON-RPC 2.0, notifications (requests omitting "id") do not receive a response.
+		if (!bHasId)
+		{
+			return;
+		}
 		TSharedRef<FJsonObject> Resp = MakeShared<FJsonObject>();
 		Resp->SetStringField(TEXT("jsonrpc"), TEXT("2.0"));
 		if (Id.IsValid())
@@ -1791,8 +2374,16 @@ namespace UE::AgentEditor
 		WriteJsonLine(Resp);
 	}
 
-	void FAgentEditorCli::SendError(const TSharedPtr<FJsonValue>& Id, int32 Code, const FString& Message)
+	void FAgentEditorCli::SendError(const TSharedPtr<FJsonValue>& Id, bool bHasId, int32 Code, const FString& Message)
 	{
+		if (bScriptMode)
+		{
+			bScriptHadError = true;
+		}
+		if (!bHasId)
+		{
+			return;
+		}
 		TSharedRef<FJsonObject> ErrObj = MakeShared<FJsonObject>();
 		ErrObj->SetNumberField(TEXT("code"), Code);
 		ErrObj->SetStringField(TEXT("message"), Message);

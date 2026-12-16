@@ -220,8 +220,31 @@ static FString GetAutoSDKPlatformDir(const TCHAR* Platform)
 //   We can't tell here if the platform prefers auto vs manual, which may affect the previous line
 //   ManualSDKEnvVars.txt? I believe this is not used and we can ignore it
 //   Maybe force run UBT if UBT.dll has been updated since last run of editor, just in case
+static bool IsAgentEditorTargetPlatformRestricted()
+{
+#if WITH_EDITOR
+	if (!UE::AgentMode::IsAgentEditorEnabled() || IsRunningCommandlet() || IsRunningGame())
+	{
+		return false;
+	}
+	const TCHAR* CmdLine = FCommandLine::Get();
+	if (FParse::Param(CmdLine, TEXT("AgentEditorAllTargetPlatforms")) || FString(CmdLine).Contains(TEXT("-platformrhi=")))
+	{
+		return false;
+	}
+	return true;
+#else
+	return false;
+#endif
+}
+
 static bool NeedsToRunSetupPlatformsUBT()
 {
+	if (IsAgentEditorTargetPlatformRestricted())
+	{
+		return false;
+	}
+
 	int32 SkipUBTSDKSetupEnvVarValue = FCString::Atoi(*FPlatformMisc::GetEnvironmentVariable(SkipUBTSDKSetupEnvVar));
 	if (SkipUBTSDKSetupEnvVarValue == 1)
 	{
@@ -367,7 +390,7 @@ static bool NeedsToRunSetupPlatformsUBT()
 
 void LaunchUBTValidatePlatformsProc(FName PlatformName = NAME_None)
 {
-	if (UE::AgentMode::IsAgentEditorEnabled() && !FParse::Param(FCommandLine::Get(), TEXT("AgentEditorAllTargetPlatforms")))
+	if (IsAgentEditorTargetPlatformRestricted())
 	{
 		return;
 	}
@@ -1205,16 +1228,53 @@ protected:
 #endif
 
 #if WITH_EDITOR
+		const bool bRestrictAgentEditorPlatforms = IsAgentEditorTargetPlatformRestricted();
 		// Get the platform we are previewing if GMaxRHIShaderPlatform is a preview SP
 		FName PlatformNamePreview = NAME_None;
-		if (IsRunningGame())
+		if (IsRunningGame() || bRestrictAgentEditorPlatforms)
 		{
 			if (FDataDrivenShaderPlatformInfo::GetIsPreviewPlatform(GMaxRHIShaderPlatform))
 			{
 				PlatformNamePreview = FDataDrivenShaderPlatformInfo::GetPlatformName(GMaxRHIShaderPlatform);
 			}
 		}
-		
+
+		// In -AgentEditor mode, allow host platform + configured preview shader platforms (so iOS/Android
+		// mobile preview works out of the box) + any explicitly requested -AgentEditorTargetPlatforms=A,B,
+		// unless -AgentEditorHostTargetPlatformOnly restricts strictly to the running host platform.
+		TSet<FName> AgentEditorAllowedPlatforms;
+		if (bRestrictAgentEditorPlatforms)
+		{
+			AgentEditorAllowedPlatforms.Add(FPlatformProperties::IniPlatformName());
+			if (PlatformNamePreview != NAME_None)
+			{
+				AgentEditorAllowedPlatforms.Add(PlatformNamePreview);
+			}
+			if (!FParse::Param(FCommandLine::Get(), TEXT("AgentEditorHostTargetPlatformOnly")))
+			{
+				for (const FPreviewPlatformMenuItem& MenuItem : FDataDrivenPlatformInfoRegistry::GetAllPreviewPlatformMenuItems())
+				{
+					if (MenuItem.PlatformName != NAME_None)
+					{
+						AgentEditorAllowedPlatforms.Add(MenuItem.PlatformName);
+					}
+				}
+			}
+			FString ExtraPlatformsCsv;
+			if (FParse::Value(FCommandLine::Get(), TEXT("AgentEditorTargetPlatforms="), ExtraPlatformsCsv, /*bShouldStopOnSeparator=*/false))
+			{
+				TArray<FString> ExtraPlatformList;
+				ExtraPlatformsCsv.ParseIntoArray(ExtraPlatformList, TEXT(","), true);
+				for (FString& Name : ExtraPlatformList)
+				{
+					Name.TrimStartAndEndInline();
+					if (!Name.IsEmpty())
+					{
+						AgentEditorAllowedPlatforms.Add(FName(*Name));
+					}
+				}
+			}
+		}
 #endif
 
 		// find a set of valid target platform names (the platform DataDrivenPlatformInfo.ini file was found indicates support for the platform 
@@ -1231,12 +1291,7 @@ protected:
 			SlowTask.EnterProgressFrame(1);
 
 #if WITH_EDITOR
-			// In -game or -AgentEditor mode (unless -AgentEditorAllTargetPlatforms or -platformrhi= is set),
-			// only instantiate the running host platform (plus any preview shader platform).
-			const bool bRestrictToHostPlatform =
-				IsRunningGame() ||
-				(UE::AgentMode::IsAgentEditorEnabled() && !FParse::Param(FCommandLine::Get(), TEXT("AgentEditorAllTargetPlatforms")));
-			if (bRestrictToHostPlatform)
+			if (IsRunningGame())
 			{
 				static bool bUsingPlatformRHI = FString(FCommandLine::Get()).Contains(TEXT("-platformrhi="));
 				if (!bUsingPlatformRHI && PlatformName != FPlatformProperties::IniPlatformName() &&
@@ -1244,6 +1299,10 @@ protected:
 				{
 					continue;
 				}
+			}
+			else if (bRestrictAgentEditorPlatforms && !AgentEditorAllowedPlatforms.Contains(PlatformName))
+			{
+				continue;
 			}
 #endif
 

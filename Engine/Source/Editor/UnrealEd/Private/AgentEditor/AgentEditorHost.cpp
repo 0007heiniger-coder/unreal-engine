@@ -4,7 +4,8 @@
 #include "AgentEditor/AgentEditorHost.h"
 #include "AgentEditor/AgentEditorCli.h"
 
-#include "ContentStreaming.h"
+#include "AssetCompilingManager.h"
+#include "AssetRegistry/IAssetRegistry.h"
 #include "Editor.h"
 #include "Editor/EditorEngine.h"
 #include "Editor/UnrealEdEngine.h"
@@ -21,6 +22,7 @@
 #include "HAL/UnrealMemory.h"
 #include "IImageWrapper.h"
 #include "IImageWrapperModule.h"
+#include "Input/Events.h"
 #include "InputKeyEventArgs.h"
 #include "Interfaces/IEditorMainFrameProvider.h"
 #include "Misc/AgentMode.h"
@@ -32,10 +34,12 @@
 #include "Modules/ModuleManager.h"
 #include "RenderingThread.h"
 #include "Settings/LevelEditorPlaySettings.h"
+#include "ShaderCompiler.h"
 #include "Slate/SGameLayerManager.h"
 #include "Slate/SceneViewport.h"
 #include "UnrealClient.h"
 #include "UnrealEdGlobals.h"
+#include "UObject/UObjectGlobals.h"
 
 DEFINE_LOG_CATEGORY_STATIC(LogAgentEditor, Log, All);
 
@@ -70,7 +74,13 @@ namespace UE::AgentEditor
 		static TAutoConsoleVariable<int32> CVarAgentEditorLowMem(
 			TEXT("AgentEditor.LowMem"),
 			0,
-			TEXT("When 1 (or -AgentEditorLowMem), applies tighter VRAM/texture/render-target pool caps for high-density server hosting or low-RAM laptops."),
+			TEXT("When 1 (or -AgentEditorLowMem), applies tighter VRAM/texture/render-target pool caps while preserving full visual parity."),
+			ECVF_Default);
+
+		static TAutoConsoleVariable<int32> CVarAgentEditorLowQuality(
+			TEXT("AgentEditor.LowQuality"),
+			0,
+			TEXT("When 1 (or -AgentEditorLowQuality), additionally lowers shadow CSM resolution and disables Lumen reflections to further cut GPU cost (trades visual parity)."),
 			ECVF_Default);
 
 		static TAutoConsoleVariable<int32> CVarAgentEditorTexturePoolSizeMB(
@@ -82,11 +92,11 @@ namespace UE::AgentEditor
 		static TAutoConsoleVariable<int32> CVarAgentEditorTrimMemoryOnTransition(
 			TEXT("AgentEditor.TrimMemoryOnTransition"),
 			1,
-			TEXT("When 1, runs GC and allocator trim after stop_pie and load_map in -AgentEditor mode."),
+			TEXT("When 1, runs allocator trim after stop_pie and load_map in -AgentEditor mode."),
 			ECVF_Default);
 
 		static const FText DisableRealtimeOnPIEText = NSLOCTEXT("AgentEditor", "DisableRealtimeOnPIE", "Disable AgentEditor Viewport Realtime for PIE");
-		static const FText AgentEditorRealtimeOverrideText = NSLOCTEXT("AgentEditor", "AgentEditorRealtimeOverride", "AgentEditor Explicit Realtime");
+		static const FText StreamingRealtimeOverrideText = NSLOCTEXT("AgentEditor", "StreamingRealtimeOverride", "AgentEditor PixelStreaming2 Active Peer");
 	}
 
 	// =========================================================================
@@ -167,6 +177,12 @@ namespace UE::AgentEditor
 		// Register as the active level editing viewport so built-in toolsets
 		// (SceneCaptureToolset, EditorToolset, RedrawAllViewports) find us immediately.
 		GCurrentLevelEditingViewportClient = this;
+
+		// Bind selection-change notifications & gizmo interaction customizations (mirrors SLevelViewport).
+		if (GUnrealEd && GUnrealEd->GetSelectedActors() && GUnrealEd->GetSelectedActors()->GetElementSelectionSet())
+		{
+			InitializeViewportInteraction();
+		}
 
 		// Render initial settle frames once Slate lays out the viewport.
 		RequestSettleFrames(FMath::Max(2, Private::CVarAgentEditorSettleFrames.GetValueOnGameThread()));
@@ -312,6 +328,7 @@ namespace UE::AgentEditor
 
 		SavedPrePIELocation = AgentViewportClient->GetViewLocation();
 		SavedPrePIERotation = AgentViewportClient->GetViewRotation();
+		SavedPrePIEFOV = AgentViewportClient->ViewFOV;
 		bHasSavedPrePIECamera = true;
 
 		AgentViewportClient->PrepareCameraForPIE();
@@ -380,24 +397,29 @@ namespace UE::AgentEditor
 
 		if (IsPlayInEditorViewportActive() && InactiveViewport.IsValid())
 		{
-			{
-				TSharedPtr<FSceneViewport> EndingGameViewport = ActiveViewport;
-				ActiveViewport = InactiveViewport;
-				ActiveViewport->OnPlayWorldViewportSwapped(*EndingGameViewport);
-			}
+			TSharedPtr<FSceneViewport> EndingGameViewport = ActiveViewport;
+			ActiveViewport = InactiveViewport;
+			ActiveViewport->OnPlayWorldViewportSwapped(*EndingGameViewport);
+		}
 
-			if (AgentViewportClient.IsValid())
+		// Restore pre-PIE/SIE editor camera unconditionally (in SIE, ActiveViewport was already swapped back).
+		if (AgentViewportClient.IsValid())
+		{
+			AgentViewportClient->RestoreCameraFromPIE();
+			AgentViewportClient->RemoveCameraRoll();
+			if (bHasSavedPrePIECamera)
 			{
-				AgentViewportClient->RestoreCameraFromPIE();
-				AgentViewportClient->RemoveCameraRoll();
-				if (bHasSavedPrePIECamera)
-				{
-					AgentViewportClient->SetViewLocation(SavedPrePIELocation);
-					AgentViewportClient->SetViewRotation(SavedPrePIERotation);
-					bHasSavedPrePIECamera = false;
-				}
+				AgentViewportClient->SetViewLocation(SavedPrePIELocation);
+				AgentViewportClient->SetViewRotation(SavedPrePIERotation);
+				AgentViewportClient->ViewFOV = SavedPrePIEFOV;
+				AgentViewportClient->FOVAngle = SavedPrePIEFOV;
+			}
+			if (AgentViewportClient->Viewport)
+			{
+				AgentViewportClient->Viewport->InvalidateHitProxy();
 			}
 		}
+		bHasSavedPrePIECamera = false;
 
 		InactiveViewport.Reset();
 
@@ -422,11 +444,10 @@ namespace UE::AgentEditor
 		// Force fresh frames back in Edit Mode.
 		RequestRenderFrames(FMath::Max(2, Private::CVarAgentEditorSettleFrames.GetValueOnGameThread()));
 
+		// Defer allocator trim until after EndPlayMap() completes its own teardown and GC.
 		if (Private::CVarAgentEditorTrimMemoryOnTransition.GetValueOnGameThread() != 0)
 		{
-			double BeforeMB = 0.0;
-			double AfterMB = 0.0;
-			FAgentEditorHost::Get().TrimMemory(/*bFlushRendering=*/false, BeforeMB, AfterMB);
+			FAgentEditorHost::Get().SchedulePostTransitionMemoryTrim();
 		}
 
 		UE_LOG(LogAgentEditor, Log, TEXT("Ended in-window PIE session; restored SAgentEditorViewport to Edit Mode."));
@@ -485,6 +506,10 @@ namespace UE::AgentEditor
 		if (AgentViewportClient.IsValid())
 		{
 			AgentViewportClient->SetIsSimulateInEditorViewport(true);
+			if (AgentViewportClient->Viewport)
+			{
+				AgentViewportClient->Viewport->InvalidateHitProxy();
+			}
 		}
 	}
 
@@ -493,6 +518,10 @@ namespace UE::AgentEditor
 		if (AgentViewportClient.IsValid())
 		{
 			AgentViewportClient->SetIsSimulateInEditorViewport(false);
+			if (AgentViewportClient->Viewport)
+			{
+				AgentViewportClient->Viewport->InvalidateHitProxy();
+			}
 		}
 	}
 
@@ -595,24 +624,26 @@ namespace UE::AgentEditor
 		{
 			return;
 		}
-		AgentViewportClient->RemoveRealtimeOverride(Private::AgentEditorRealtimeOverrideText, /*bCheckMissingOverride=*/false);
-		if (AgentViewportClient->IsRealtime() != bEnabled)
+		// Never stack realtime overrides while PIE is active; just update the underlying base preference.
+		AgentViewportClient->SetRealtime(bEnabled);
+		if (bEnabled && !IsPlayInEditorViewportActive())
 		{
-			if (CanToggleRealtime())
-			{
-				OnToggleRealtime();
-			}
-			else
-			{
-				AgentViewportClient->SetRealtime(bEnabled);
-				AgentViewportClient->AddRealtimeOverride(bEnabled, Private::AgentEditorRealtimeOverrideText);
-				if (bEnabled)
-				{
-					Invalidate();
-				}
-			}
+			Invalidate();
 		}
-		Private::CVarAgentEditorRealtime->Set(bEnabled ? 1 : 0, ECVF_SetByCode);
+	}
+
+	void SAgentEditorViewport::SetStreamingRealtimeForced(bool bForced)
+	{
+		if (!AgentViewportClient.IsValid())
+		{
+			return;
+		}
+		AgentViewportClient->RemoveRealtimeOverride(Private::StreamingRealtimeOverrideText, /*bCheckMissingOverride=*/false);
+		if (bForced && !IsPlayInEditorViewportActive())
+		{
+			AgentViewportClient->AddRealtimeOverride(true, Private::StreamingRealtimeOverrideText);
+			Invalidate();
+		}
 	}
 
 	bool SAgentEditorViewport::IsRealtimeEnabled() const
@@ -691,7 +722,8 @@ namespace UE::AgentEditor
 			return Result;
 		}
 
-		const FString FullPath = FPaths::ConvertRelativePathToFull(OutputPath);
+		FString FullPath = FPaths::ConvertRelativePathToFull(OutputPath);
+		FPaths::CollapseRelativeDirectories(FullPath);
 		IFileManager::Get().MakeDirectory(*FPaths::GetPath(FullPath), true);
 
 		if (!FFileHelper::SaveArrayToFile(CompressedPng, *FullPath))
@@ -743,11 +775,25 @@ namespace UE::AgentEditor
 			Private::CVarAgentEditorIdleTickRate->Set(CmdIdleHz, ECVF_SetByCommandline);
 		}
 
+		if (FParse::Param(FCommandLine::Get(), TEXT("AgentEditorRealtime")))
+		{
+			Private::CVarAgentEditorRealtime->Set(1, ECVF_SetByCommandline);
+		}
+		LastSeenRealtimeCVar = Private::CVarAgentEditorRealtime.GetValueOnGameThread();
+		bExplicitRealtime = (LastSeenRealtimeCVar != 0);
+		LastSeenGridCVar = Private::CVarAgentEditorGrid.GetValueOnGameThread();
+
 		if (FParse::Param(FCommandLine::Get(), TEXT("AgentEditorLowMem")))
 		{
 			Private::CVarAgentEditorLowMem->Set(1, ECVF_SetByCommandline);
 		}
 		bLowMemMode = (Private::CVarAgentEditorLowMem.GetValueOnGameThread() != 0);
+
+		if (FParse::Param(FCommandLine::Get(), TEXT("AgentEditorLowQuality")))
+		{
+			Private::CVarAgentEditorLowQuality->Set(1, ECVF_SetByCommandline);
+		}
+		bLowQualityMode = (Private::CVarAgentEditorLowQuality.GetValueOnGameThread() != 0);
 
 		int32 CmdTexPoolMB = 0;
 		if (FParse::Value(FCommandLine::Get(), TEXT("AgentEditorTexturePoolMB="), CmdTexPoolMB) && CmdTexPoolMB > 0)
@@ -803,13 +849,12 @@ namespace UE::AgentEditor
 			Viewport->RequestRenderFrames(FMath::Max(2, Private::CVarAgentEditorSettleFrames.GetValueOnGameThread()));
 		}
 
-		// Start CLI JSON-RPC bridge if requested.
+		// Start CLI JSON-RPC bridge if requested (parse both flags independently to avoid short-circuiting ScriptPath).
 		FString ScriptPath;
-		const bool bEnableCli =
-			FParse::Param(FCommandLine::Get(), TEXT("AgentEditorCLI")) ||
-			FParse::Value(FCommandLine::Get(), TEXT("AgentEditorScript="), ScriptPath);
+		const bool bHasScript = FParse::Value(FCommandLine::Get(), TEXT("AgentEditorScript="), ScriptPath);
+		const bool bHasCli = FParse::Param(FCommandLine::Get(), TEXT("AgentEditorCLI"));
 
-		if (bEnableCli)
+		if (bHasCli || bHasScript)
 		{
 			CliBridge = MakeUnique<FAgentEditorCli>(*this);
 			CliBridge->Start(ScriptPath);
@@ -927,10 +972,6 @@ namespace UE::AgentEditor
 	void FAgentEditorHost::SetRealtime(bool bEnabled)
 	{
 		bExplicitRealtime = bEnabled;
-		if (!bEnabled)
-		{
-			bStreamingForcedRealtime = false;
-		}
 		if (TSharedPtr<SAgentEditorViewport> Viewport = ViewportWidget.Pin())
 		{
 			Viewport->SetRealtimeEnabled(bEnabled);
@@ -956,9 +997,35 @@ namespace UE::AgentEditor
 		return GEditor != nullptr && GEditor->bIsSimulatingInEditor;
 	}
 
+	bool FAgentEditorHost::ShouldTrimMemoryOnTransition() const
+	{
+		return Private::CVarAgentEditorTrimMemoryOnTransition.GetValueOnGameThread() != 0;
+	}
+
+	bool FAgentEditorHost::IsCompilingAssetsOrShaders() const
+	{
+		if (GShaderCompilingManager && GShaderCompilingManager->IsCompiling())
+		{
+			return true;
+		}
+		if (IsAsyncLoading() || FAssetCompilingManager::Get().GetNumRemainingAssets() > 0)
+		{
+			return true;
+		}
+		if (IAssetRegistry* AssetRegistry = IAssetRegistry::Get())
+		{
+			if (AssetRegistry->IsLoadingAssets())
+			{
+				return true;
+			}
+		}
+		return false;
+	}
+
 	void FAgentEditorHost::ApplyLowMemoryBudgets()
 	{
 		bLowMemMode = (Private::CVarAgentEditorLowMem.GetValueOnGameThread() != 0);
+		bLowQualityMode = (Private::CVarAgentEditorLowQuality.GetValueOnGameThread() != 0);
 		int32 TargetTexPoolMB = Private::CVarAgentEditorTexturePoolSizeMB.GetValueOnGameThread();
 		if (bLowMemMode && TargetTexPoolMB <= 0)
 		{
@@ -981,31 +1048,42 @@ namespace UE::AgentEditor
 
 		if (bLowMemMode)
 		{
+			// Memory-only budgets preserving full visual parity: shrink scene RTs to exact requested size
+			// (resize method 0 = Exact + ForceOverride = 1; method 2 is Grow/peak memory).
 			SetCVarInt(TEXT("r.RenderTargetPoolMin"), 128);
-			SetCVarInt(TEXT("r.SceneRenderTargetResizeMethod"), 2);
+			SetCVarInt(TEXT("r.SceneRenderTargetResizeMethodForceOverride"), 1);
+			SetCVarInt(TEXT("r.SceneRenderTargetResizeMethod"), 0);
+		}
+
+		if (bLowQualityMode)
+		{
+			// Separate explicit quality trade-off opt-in (-AgentEditorLowQuality / AgentEditor.LowQuality=1).
 			SetCVarInt(TEXT("r.Shadow.MaxCSMResolution"), 1024);
 			SetCVarInt(TEXT("r.Lumen.Reflections.Allow"), 0);
 		}
 
-		if (bLowMemMode || TargetTexPoolMB > 0)
+		if (bLowMemMode || bLowQualityMode || TargetTexPoolMB > 0)
 		{
-			UE_LOG(LogAgentEditor, Display, TEXT("Applied AgentEditor memory budgets (LowMem=%s, TexturePoolSizeMB=%d)."),
+			UE_LOG(LogAgentEditor, Display, TEXT("Applied AgentEditor budgets (LowMem=%s, LowQuality=%s, TexturePoolSizeMB=%d)."),
 				bLowMemMode ? TEXT("true") : TEXT("false"),
+				bLowQualityMode ? TEXT("true") : TEXT("false"),
 				TargetTexPoolMB);
 		}
 	}
 
-	void FAgentEditorHost::TrimMemory(bool bFlushRendering, double& OutBeforeMB, double& OutAfterMB)
+	void FAgentEditorHost::TrimMemory(bool bFlushRendering, double& OutBeforeMB, double& OutAfterMB, bool bCollectGarbage)
 	{
 		const FPlatformMemoryStats BeforeStats = FPlatformMemory::GetStats();
 		OutBeforeMB = static_cast<double>(BeforeStats.UsedPhysical) / (1024.0 * 1024.0);
 
-		CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
+		if (bCollectGarbage)
+		{
+			CollectGarbage(GARBAGE_COLLECTION_KEEPFLAGS);
+		}
 
 		if (bFlushRendering)
 		{
 			FlushRenderingCommands();
-			IStreamingManager::Get().StreamAllResources(0.0f);
 		}
 
 		FMemory::Trim(/*bTrimThreadCaches=*/true);
@@ -1013,64 +1091,82 @@ namespace UE::AgentEditor
 		const FPlatformMemoryStats AfterStats = FPlatformMemory::GetStats();
 		OutAfterMB = static_cast<double>(AfterStats.UsedPhysical) / (1024.0 * 1024.0);
 
-		UE_LOG(LogAgentEditor, Log, TEXT("AgentEditor TrimMemory (flush=%s): %.1f MB -> %.1f MB."),
+		UE_LOG(LogAgentEditor, Log, TEXT("AgentEditor TrimMemory (gc=%s, flush=%s): %.1f MB -> %.1f MB."),
+			bCollectGarbage ? TEXT("true") : TEXT("false"),
 			bFlushRendering ? TEXT("true") : TEXT("false"),
 			OutBeforeMB, OutAfterMB);
 	}
 
-	bool FAgentEditorHost::InjectKeyEvent(const FKey& Key, EInputEvent EventType)
+	void FAgentEditorHost::SchedulePostTransitionMemoryTrim()
 	{
-		if (!Key.IsValid())
-		{
-			return false;
-		}
-		FViewport* ActiveVp = GetActiveViewport();
-		if (!ActiveVp)
-		{
-			return false;
-		}
-
-		const FInputKeyEventArgs Args(
-			ActiveVp,
-			FInputDeviceId::CreateFromInternalId(0),
-			Key,
-			EventType,
-			EventType == IE_Released ? 0.0f : 1.0f,
-			/*bInIsTouchEvent=*/false,
-			FPlatformTime::Cycles64());
-
-		if (GEditor && GEditor->PlayWorld)
-		{
-			if (UGameViewportClient* GameViewport = GEditor->PlayWorld->GetGameViewport())
-			{
-				GameViewport->InputKey(Args);
-				return true;
-			}
-		}
-
-		if (TSharedPtr<FAgentEditorViewportClient> Client = GetViewportClient())
-		{
-			Client->InputKey(Args);
-			Client->RequestSettleFrames(2);
-			return true;
-		}
-		return false;
+		bPendingPostPIEMemoryTrim = true;
 	}
 
-	bool FAgentEditorHost::InjectAxisEvent(const FKey& Key, float Delta, float DeltaTime, int32 NumSamples)
+	bool FAgentEditorHost::InjectKeyEvent(const FKey& Key, EInputEvent EventType, bool* OutHandled)
 	{
+		if (OutHandled)
+		{
+			*OutHandled = false;
+		}
 		if (!Key.IsValid())
 		{
 			return false;
 		}
-		FViewport* ActiveVp = GetActiveViewport();
-		if (!ActiveVp)
+		TSharedPtr<SAgentEditorViewport> Viewport = ViewportWidget.Pin();
+		TSharedPtr<FSceneViewport> ActiveSceneVp = Viewport.IsValid() ? Viewport->GetSharedActiveViewport() : nullptr;
+		if (!ActiveSceneVp.IsValid() || ActiveSceneVp->GetSizeXY() == FIntPoint::ZeroValue)
+		{
+			return false;
+		}
+
+		// Route through FSceneViewport::OnKeyDown / OnKeyUp so KeyStateMap, FScopedConditionalWorldSwitcher,
+		// and the active viewport client (PIE UGameViewportClient vs SIE/Edit FAgentEditorViewportClient)
+		// all receive consistent state (fixing Edit Mode drag & SIE routing).
+		const FKeyEvent KeyEvent(
+			Key,
+			FModifierKeysState(),
+			/*InUserIndex=*/0,
+			/*bInIsRepeat=*/EventType == IE_Repeat,
+			/*InCharacterCode=*/0,
+			/*InKeyCode=*/0);
+
+		const FReply Reply = (EventType == IE_Released)
+			? ActiveSceneVp->OnKeyUp(FGeometry(), KeyEvent)
+			: ActiveSceneVp->OnKeyDown(FGeometry(), KeyEvent);
+
+		if (OutHandled)
+		{
+			*OutHandled = Reply.IsEventHandled();
+		}
+		if (!Viewport->IsPlayInEditorViewportActive())
+		{
+			if (TSharedPtr<FAgentEditorViewportClient> Client = Viewport->GetAgentViewportClient())
+			{
+				Client->RequestSettleFrames(2);
+			}
+		}
+		return true;
+	}
+
+	bool FAgentEditorHost::InjectAxisEvent(const FKey& Key, float Delta, float DeltaTime, int32 NumSamples, bool* OutHandled)
+	{
+		if (OutHandled)
+		{
+			*OutHandled = false;
+		}
+		if (!Key.IsValid())
+		{
+			return false;
+		}
+		TSharedPtr<SAgentEditorViewport> Viewport = ViewportWidget.Pin();
+		TSharedPtr<FSceneViewport> ActiveSceneVp = Viewport.IsValid() ? Viewport->GetSharedActiveViewport() : nullptr;
+		if (!ActiveSceneVp.IsValid() || ActiveSceneVp->GetSizeXY() == FIntPoint::ZeroValue)
 		{
 			return false;
 		}
 
 		const FInputKeyEventArgs Args(
-			ActiveVp,
+			ActiveSceneVp.Get(),
 			FInputDeviceId::CreateFromInternalId(0),
 			Key,
 			Delta,
@@ -1078,18 +1174,29 @@ namespace UE::AgentEditor
 			FMath::Max(1, NumSamples),
 			FPlatformTime::Cycles64());
 
-		if (GEditor && GEditor->PlayWorld)
+		// Only route to UGameViewportClient when the PIE game viewport is actively displayed (never during SIE).
+		if (Viewport->IsPlayInEditorViewportActive() && GEditor && GEditor->PlayWorld)
 		{
 			if (UGameViewportClient* GameViewport = GEditor->PlayWorld->GetGameViewport())
 			{
-				GameViewport->InputAxis(Args);
+				FScopedConditionalWorldSwitcher WorldSwitcher(GameViewport);
+				const bool bHandled = GameViewport->InputAxis(Args);
+				if (OutHandled)
+				{
+					*OutHandled = bHandled;
+				}
 				return true;
 			}
 		}
 
-		if (TSharedPtr<FAgentEditorViewportClient> Client = GetViewportClient())
+		if (TSharedPtr<FAgentEditorViewportClient> Client = Viewport->GetAgentViewportClient())
 		{
-			Client->InputAxis(Args);
+			FScopedConditionalWorldSwitcher WorldSwitcher(Client.Get());
+			const bool bHandled = Client->InputAxis(Args);
+			if (OutHandled)
+			{
+				*OutHandled = bHandled;
+			}
 			Client->RequestSettleFrames(2);
 			return true;
 		}
@@ -1103,6 +1210,10 @@ namespace UE::AgentEditor
 			return 0.0f;
 		}
 		if (UE::AgentMode::IsStreamingActive() && UE::AgentMode::GetStreamingPeerCount() > 0)
+		{
+			return 0.0f;
+		}
+		if (IsCompilingAssetsOrShaders())
 		{
 			return 0.0f;
 		}
@@ -1128,42 +1239,49 @@ namespace UE::AgentEditor
 
 	bool FAgentEditorHost::TickHost(float DeltaTime)
 	{
+		// Execute deferred post-PIE/SIE allocator trim safely outside EndPlayMap() teardown.
+		if (bPendingPostPIEMemoryTrim && !IsInPIE())
+		{
+			bPendingPostPIEMemoryTrim = false;
+			double BeforeMB = 0.0;
+			double AfterMB = 0.0;
+			TrimMemory(/*bFlushRendering=*/false, BeforeMB, AfterMB, /*bCollectGarbage=*/false);
+		}
+
 		if (TSharedPtr<SAgentEditorViewport> Viewport = ViewportWidget.Pin())
 		{
-			// Peer-aware streaming wake/sleep: enable continuous rendering while remote WebRTC
-			// viewers are connected, and return to on-demand rendering once peer count drops to 0.
+			// Peer-aware streaming wake/sleep via temporary realtime override (never mutates user CVar or bExplicitRealtime).
 			const bool bHasStreamingPeers = UE::AgentMode::IsStreamingActive() && UE::AgentMode::GetStreamingPeerCount() > 0;
-			if (!Viewport->IsPlayInEditorViewportActive())
+			const bool bWantStreamingForce = bHasStreamingPeers && !Viewport->IsPlayInEditorViewportActive();
+			if (bWantStreamingForce != bStreamingForcedRealtime)
 			{
-				if (bHasStreamingPeers && !Viewport->IsRealtimeEnabled())
+				bStreamingForcedRealtime = bWantStreamingForce;
+				Viewport->SetStreamingRealtimeForced(bStreamingForcedRealtime);
+			}
+
+			// React only when CVars actually change (prevents overwriting CLI set_view_mode/set_realtime on next tick
+			// and avoids fighting ECVF_SetByConsole priority).
+			const int32 CurrentGridCVar = Private::CVarAgentEditorGrid.GetValueOnGameThread();
+			if (CurrentGridCVar != LastSeenGridCVar)
+			{
+				LastSeenGridCVar = CurrentGridCVar;
+				if (TSharedPtr<FAgentEditorViewportClient> Client = Viewport->GetAgentViewportClient())
 				{
-					bStreamingForcedRealtime = true;
-					Viewport->SetRealtimeEnabled(true);
-				}
-				else if (!bHasStreamingPeers && bStreamingForcedRealtime)
-				{
-					bStreamingForcedRealtime = false;
-					Viewport->SetRealtimeEnabled(bExplicitRealtime);
+					Client->SetGridEnabled(CurrentGridCVar != 0);
 				}
 			}
 
-			// Keep CVar-driven realtime & grid changes synchronized cleanly.
-			const bool bWantGrid = (Private::CVarAgentEditorGrid.GetValueOnGameThread() != 0);
-			if (TSharedPtr<FAgentEditorViewportClient> Client = Viewport->GetAgentViewportClient())
+			const int32 CurrentRealtimeCVar = Private::CVarAgentEditorRealtime.GetValueOnGameThread();
+			if (CurrentRealtimeCVar != LastSeenRealtimeCVar)
 			{
-				if (Client->IsGridEnabled() != bWantGrid)
-				{
-					Client->SetGridEnabled(bWantGrid);
-				}
+				LastSeenRealtimeCVar = CurrentRealtimeCVar;
+				bExplicitRealtime = (CurrentRealtimeCVar != 0);
+				Viewport->SetRealtimeEnabled(bExplicitRealtime);
+			}
 
-				if (!Viewport->IsPlayInEditorViewportActive() && !bStreamingForcedRealtime)
-				{
-					const bool bWantRealtime = (Private::CVarAgentEditorRealtime.GetValueOnGameThread() != 0);
-					if (Client->IsRealtime() != bWantRealtime && !Client->IsRealtimeOverrideSet())
-					{
-						Viewport->SetRealtimeEnabled(bWantRealtime);
-					}
-				}
+			if (!Viewport->IsPlayInEditorViewportActive() && Viewport->IsRealtimeEnabled())
+			{
+				Viewport->Invalidate();
 			}
 		}
 

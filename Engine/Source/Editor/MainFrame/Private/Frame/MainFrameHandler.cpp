@@ -113,7 +113,11 @@ void FMainFrameHandler::ShutDownEditor()
 	FEditorDelegates::OnShutdownPostPackagesSaved.Broadcast();
 
 	// By this point we've opted to discard anything we didn't want to save, so disable the auto-save restore.
-	GUnrealEd->GetPackageAutoSaver().UpdateRestoreFile(false);
+	// In -AgentEditor mode we never load or manage PackageRestoreData.json; avoid wiping a crashed stock editor's autosaves.
+	if (!UE::AgentMode::IsAgentEditorEnabled())
+	{
+		GUnrealEd->GetPackageAutoSaver().UpdateRestoreFile(false);
+	}
 	// Any pending autosaves should not happen.  A tick will go by before the editor shuts down and we want to avoid auto-saving during this time.
 	GUnrealEd->GetPackageAutoSaver().ResetAutoSaveTimer();
 
@@ -130,9 +134,9 @@ void FMainFrameHandler::ShutDownEditor()
 
 	TSharedPtr<SWindow> RootWindow = RootWindowPtr.Pin();
 
-	// Save root window placement so we can restore it.
+	// Save root window placement so we can restore it (skip in -AgentEditor so stock editor window geometry is preserved).
 	bool bRenderOffScreen = FSlateApplication::Get().IsRenderingOffScreen();
-	if (!GUsingNullRHI && !bRenderOffScreen && RootWindow.IsValid())
+	if (!GUsingNullRHI && !bRenderOffScreen && !UE::AgentMode::IsAgentEditorEnabled() && RootWindow.IsValid())
 	{
 		FSlateRect WindowRect = RootWindow->GetNonMaximizedRectInScreen();
 

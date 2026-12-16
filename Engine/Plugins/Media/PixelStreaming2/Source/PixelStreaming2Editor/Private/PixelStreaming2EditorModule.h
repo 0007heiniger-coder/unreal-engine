@@ -95,8 +95,19 @@ namespace UE::EditorPixelStreaming2
 		bool bOldCPUThrottlingSetting = false;
 		// Number of streamers that have requested the throttling be disabled
 		std::atomic<int> CpuThrottlingSetCount = 0;
-		// Active remote WebRTC peer count tracked for -AgentEditor peer-aware idle scaling
-		std::atomic<int32> ActiveStreamingPeers = 0;
+		// Game-thread-owned set of connected peer IDs for EditorStreamerID (drives -AgentEditor peer-aware scaling)
+		TSet<FString> ConnectedEditorPeers;
+		// Invalidatable lifetime token so async/RTC callbacks never access a torn-down module
+		TSharedPtr<bool, ESPMode::ThreadSafe> LifetimeToken;
+		FDelegateHandle OnReadyHandle;
+		FDelegateHandle FallbackEncodingHandle;
+		FDelegateHandle OnStreamingStartedHandle;
+		FDelegateHandle OnStreamingStoppedHandle;
+		FDelegateHandle OnStopResetViewportHandle;
+		FDelegateHandle OnEnginePreExitHandle;
+		FDelegateHandle OnMainFrameCreationFinishedHandle;
+		FDelegateHandle PostPIEStartedHandle;
+		FDelegateHandle EndPIEHandle;
 		FDelegateHandle NewConnectionHandle;
 		FDelegateHandle ClosedConnectionHandle;
 		FDelegateHandle AllConnectionsClosedHandle;

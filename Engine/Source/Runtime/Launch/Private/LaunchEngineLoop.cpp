@@ -1820,6 +1820,9 @@ int32 FEngineLoop::PreInitPreStartupScreen(const TCHAR* CmdLine)
 		// Fail, shipping builds will crash if setting command line fails
 		return -1;
 	}
+	// Refresh local pointer so early startup consumers (FTraceAuxiliary::Initialize, LaunchSetGameName, etc.)
+	// observe switches appended by FCommandLine::Set (e.g. -AgentMode / -AgentEditor implied -notraceserver).
+	CmdLine = FCommandLine::Get();
 
 	// Avoiding potential exploits by not exposing command line overrides in the shipping games.
 #if !UE_BUILD_SHIPPING && WITH_EDITORONLY_DATA
@@ -6548,7 +6551,7 @@ bool LaunchCorrectEditorExecutable(const FString& EditorTargetFileName)
 {
 #if defined(UE_ALLOW_EDITOR_EXECUTABLE_HANDOFF) && !UE_ALLOW_EDITOR_EXECUTABLE_HANDOFF
 	return false;
-#endif
+#else
 	// Don't allow relaunching the executable if we're running unattended or inside -AgentEditor / AgentEditor binary.
 	if(FApp::IsUnattended() || UE::AgentMode::IsAgentEditorEnabled())
 	{
@@ -6596,6 +6599,7 @@ bool LaunchCorrectEditorExecutable(const FString& EditorTargetFileName)
 	UE_LOGF(LogInit, Display, "Running incorrect executable for target (%ls). Launching %ls instead...", *CurrentExecutableName, *LaunchExecutableName);
 	FPlatformProcess::CreateProc(*IFileManager::Get().ConvertToAbsolutePathForExternalAppForRead(*LaunchExecutableName), FCommandLine::GetOriginal(), true, false, false, nullptr, 0, nullptr, nullptr, nullptr);
 	return true;
+#endif
 }
 #endif
 

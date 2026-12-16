@@ -29,13 +29,13 @@
     header {
       display: flex;
       align-items: center;
-      gap: 10px;
+      gap: 8px;
       padding: 8px 14px;
       background: var(--panel);
       border-bottom: 1px solid var(--border);
       flex-wrap: wrap;
     }
-    .brand { font-weight: 700; font-size: 14px; letter-spacing: 0.3px; margin-right: 6px; }
+    .brand { font-weight: 700; font-size: 14px; letter-spacing: 0.3px; margin-right: 4px; }
     .pill {
       font-size: 12px;
       padding: 3px 8px;
@@ -86,8 +86,8 @@
       bottom: 10px;
       left: 12px;
       font-size: 11px;
-      color: rgba(230, 237, 247, 0.72);
-      background: rgba(13, 16, 22, 0.75);
+      color: rgba(230, 237, 247, 0.78);
+      background: rgba(13, 16, 22, 0.8);
       padding: 4px 8px;
       border-radius: 5px;
       pointer-events: none;
@@ -156,6 +156,7 @@
     <span id="pill-plugins" class="pill">plugins: -</span>
     <span id="pill-mem" class="pill">RAM: -</span>
     <span id="pill-peers" class="pill">peers: 0</span>
+    <span id="pill-stream" class="pill">PNG preview</span>
 
     <button id="btn-play" class="primary">Play (PIE)</button>
     <button id="btn-sie">Simulate</button>
@@ -175,19 +176,20 @@
     </select>
 
     <button id="btn-grid">Grid: Off</button>
-    <button id="btn-live">Live Stream: Off</button>
+    <button id="btn-live">Live PNG: Off</button>
+    <button id="btn-webrtc" style="display:none">Connect WebRTC</button>
     <button id="btn-frame">Refresh Frame</button>
     <button id="btn-trim">Trim RAM</button>
 
     <div class="spacer"></div>
-    <input id="inp-token" type="password" placeholder="Bearer token (optional)" style="width:150px" />
+    <input id="inp-token" type="password" placeholder="Bearer token" style="width:170px" autocomplete="off" />
   </header>
 
   <main>
     <div id="viewport-pane" class="viewport-pane" tabindex="0">
       <img id="viewport-img" alt="AgentEditor live viewport" />
       <video id="webrtc-video" autoplay playsinline muted></video>
-      <div class="viewport-hint" id="viewport-hint">Click viewport to focus • WASD/Space/Mouse forward to PIE/Edit</div>
+      <div class="viewport-hint" id="viewport-hint">Click viewport to focus • WASD/Space/Mouse forward to PIE/Edit (PNG fallback)</div>
     </div>
 
     <aside>
@@ -211,24 +213,46 @@
   </main>
 
   <script>
-    const qs = new URLSearchParams(window.location.search);
+    // Token is kept strictly in memory/sessionStorage and sent ONLY via Authorization: Bearer header (never in URLs).
     const tokenInput = document.getElementById("inp-token");
-    if (qs.get("token")) tokenInput.value = qs.get("token");
+    const savedToken = sessionStorage.getItem("agent_editor_bearer_token") || "";
+    if (savedToken) tokenInput.value = savedToken;
+    tokenInput.addEventListener("change", () => {
+      sessionStorage.setItem("agent_editor_bearer_token", tokenInput.value.trim());
+      refreshStatus();
+      refreshFrame(1);
+    });
 
     const logEl = document.getElementById("log");
     const imgEl = document.getElementById("viewport-img");
     const videoEl = document.getElementById("webrtc-video");
     const paneEl = document.getElementById("viewport-pane");
+    const hintEl = document.getElementById("viewport-hint");
+    const streamPillEl = document.getElementById("pill-stream");
+    const webrtcBtn = document.getElementById("btn-webrtc");
 
     let gridOn = false;
     let liveOn = false;
     let frameBusy = false;
     let dragging = false;
+    let dragButton = "left";
     let lastX = 0, lastY = 0;
+    let pendingDx = 0, pendingDy = 0;
+    let rafMoveScheduled = false;
+    let nativeWidth = 1280, nativeHeight = 720;
+    const heldKeys = new Set();
 
-    function authHeaders() {
-      const h = { "Content-Type": "application/json" };
-      if (tokenInput.value.trim()) h["Authorization"] = "Bearer " + tokenInput.value.trim();
+    // WebRTC PixelStreaming2 signalling state
+    let playerSignallingUrl = "";
+    let psSocket = null;
+    let psPeer = null;
+    let webrtcConnected = false;
+
+    function authHeaders(isJson = true) {
+      const h = {};
+      if (isJson) h["Content-Type"] = "application/json";
+      const tok = tokenInput.value.trim();
+      if (tok) h["Authorization"] = "Bearer " + tok;
       return h;
     }
 
@@ -241,7 +265,7 @@
     async function callRpc(method, params = {}) {
       const res = await fetch("/api/rpc", {
         method: "POST",
-        headers: authHeaders(),
+        headers: authHeaders(true),
         body: JSON.stringify({ method, params }),
       });
       const data = await res.json();
@@ -249,9 +273,114 @@
       return data.result;
     }
 
+    function disconnectWebRTC() {
+      webrtcConnected = false;
+      if (psPeer) {
+        try { psPeer.close(); } catch (_) {}
+        psPeer = null;
+      }
+      if (psSocket) {
+        try { psSocket.close(); } catch (_) {}
+        psSocket = null;
+      }
+      videoEl.srcObject = null;
+      videoEl.style.display = "none";
+      imgEl.style.display = "block";
+      streamPillEl.textContent = "PNG preview";
+      streamPillEl.className = "pill";
+      webrtcBtn.textContent = "Connect WebRTC";
+      hintEl.textContent = "Click viewport to focus • WASD/Space/Mouse forward to PIE/Edit (PNG fallback)";
+    }
+
+    function connectWebRTC(wsUrl) {
+      disconnectWebRTC();
+      if (!wsUrl) return;
+      streamPillEl.textContent = "WebRTC: connecting…";
+      webrtcBtn.textContent = "Disconnect WebRTC";
+
+      const ws = new WebSocket(wsUrl);
+      psSocket = ws;
+      let iceServers = [];
+
+      const ensurePeer = () => {
+        if (psPeer) return psPeer;
+        const pc = new RTCPeerConnection({ iceServers });
+        psPeer = pc;
+        pc.ontrack = (ev) => {
+          if (ev.streams && ev.streams[0]) {
+            videoEl.srcObject = ev.streams[0];
+          } else {
+            const ms = new MediaStream([ev.track]);
+            videoEl.srcObject = ms;
+          }
+          videoEl.style.display = "block";
+          imgEl.style.display = "none";
+          webrtcConnected = true;
+          streamPillEl.textContent = "WebRTC: live";
+          streamPillEl.className = "pill ok";
+          hintEl.textContent = "WebRTC PixelStreaming2 live • PNG polling paused";
+        };
+        pc.onicecandidate = (ev) => {
+          if (ev.candidate && ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: "iceCandidate", candidate: ev.candidate }));
+          }
+        };
+        pc.onconnectionstatechange = () => {
+          if (pc.connectionState === "failed" || pc.connectionState === "disconnected" || pc.connectionState === "closed") {
+            disconnectWebRTC();
+          }
+        };
+        return pc;
+      };
+
+      ws.onopen = () => {
+        ws.send(JSON.stringify({ type: "listStreamers" }));
+      };
+      ws.onmessage = async (event) => {
+        try {
+          const msg = JSON.parse(event.data);
+          if (msg.type === "config" && msg.peerConnectionOptions && Array.isArray(msg.peerConnectionOptions.iceServers)) {
+            iceServers = msg.peerConnectionOptions.iceServers;
+          } else if (msg.type === "streamerList" && Array.isArray(msg.ids) && msg.ids.length > 0) {
+            ws.send(JSON.stringify({ type: "subscribe", streamerId: msg.ids[0] }));
+          } else if (msg.type === "offer") {
+            const pc = ensurePeer();
+            await pc.setRemoteDescription(new RTCSessionDescription({ type: "offer", sdp: msg.sdp }));
+            const answer = await pc.createAnswer();
+            await pc.setLocalDescription(answer);
+            ws.send(JSON.stringify({ type: "answer", sdp: answer.sdp }));
+          } else if (msg.type === "iceCandidate" && msg.candidate) {
+            const pc = ensurePeer();
+            await pc.addIceCandidate(new RTCIceCandidate(msg.candidate));
+          }
+        } catch (err) {
+          appendLog("WEBRTC ERROR", err.message || String(err));
+        }
+      };
+      ws.onerror = () => {
+        appendLog("WEBRTC", "Signalling connection error; falling back to PNG preview");
+        disconnectWebRTC();
+      };
+      ws.onclose = () => {
+        if (psSocket === ws) disconnectWebRTC();
+      };
+    }
+
+    webrtcBtn.onclick = () => {
+      if (psSocket || webrtcConnected) {
+        disconnectWebRTC();
+      } else if (playerSignallingUrl) {
+        connectWebRTC(playerSignallingUrl);
+      }
+    };
+
     async function refreshStatus() {
       try {
-        const res = await fetch("/api/status", { headers: authHeaders() });
+        const res = await fetch("/api/status", { headers: authHeaders(false) });
+        if (res.status === 401) {
+          document.getElementById("pill-mode").textContent = "auth required";
+          return;
+        }
         if (!res.ok) return;
         const st = await res.json();
         const modeEl = document.getElementById("pill-mode");
@@ -260,21 +389,24 @@
         document.getElementById("pill-plugins").textContent = `plugins: ${st.enabled_plugins}`;
         document.getElementById("pill-mem").textContent = `RAM: ${Math.round(st.memory_mb)} MB`;
         document.getElementById("pill-peers").textContent = `peers: ${st.streaming_peers || 0}`;
-        if (st.signalling_url && !window.__psNotified) {
-          window.__psNotified = true;
-          document.getElementById("viewport-hint").textContent =
-            `PixelStreaming2 signalling ready at ${st.signalling_url} • Gateway PNG fallback active`;
+        if (Array.isArray(st.viewport_size) && st.viewport_size.length === 2) {
+          nativeWidth = st.viewport_size[0] || nativeWidth;
+          nativeHeight = st.viewport_size[1] || nativeHeight;
+        }
+        if (st.player_signalling_url && st.player_signalling_url !== playerSignallingUrl) {
+          playerSignallingUrl = st.player_signalling_url;
+          webrtcBtn.style.display = "inline-block";
         }
       } catch (_) {}
     }
 
     async function refreshFrame(settle = 0) {
-      if (frameBusy) return;
+      if (webrtcConnected || frameBusy) return;
       frameBusy = true;
       try {
+        // Authenticate strictly via Authorization header (never put bearer token in URL).
         const q = new URLSearchParams({ settle: String(settle), t: String(Date.now()) });
-        if (tokenInput.value.trim()) q.set("token", tokenInput.value.trim());
-        const res = await fetch("/api/frame.png?" + q.toString(), { headers: authHeaders() });
+        const res = await fetch("/api/frame.png?" + q.toString(), { headers: authHeaders(false) });
         if (!res.ok) return;
         const blob = await res.blob();
         const oldUrl = imgEl.dataset.blobUrl;
@@ -314,7 +446,7 @@
 
     document.getElementById("btn-live").onclick = () => {
       liveOn = !liveOn;
-      document.getElementById("btn-live").textContent = `Live Stream: ${liveOn ? "On" : "Off"}`;
+      document.getElementById("btn-live").textContent = `Live PNG: ${liveOn ? "On" : "Off"}`;
     };
 
     document.getElementById("sel-viewmode").onchange = async (e) => {
@@ -342,38 +474,73 @@
       }
     };
 
-    // Map browser KeyboardEvent.code to UE FKey names for live remote play.
+    // Map browser KeyboardEvent.code to exact Unreal Engine FKey names (including Zero..Nine).
+    const DIGIT_NAMES = ["Zero", "One", "Two", "Three", "Four", "Five", "Six", "Seven", "Eight", "Nine"];
     function mapKey(e) {
       if (/^Key[A-Z]$/.test(e.code)) return e.code.slice(3);
-      if (/^Digit[0-9]$/.test(e.code)) return e.code.slice(5);
+      if (/^Digit[0-9]$/.test(e.code)) return DIGIT_NAMES[Number(e.code.slice(5))];
       const map = {
         Space: "SpaceBar", Enter: "Enter", Escape: "Escape", Tab: "Tab",
+        Backspace: "BackSpace",
         ShiftLeft: "LeftShift", ShiftRight: "RightShift",
-        ControlLeft: "LeftControl", ArrowUp: "Up", ArrowDown: "Down",
+        ControlLeft: "LeftControl", ControlRight: "RightControl",
+        AltLeft: "LeftAlt", AltRight: "RightAlt",
+        ArrowUp: "Up", ArrowDown: "Down",
         ArrowLeft: "Left", ArrowRight: "Right",
       };
       return map[e.code] || "";
     }
 
+    // Scale client pointer coordinates to native UE viewport pixels.
+    function mapPointerToNative(e) {
+      const target = webrtcConnected ? videoEl : imgEl;
+      const rect = target.getBoundingClientRect();
+      if (rect.width <= 0 || rect.height <= 0) {
+        return { x: 0, y: 0 };
+      }
+      const w = (webrtcConnected ? videoEl.videoWidth : imgEl.naturalWidth) || nativeWidth;
+      const h = (webrtcConnected ? videoEl.videoHeight : imgEl.naturalHeight) || nativeHeight;
+      const nx = Math.max(0, Math.min(w - 1, Math.round(((e.clientX - rect.left) / rect.width) * w)));
+      const ny = Math.max(0, Math.min(h - 1, Math.round(((e.clientY - rect.top) / rect.height) * h)));
+      return { x: nx, y: ny };
+    }
+
+    function releaseAllHeldInputs() {
+      for (const k of Array.from(heldKeys)) {
+        heldKeys.delete(k);
+        callRpc("send_key", { key: k, action: "up" }).catch(() => {});
+      }
+      if (dragging) {
+        dragging = false;
+        pendingDx = 0;
+        pendingDy = 0;
+        callRpc("send_mouse", { action: "up", button: dragButton }).catch(() => {});
+      }
+    }
+
     paneEl.addEventListener("keydown", (e) => {
+      if (e.repeat) return; // Ignore OS key auto-repeat
       const k = mapKey(e);
       if (!k) return;
       e.preventDefault();
+      heldKeys.add(k);
       callRpc("send_key", { key: k, action: "down" }).catch(() => {});
     });
     paneEl.addEventListener("keyup", (e) => {
       const k = mapKey(e);
       if (!k) return;
       e.preventDefault();
+      heldKeys.delete(k);
       callRpc("send_key", { key: k, action: "up" }).then(() => refreshFrame(0)).catch(() => {});
     });
     paneEl.addEventListener("mousedown", (e) => {
       paneEl.focus();
       dragging = true;
+      dragButton = e.button === 2 ? "right" : (e.button === 1 ? "middle" : "left");
       lastX = e.clientX;
       lastY = e.clientY;
-      const btn = e.button === 2 ? "right" : (e.button === 1 ? "middle" : "left");
-      callRpc("send_mouse", { action: "down", button: btn, x: e.offsetX, y: e.offsetY }).catch(() => {});
+      const pos = mapPointerToNative(e);
+      callRpc("send_mouse", { action: "down", button: dragButton, x: pos.x, y: pos.y }).catch(() => {});
     });
     window.addEventListener("mouseup", (e) => {
       if (!dragging) return;
@@ -383,16 +550,29 @@
     });
     paneEl.addEventListener("mousemove", (e) => {
       if (!dragging) return;
-      const dx = e.clientX - lastX;
-      const dy = e.clientY - lastY;
+      pendingDx += e.clientX - lastX;
+      pendingDy += e.clientY - lastY;
       lastX = e.clientX;
       lastY = e.clientY;
-      callRpc("send_mouse", { action: "move", dx, dy }).catch(() => {});
+      if (!rafMoveScheduled) {
+        rafMoveScheduled = true;
+        requestAnimationFrame(() => {
+          rafMoveScheduled = false;
+          const dx = pendingDx;
+          const dy = -pendingDy; // Negate Y to match UE FSceneViewport MouseY convention
+          pendingDx = 0;
+          pendingDy = 0;
+          if (dx !== 0 || dy !== 0) {
+            callRpc("send_mouse", { action: "move", dx, dy }).catch(() => {});
+          }
+        });
+      }
     });
     paneEl.addEventListener("contextmenu", (e) => e.preventDefault());
+    window.addEventListener("blur", releaseAllHeldInputs);
 
     setInterval(() => { refreshStatus(); }, 2500);
-    setInterval(() => { if (liveOn) refreshFrame(0); }, 250);
+    setInterval(() => { if (liveOn && !webrtcConnected) refreshFrame(0); }, 250);
 
     // Initial boot poll
     (async () => {

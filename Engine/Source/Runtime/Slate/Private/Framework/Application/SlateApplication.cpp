@@ -2248,8 +2248,8 @@ void FSlateApplication::AddModalWindow( TSharedRef<SWindow> InSlateWindow, const
 
 	TRACE_CPUPROFILER_EVENT_SCOPE(FSlateApplication::AddModalWindow);
 
-	// UE 5.9: in agent mode no modal window either (as in unattended script mode); it is logged and recorded in the run result
-	if (UE::AgentMode::IsEnabled() && !bSlowTaskWindow)
+	// UE 5.9: in agent mode or -AgentEditor no modal window either (as in unattended script mode); it is logged and recorded in the run result
+	if ((UE::AgentMode::IsEnabled() || UE::AgentMode::IsAgentEditorEnabled()) && !bSlowTaskWindow)
 	{
 		const FString Title = InSlateWindow->GetTitle().ToString();
 		UE_LOGF(LogSlate, Error, "DIALOG_SUPPRESSED modal window \"%ls\" (agent mode): the window was canceled", *Title);

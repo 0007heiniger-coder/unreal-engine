@@ -2005,7 +2005,7 @@ FViewport* UEditorEngine::GetActiveViewport()
 		}
 	}
 
-	return GCurrentLevelEditingViewportClient ? GCurrentLevelEditingViewportClient->Viewport : nullptr;
+	return nullptr;
 }
 
 FViewport* UEditorEngine::GetPIEViewport()

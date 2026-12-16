@@ -281,7 +281,17 @@ static void LeaveDebuggingMode()
 	if (FSlateApplication::Get().InKismetDebuggingMode() && bIsResumingPlay)
 	{
 		// Focus the game view port when resuming from debugging.
-		if (FLevelEditorModule* LevelEditor = FModuleManager::Get().GetModulePtr<FLevelEditorModule>("LevelEditor"))
+		if (UE::AgentMode::IsAgentEditorEnabled())
+		{
+			if (TSharedPtr<IAssetViewport> AgentVp = UE::AgentEditor::FAgentEditorHost::Get().GetAssetViewport())
+			{
+				if (TSharedPtr<SViewport> VpWidget = AgentVp->GetViewportWidget().Pin())
+				{
+					FSlateApplication::Get().SetKeyboardFocus(VpWidget, EFocusCause::SetDirectly);
+				}
+			}
+		}
+		else if (FLevelEditorModule* LevelEditor = FModuleManager::Get().GetModulePtr<FLevelEditorModule>("LevelEditor"))
 		{
 			LevelEditor->FocusPIEViewport();
 		}

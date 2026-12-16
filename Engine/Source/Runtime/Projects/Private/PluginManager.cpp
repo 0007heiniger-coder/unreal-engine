@@ -1689,6 +1689,8 @@ bool FPluginManager::FindTargetPlugins(FPluginDiscoveryContext& Context)
 					// compiled-in plugins (e.g. PixelStreaming2, MCP, AnimationData in static mode) stay unloaded.
 					const bool bDeferAgentEditorReceipt =
 						UE::AgentMode::IsAgentEditorEnabled() &&
+						!IsRunningCommandlet() &&
+						!IsRunningGame() &&
 						!FParse::Param(FCommandLine::Get(), TEXT("AgentEditorAllPlugins")) &&
 						Receipt->TargetName.Equals(TEXT("AgentEditor"), ESearchCase::IgnoreCase);
 
@@ -1732,19 +1734,31 @@ bool FPluginManager::FindTargetPlugins(FPluginDiscoveryContext& Context)
 		}
 #else
 		{
-			// Configure the plugins that were enabled from the target file using defines
+			// Configure the plugins that were enabled from the target file using defines.
+			// For Unique AgentEditor builds (e.g. Linux Docker UE_AGENT_EDITOR_UNIQUE_BUILD=1),
+			// UBT_TARGET_ENABLED_PLUGINS contains the compiled-in superset; defer runtime activation
+			// to the -AgentEditor preset/allowlist/denylist block below unless -AgentEditorAllPlugins is set.
 			SCOPED_BOOT_TIMING("ConfigureTargetEnabledPlugins");
 
-			for (const FStringView& TargetEnabledPlugin : std::initializer_list<FStringView>{UBT_TARGET_ENABLED_PLUGINS})
+			const bool bDeferAgentEditorCompiledPlugins =
+				UE::AgentMode::IsAgentEditorEnabled() &&
+				!IsRunningCommandlet() &&
+				!IsRunningGame() &&
+				!FParse::Param(FCommandLine::Get(), TEXT("AgentEditorAllPlugins"));
+
+			if (!bDeferAgentEditorCompiledPlugins)
 			{
-				if (!Context.ConfiguredPluginNames.ContainsByHash(GetTypeHash(TargetEnabledPlugin), TargetEnabledPlugin))
+				for (const FStringView& TargetEnabledPlugin : std::initializer_list<FStringView>{UBT_TARGET_ENABLED_PLUGINS})
 				{
-					if (!ConfigureEnabledPluginForCurrentTarget(FPluginReferenceDescriptor(FString{TargetEnabledPlugin}, true), Context.EnabledPlugins,
-						TEXTVIEW("UBT_TARGET_ENABLED_PLUGINS"), Context.AllowedOptionalDependencies))
+					if (!Context.ConfiguredPluginNames.ContainsByHash(GetTypeHash(TargetEnabledPlugin), TargetEnabledPlugin))
 					{
-						return false;
+						if (!ConfigureEnabledPluginForCurrentTarget(FPluginReferenceDescriptor(FString{TargetEnabledPlugin}, true), Context.EnabledPlugins,
+							TEXTVIEW("UBT_TARGET_ENABLED_PLUGINS"), Context.AllowedOptionalDependencies))
+						{
+							return false;
+						}
+						Context.ConfiguredPluginNames.Add(FString{TargetEnabledPlugin});
 					}
-					Context.ConfiguredPluginNames.Add(FString{TargetEnabledPlugin});
 				}
 			}
 		}
@@ -1804,11 +1818,14 @@ bool FPluginManager::FindTargetPlugins(FPluginDiscoveryContext& Context)
 		}
 
 		{
-			// In -AgentEditor mode (unless -AgentEditorAllPlugins is specified), disable default Engine plugins
-			// and enable only the minimal core allowlist (+ opt-in MCP / PixelStreaming2 / -AgentEditorPlugins= / INI).
+			// In -AgentEditor mode (unless -AgentEditorAllPlugins is specified, or running as a commandlet/game),
+			// disable default Engine plugins and enable only the minimal core allowlist
+			// (+ opt-in MCP / PixelStreaming2 / -AgentEditorPreset= / -AgentEditorPlugins= / INI).
 			// Project-level plugins (.uproject Plugins and Project/Plugins/*) remain enabled as normal.
 			const bool bAgentEditorCullPlugins =
 				UE::AgentMode::IsAgentEditorEnabled() &&
+				!IsRunningCommandlet() &&
+				!IsRunningGame() &&
 				!FParse::Param(FCommandLine::Get(), TEXT("AgentEditorAllPlugins"));
 
 			if (bAgentEditorCullPlugins)
@@ -1910,27 +1927,29 @@ bool FPluginManager::FindTargetPlugins(FPluginDiscoveryContext& Context)
 				};
 
 				uint32 McpPort = 0;
+				const bool bWantFullMcp = FParse::Param(FCommandLine::Get(), TEXT("AgentEditorFullMCP"));
 				const bool bWantMcp =
+					bWantFullMcp ||
 					FParse::Param(FCommandLine::Get(), TEXT("ModelContextProtocolStartServer")) ||
 					FParse::Param(FCommandLine::Get(), TEXT("StartModelContextProtocolServer")) ||
 					FParse::Param(FCommandLine::Get(), TEXT("AgentEditorEnableMCP")) ||
 					(FParse::Value(FCommandLine::Get(), TEXT("ModelContextProtocolPort="), McpPort) && McpPort >= 1 && McpPort <= 65535);
 				if (bWantMcp)
 				{
-					ApplyAgentEditorPreset(TEXT("mcp"));
-					// EditorToolset transitively pulls Interchange/HairStrands/Niagara/ModelingTools/TEDS (~44 plugins);
-					// keep it opt-in via -AgentEditorFullMCP, -AgentEditorPreset=full-mcp, or -AgentEditorPlugins=EditorToolset.
-					if (FParse::Param(FCommandLine::Get(), TEXT("AgentEditorFullMCP")))
-					{
-						ApplyAgentEditorPreset(TEXT("full-mcp"));
-					}
+					ApplyAgentEditorPreset(bWantFullMcp ? TEXT("full-mcp") : TEXT("mcp"));
 				}
 
 				FString PixelStreamingParam;
+				FString PixelStreamingIp;
+				int32 PixelStreamingPort = 0;
 				const bool bWantPixelStreaming =
 					FParse::Param(FCommandLine::Get(), TEXT("AgentEditorPixelStreaming")) ||
+					FParse::Value(FCommandLine::Get(), TEXT("PixelStreamingConnectionURL="), PixelStreamingParam) ||
 					FParse::Value(FCommandLine::Get(), TEXT("PixelStreamingURL="), PixelStreamingParam) ||
-					FParse::Value(FCommandLine::Get(), TEXT("PixelStreamingIP="), PixelStreamingParam);
+					(FParse::Value(FCommandLine::Get(), TEXT("PixelStreamingIP="), PixelStreamingIp) &&
+					 !PixelStreamingIp.IsEmpty() &&
+					 FParse::Value(FCommandLine::Get(), TEXT("PixelStreamingPort="), PixelStreamingPort) &&
+					 PixelStreamingPort > 0);
 				if (bWantPixelStreaming)
 				{
 					ApplyAgentEditorPreset(TEXT("streaming"));
@@ -2013,6 +2032,22 @@ bool FPluginManager::FindTargetPlugins(FPluginDiscoveryContext& Context)
 					}
 				}
 
+				// Explicitly disable every denylisted plugin (including project/uproject or transitive plugins)
+				// so -AgentEditorDisablePlugins= works beyond just filtering the core allowlist.
+				int32 DisabledCount = 0;
+				for (const FString& DeniedName : AgentEditorDenylist)
+				{
+					if (AllPlugins.Contains(DeniedName))
+					{
+						if (ConfigureEnabledPluginForCurrentTarget(FPluginReferenceDescriptor(DeniedName, false),
+							Context.EnabledPlugins, TEXTVIEW("AgentEditor denylist"), Context.AllowedOptionalDependencies))
+						{
+							Context.ConfiguredPluginNames.Add(DeniedName);
+							++DisabledCount;
+						}
+					}
+				}
+
 				int32 EnabledAllowlistCount = 0;
 				for (const FString& AllowedName : AgentEditorAllowlist)
 				{
@@ -2021,20 +2056,37 @@ bool FPluginManager::FindTargetPlugins(FPluginDiscoveryContext& Context)
 						Context.ConfiguredPluginNames.Add(AllowedName);
 						continue;
 					}
-					if (AllPlugins.Contains(AllowedName) && !Context.ConfiguredPluginNames.Contains(AllowedName))
+					if (const TSharedRef<FPlugin>* PluginRef = DiscoveredPluginMapUtils::FindPluginInMap(AllPlugins, AllowedName))
 					{
-						if (ConfigureEnabledPluginForCurrentTarget(FPluginReferenceDescriptor(AllowedName, true),
-							Context.EnabledPlugins, TEXTVIEW("AgentEditor core allowlist"), Context.AllowedOptionalDependencies))
+						if (!Context.ConfiguredPluginNames.Contains(AllowedName))
 						{
-							Context.ConfiguredPluginNames.Add(AllowedName);
-							++EnabledAllowlistCount;
+							// Check whether compiled binaries exist under this plugin's Binaries/<Platform> folder
+							// (at ConfigureEnabledPlugins time, plugin binary directories are not registered in FModuleManager yet).
+							const FString PluginBinDir = FPaths::Combine((*PluginRef)->GetBaseDir(), TEXT("Binaries"), FPlatformProcess::GetBinariesSubdirectory());
+							if ((*PluginRef)->GetDescriptor().Modules.Num() > 0 && !IFileManager::Get().DirectoryExists(*PluginBinDir))
+							{
+								UE_LOGF(LogPluginManager, Warning,
+									"AgentEditor: requested plugin '%ls' has no compiled binaries under '%ls'. Rebuild AgentEditor with UE_AGENT_EDITOR_EXTRA_PLUGINS=%ls or launch UnrealEditor -AgentEditor.",
+									*AllowedName, *PluginBinDir, *AllowedName);
+							}
+							if (ConfigureEnabledPluginForCurrentTarget(FPluginReferenceDescriptor(AllowedName, true),
+								Context.EnabledPlugins, TEXTVIEW("AgentEditor core allowlist"), Context.AllowedOptionalDependencies))
+							{
+								Context.ConfiguredPluginNames.Add(AllowedName);
+								++EnabledAllowlistCount;
+							}
 						}
+					}
+					else
+					{
+						UE_LOGF(LogPluginManager, Warning,
+							"AgentEditor: requested plugin '%ls' was not found in discovered plugins.", *AllowedName);
 					}
 				}
 
 				UE_LOGF(LogPluginManager, Display,
 					"AgentEditor plugin culling active: enabled %d allowlist engine plugins (%d explicitly disabled; use -AgentEditorPreset=, -AgentEditorPlugins=, -AgentEditorDisablePlugins=, or -AgentEditorAllPlugins).",
-					EnabledAllowlistCount, AgentEditorDenylist.Num());
+					EnabledAllowlistCount, DisabledCount);
 			}
 
 			// Add the plugins which are enabled by default
@@ -2882,9 +2934,14 @@ bool FPluginManager::ConfigureEnabledPluginForTarget(const FPluginReferenceDescr
 			}
 #endif
 #if WITH_EDITOR
-			// In -AgentEditor mode (unless -AgentEditorAllPlugins), prune UI-only transitive plugin edges
+			// In -AgentEditor mode (unless -AgentEditorAllPlugins or commandlet/game), prune UI-only transitive plugin edges
 			// that are only referenced by culled Editor UI modules (never linked by Runtime/UncookedOnly binaries).
-			if (UE::AgentMode::IsAgentEditorEnabled() && !FParse::Param(FCommandLine::Get(), TEXT("AgentEditorAllPlugins")))
+			// Note: ControlRig -> SequencerScripting is retained because MovieSceneTimeWarpVariant references its
+			// HasNativeMake/Break functions during PythonScriptPlugin reflection.
+			if (UE::AgentMode::IsAgentEditorEnabled() &&
+				!IsRunningCommandlet() &&
+				!IsRunningGame() &&
+				!FParse::Param(FCommandLine::Get(), TEXT("AgentEditorAllPlugins")))
 			{
 				auto IsStaticPresetActive = []() -> bool
 				{
@@ -2901,13 +2958,24 @@ bool FPluginManager::ConfigureEnabledPluginForTarget(const FPluginReferenceDescr
 							}
 						}
 					}
+					if (GConfig)
+					{
+						TArray<FString> IniPresets;
+						GConfig->GetArray(TEXT("AgentEditor.Plugins"), TEXT("EnablePresets"), IniPresets, GEngineIni);
+						for (const FString& PresetName : IniPresets)
+						{
+							if (PresetName.TrimStartAndEnd().Equals(TEXT("static"), ESearchCase::IgnoreCase))
+							{
+								return true;
+							}
+						}
+					}
 					return false;
 				};
 				const bool bPruneAgentEditorTransitiveDep =
 					(Plugin.GetName() == TEXT("ControlRig") &&
 						(NextReference.Name == TEXT("LevelSequenceEditor") ||
 						 NextReference.Name == TEXT("PropertyAccessEditor") ||
-						 NextReference.Name == TEXT("SequencerScripting") ||
 						 NextReference.Name == TEXT("TweeningUtils"))) ||
 					(Plugin.GetName() == TEXT("GameplayInsights") &&
 						(NextReference.Name == TEXT("UdpMessaging") ||
@@ -3121,9 +3189,13 @@ bool FPluginManager::TryLoadModulesForPlugin( const FPlugin& Plugin, const ELoad
 {
 	TMap<FName, EModuleLoadResult> ModuleLoadFailures;
 #if WITH_EDITOR
-	if (UE::AgentMode::IsAgentEditorEnabled() && !FParse::Param(FCommandLine::Get(), TEXT("AgentEditorAllPlugins")))
+	if (UE::AgentMode::IsAgentEditorEnabled() &&
+		!IsRunningCommandlet() &&
+		!IsRunningGame() &&
+		!FParse::Param(FCommandLine::Get(), TEXT("AgentEditorAllPlugins")))
 	{
 		const bool bIncludeTests = FParse::Param(FCommandLine::Get(), TEXT("AgentEditorIncludeTestModules"));
+		const bool bIsEnginePlugin = (Plugin.GetLoadedFrom() == EPluginLoadedFrom::Engine);
 		bool bStaticPreset = false;
 		{
 			FString PresetsStr;
@@ -3140,11 +3212,25 @@ bool FPluginManager::TryLoadModulesForPlugin( const FPlugin& Plugin, const ELoad
 					}
 				}
 			}
+			if (!bStaticPreset && GConfig)
+			{
+				TArray<FString> IniPresets;
+				GConfig->GetArray(TEXT("AgentEditor.Plugins"), TEXT("EnablePresets"), IniPresets, GEngineIni);
+				for (const FString& PresetName : IniPresets)
+				{
+					if (PresetName.TrimStartAndEnd().Equals(TEXT("static"), ESearchCase::IgnoreCase))
+					{
+						bStaticPreset = true;
+						break;
+					}
+				}
+			}
 		}
-		auto ShouldSkipAgentEditorModule = [bIncludeTests, bStaticPreset](const FModuleDescriptor& Mod) -> bool
+		auto ShouldSkipAgentEditorModule = [bIncludeTests, bIsEnginePlugin, bStaticPreset](const FModuleDescriptor& Mod) -> bool
 		{
 			const FString ModName = Mod.Name.ToString();
-			if (!bIncludeTests && ModName.EndsWith(TEXT("Tests"), ESearchCase::CaseSensitive))
+			// Skip *Tests modules only for Engine plugins so project test modules remain available.
+			if (!bIncludeTests && bIsEnginePlugin && ModName.EndsWith(TEXT("Tests"), ESearchCase::CaseSensitive))
 			{
 				return true;
 			}

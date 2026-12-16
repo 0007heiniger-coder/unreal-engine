@@ -3,6 +3,7 @@
 
 using System;
 using System.IO;
+using System.Text;
 using EpicGames.Core;
 
 namespace UnrealBuildTool
@@ -31,6 +32,14 @@ namespace UnrealBuildTool
 			}
 
 			string Expanded = CandidatePath.Trim();
+			if (Expanded == "~" || Expanded.StartsWith("~/", StringComparison.Ordinal) || Expanded.StartsWith("~\\", StringComparison.Ordinal))
+			{
+				string Home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+				if (!String.IsNullOrWhiteSpace(Home))
+				{
+					Expanded = Expanded.Length == 1 ? Home : Path.Combine(Home, Expanded.Substring(2));
+				}
+			}
 			if (!Directory.Exists(Expanded))
 			{
 				return null;
@@ -145,6 +154,47 @@ namespace UnrealBuildTool
 			}
 
 			return ResolveTool("ld64.lld");
+		}
+
+		/// <summary>
+		/// Returns a stable content/mtime fingerprint for a resolved tool executable so replacing a tool in place
+		/// invalidates UBT makefiles and link action CommandVersions.
+		/// </summary>
+		public static string GetToolFingerprint(FileReference? ToolPath)
+		{
+			if (ToolPath == null || !FileReference.Exists(ToolPath))
+			{
+				return "none";
+			}
+			try
+			{
+				FileInfo Info = new FileInfo(ToolPath.FullName);
+				return $"{ToolPath.FullName}|{Info.Length}|{Info.LastWriteTimeUtc.Ticks}";
+			}
+			catch
+			{
+				return ToolPath.FullName;
+			}
+		}
+
+		/// <summary>
+		/// Appends compiler-toolchain overlay and AgentEditor target env state to UBT's external build metadata
+		/// so toggling any overlay or target env knob automatically invalidates cached UBT makefiles.
+		/// </summary>
+		public static void AppendExternalBuildMetadata(StringBuilder Metadata)
+		{
+			DirectoryReference? BinDir = ResolveLlvmBinDir();
+			Metadata.AppendLine($"CompilerToolchainOverlay.BinDir={BinDir?.FullName ?? "none"}");
+			if (BinDir != null)
+			{
+				Metadata.AppendLine($"CompilerToolchainOverlay.Clang={GetToolFingerprint(ResolveTool("clang++"))}");
+				Metadata.AppendLine($"CompilerToolchainOverlay.Lld={GetToolFingerprint(ResolveTool("ld.lld"))}");
+				Metadata.AppendLine($"CompilerToolchainOverlay.Ld64Lld={GetToolFingerprint(ResolveTool("ld64.lld"))}");
+			}
+			Metadata.AppendLine($"CompilerToolchainOverlay.MacUseSystemLd={Environment.GetEnvironmentVariable("UE_MAC_USE_SYSTEM_LD") ?? ""}");
+			Metadata.AppendLine($"CompilerToolchainOverlay.MacForceLld={Environment.GetEnvironmentVariable("UE_MAC_FORCE_LLD") ?? ""}");
+			Metadata.AppendLine($"AgentEditor.UniqueBuild={Environment.GetEnvironmentVariable("UE_AGENT_EDITOR_UNIQUE_BUILD") ?? ""}");
+			Metadata.AppendLine($"AgentEditor.ExtraPlugins={Environment.GetEnvironmentVariable("UE_AGENT_EDITOR_EXTRA_PLUGINS") ?? ""}");
 		}
 	}
 }
