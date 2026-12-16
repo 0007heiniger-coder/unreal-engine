@@ -44,6 +44,16 @@ namespace UE::AgentMode
 	/** The run's seed: -AgentSeed=<n>, or the one derived at start-up. 0 outside agent mode. */
 	CORE_API uint32 GetSeed();
 
+	/**
+	 * Lightweight cross-module state for PixelStreaming2 / remote viewer integration in -AgentEditor mode.
+	 * Avoids hard-linking PixelStreaming2 from Core or UnrealEd while allowing FAgentEditorHost to wake
+	 * from idle tick throttling when remote peers connect and drop back to idle when peer count == 0.
+	 */
+	CORE_API void SetStreamingActive(bool bActive);
+	CORE_API bool IsStreamingActive();
+	CORE_API void SetStreamingPeerCount(int32 PeerCount);
+	CORE_API int32 GetStreamingPeerCount();
+
 	namespace Private
 	{
 		/**

@@ -6546,8 +6546,11 @@ bool DoesCurrentExecutableMatch(const FString& EditorTargetFileName)
 
 bool LaunchCorrectEditorExecutable(const FString& EditorTargetFileName)
 {
-	// Don't allow relaunching the executable if we're running some unattended scripted process.
-	if(FApp::IsUnattended())
+#if defined(UE_ALLOW_EDITOR_EXECUTABLE_HANDOFF) && !UE_ALLOW_EDITOR_EXECUTABLE_HANDOFF
+	return false;
+#endif
+	// Don't allow relaunching the executable if we're running unattended or inside -AgentEditor / AgentEditor binary.
+	if(FApp::IsUnattended() || UE::AgentMode::IsAgentEditorEnabled())
 	{
 		return false;
 	}

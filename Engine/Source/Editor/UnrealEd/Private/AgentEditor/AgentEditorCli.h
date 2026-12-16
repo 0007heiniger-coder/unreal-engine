@@ -9,7 +9,9 @@
 #include "Dom/JsonValue.h"
 #include "HAL/CriticalSection.h"
 #include "HAL/Runnable.h"
+#include "InputCoreTypes.h"
 #include "Templates/UniquePtr.h"
+#include "Engine/EngineBaseTypes.h"
 
 #include <atomic>
 
@@ -43,7 +45,9 @@ namespace UE::AgentEditor
 			Capture,
 			StartPIE,
 			StopPIE,
-			WaitFrames
+			WaitFrames,
+			ReleaseKey,
+			HoldAxis
 		};
 
 		struct FPendingCommand
@@ -56,6 +60,11 @@ namespace UE::AgentEditor
 			FString OutputPath;
 			bool bSimulate = false;
 			bool bWaitForPlayWorld = false;
+			FKey InputKey;
+			float AxisValue = 0.0f;
+			bool bRestoreViewMode = false;
+			EViewModeIndex SavedViewMode = VMI_Lit;
+			FName SavedBufferVisualizationMode = NAME_None;
 		};
 
 		class FStdinReaderRunnable : public FRunnable

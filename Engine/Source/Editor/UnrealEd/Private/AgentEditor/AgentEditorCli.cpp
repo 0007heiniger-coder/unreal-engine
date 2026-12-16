@@ -5,6 +5,7 @@
 #include "AgentEditor/AgentEditorHost.h"
 
 #include "Camera/CameraActor.h"
+#include "Components/ActorComponent.h"
 #include "Components/StaticMeshComponent.h"
 #include "Editor.h"
 #include "Editor/EditorEngine.h"
@@ -25,6 +26,7 @@
 #include "HAL/PlatformProcess.h"
 #include "HAL/PlatformTime.h"
 #include "HAL/RunnableThread.h"
+#include "Misc/AgentMode.h"
 #include "Misc/App.h"
 #include "Misc/CommandLine.h"
 #include "Misc/ConfigCacheIni.h"
@@ -39,6 +41,7 @@
 #include "Serialization/JsonSerializer.h"
 #include "Serialization/JsonWriter.h"
 #include "UnrealEdGlobals.h"
+#include "UObject/UnrealType.h"
 
 #include <cstdio>
 #include <string>
@@ -206,7 +209,37 @@ namespace UE::AgentEditor
 			if (Lower == TEXT("shader_complexity")) { OutMode = VMI_ShaderComplexity; return true; }
 			if (Lower == TEXT("collision")) { OutMode = VMI_CollisionPawn; return true; }
 			if (Lower == TEXT("light_complexity")) { OutMode = VMI_LightComplexity; return true; }
+			if (Lower == TEXT("visualize_buffer") || Lower == TEXT("buffer")) { OutMode = VMI_VisualizeBuffer; return true; }
 			return false;
+		}
+
+		static UObject* ResolveActorOrComponent(AActor* Actor, const FString& ComponentName)
+		{
+			if (!Actor)
+			{
+				return nullptr;
+			}
+			if (ComponentName.IsEmpty())
+			{
+				return Actor;
+			}
+			TArray<UActorComponent*> Components;
+			Actor->GetComponents(Components);
+			for (UActorComponent* Comp : Components)
+			{
+				if (Comp && Comp->GetName().Equals(ComponentName, ESearchCase::IgnoreCase))
+				{
+					return Comp;
+				}
+			}
+			for (UActorComponent* Comp : Components)
+			{
+				if (Comp && Comp->GetClass()->GetName().Equals(ComponentName, ESearchCase::IgnoreCase))
+				{
+					return Comp;
+				}
+			}
+			return nullptr;
 		}
 
 		class FCaptureOutputDevice : public FOutputDevice
@@ -555,6 +588,9 @@ namespace UE::AgentEditor
 		FParse::Value(FCommandLine::Get(), TEXT("ModelContextProtocolPort="), McpPort);
 		Status->SetBoolField(TEXT("mcp_module_loaded"), bMcpLoaded);
 		Status->SetNumberField(TEXT("mcp_port"), static_cast<double>(McpPort));
+		Status->SetBoolField(TEXT("streaming_active"), UE::AgentMode::IsStreamingActive());
+		Status->SetNumberField(TEXT("streaming_peers"), UE::AgentMode::GetStreamingPeerCount());
+		Status->SetBoolField(TEXT("low_mem"), Host.IsLowMemEnabled());
 
 		Status->SetNumberField(TEXT("pid"), static_cast<double>(FPlatformProcess::GetCurrentProcessId()));
 		Status->SetNumberField(TEXT("uptime_sec"), FPlatformTime::Seconds() - GStartTime);
@@ -686,6 +722,12 @@ namespace UE::AgentEditor
 				}
 				Client->SetViewMode(ModeIndex);
 			}
+			FString BufferStr;
+			if (Params->TryGetStringField(TEXT("buffer"), BufferStr) && !BufferStr.IsEmpty())
+			{
+				Client->ChangeBufferVisualizationMode(FName(*BufferStr));
+				Client->SetViewMode(VMI_VisualizeBuffer);
+			}
 			bool bGameView = false;
 			if (Params->TryGetBoolField(TEXT("game_view"), bGameView))
 			{
@@ -702,6 +744,7 @@ namespace UE::AgentEditor
 			Res->SetBoolField(TEXT("ok"), true);
 			Res->SetBoolField(TEXT("game_view"), Client->IsInGameView());
 			Res->SetBoolField(TEXT("grid"), Client->IsGridEnabled());
+			Res->SetStringField(TEXT("buffer"), Client->CurrentBufferVisualizationMode.ToString());
 			SendResult(Id, Res);
 			return;
 		}
@@ -752,6 +795,9 @@ namespace UE::AgentEditor
 				return;
 			}
 
+			double BeforeMB = 0.0;
+			double AfterMB = 0.0;
+			Host.TrimMemory(/*bFlushRendering=*/false, BeforeMB, AfterMB);
 			Host.RequestRedraw(true, 3);
 			UWorld* LoadedWorld = GetActiveWorld();
 			TSharedRef<FJsonObject> Res = MakeShared<FJsonObject>();
@@ -994,6 +1040,365 @@ namespace UE::AgentEditor
 			return;
 		}
 
+		if (Method == TEXT("get_actor_properties"))
+		{
+			UWorld* World = GetActiveWorld();
+			FString TargetName;
+			if (!World || !Params->TryGetStringField(TEXT("name"), TargetName) || TargetName.IsEmpty())
+			{
+				SendError(Id, -32602, TEXT("Missing required field 'name'"));
+				return;
+			}
+			AActor* Actor = CliHelpers::FindActorByNameOrLabel(World, TargetName);
+			if (!Actor)
+			{
+				SendError(Id, -32005, FString::Printf(TEXT("Actor not found: %s"), *TargetName));
+				return;
+			}
+
+			FString ComponentName;
+			Params->TryGetStringField(TEXT("component"), ComponentName);
+			UObject* TargetObj = CliHelpers::ResolveActorOrComponent(Actor, ComponentName);
+			if (!TargetObj)
+			{
+				SendError(Id, -32006, FString::Printf(TEXT("Component not found on %s: %s"), *TargetName, *ComponentName));
+				return;
+			}
+
+			FString FilterStr;
+			Params->TryGetStringField(TEXT("filter"), FilterStr);
+			int32 Limit = 100;
+			Params->TryGetNumberField(TEXT("limit"), Limit);
+			Limit = FMath::Clamp(Limit, 1, 500);
+
+			TSharedRef<FJsonObject> PropsObj = MakeShared<FJsonObject>();
+			int32 ReturnedCount = 0;
+			for (TFieldIterator<FProperty> PropIt(TargetObj->GetClass()); PropIt && ReturnedCount < Limit; ++PropIt)
+			{
+				FProperty* Prop = *PropIt;
+				if (!Prop || Prop->HasAnyPropertyFlags(CPF_Deprecated | CPF_Transient))
+				{
+					continue;
+				}
+				const FString PropName = Prop->GetName();
+				if (!FilterStr.IsEmpty() && !PropName.Contains(FilterStr, ESearchCase::IgnoreCase))
+				{
+					continue;
+				}
+				FString ValueStr;
+				Prop->ExportTextItem_Direct(ValueStr, Prop->ContainerPtrToValuePtr<void>(TargetObj), nullptr, TargetObj, PPF_None);
+				if (ValueStr.Len() > 512)
+				{
+					ValueStr = ValueStr.Left(512) + TEXT("...");
+				}
+				PropsObj->SetStringField(PropName, ValueStr);
+				++ReturnedCount;
+			}
+
+			TSharedRef<FJsonObject> Res = MakeShared<FJsonObject>();
+			Res->SetStringField(TEXT("object"), TargetObj->GetName());
+			Res->SetStringField(TEXT("class"), TargetObj->GetClass()->GetName());
+			Res->SetNumberField(TEXT("count"), ReturnedCount);
+			Res->SetObjectField(TEXT("properties"), PropsObj);
+			SendResult(Id, Res);
+			return;
+		}
+
+		if (Method == TEXT("set_actor_property"))
+		{
+			UWorld* World = GetActiveWorld();
+			FString TargetName;
+			FString PropName;
+			FString ValueText;
+			if (!World || !Params->TryGetStringField(TEXT("name"), TargetName) || TargetName.IsEmpty())
+			{
+				SendError(Id, -32602, TEXT("Missing required field 'name'"));
+				return;
+			}
+			if (!Params->TryGetStringField(TEXT("property"), PropName) || PropName.IsEmpty())
+			{
+				SendError(Id, -32602, TEXT("Missing required field 'property'"));
+				return;
+			}
+			if (!Params->TryGetStringField(TEXT("value"), ValueText))
+			{
+				// Allow numeric/bool JSON values by converting to text cleanly.
+				double NumVal = 0.0;
+				bool BoolVal = false;
+				if (Params->TryGetBoolField(TEXT("value"), BoolVal))
+				{
+					ValueText = BoolVal ? TEXT("True") : TEXT("False");
+				}
+				else if (Params->TryGetNumberField(TEXT("value"), NumVal))
+				{
+					ValueText = FString::SanitizeFloat(NumVal);
+				}
+				else
+				{
+					SendError(Id, -32602, TEXT("Missing required field 'value'"));
+					return;
+				}
+			}
+
+			AActor* Actor = CliHelpers::FindActorByNameOrLabel(World, TargetName);
+			if (!Actor)
+			{
+				SendError(Id, -32005, FString::Printf(TEXT("Actor not found: %s"), *TargetName));
+				return;
+			}
+
+			FString ComponentName;
+			Params->TryGetStringField(TEXT("component"), ComponentName);
+			UObject* TargetObj = CliHelpers::ResolveActorOrComponent(Actor, ComponentName);
+			if (!TargetObj)
+			{
+				SendError(Id, -32006, FString::Printf(TEXT("Component not found on %s: %s"), *TargetName, *ComponentName));
+				return;
+			}
+
+			FProperty* Prop = TargetObj->GetClass()->FindPropertyByName(FName(*PropName));
+			if (!Prop)
+			{
+				SendError(Id, -32007, FString::Printf(TEXT("Property not found on %s (%s): %s"),
+					*TargetObj->GetName(), *TargetObj->GetClass()->GetName(), *PropName));
+				return;
+			}
+
+			TargetObj->Modify();
+			TargetObj->PreEditChange(Prop);
+			const TCHAR* ImportResult = Prop->ImportText_Direct(*ValueText, Prop->ContainerPtrToValuePtr<void>(TargetObj), TargetObj, PPF_None);
+			FPropertyChangedEvent ChangedEvent(Prop, EPropertyChangeType::ValueSet);
+			TargetObj->PostEditChangeProperty(ChangedEvent);
+
+			if (ImportResult == nullptr)
+			{
+				SendError(Id, -32008, FString::Printf(TEXT("Failed to parse value '%s' for property '%s'"), *ValueText, *PropName));
+				return;
+			}
+
+			FString ExportedAfter;
+			Prop->ExportTextItem_Direct(ExportedAfter, Prop->ContainerPtrToValuePtr<void>(TargetObj), nullptr, TargetObj, PPF_None);
+			Host.RequestRedraw(true, 2);
+
+			TSharedRef<FJsonObject> Res = MakeShared<FJsonObject>();
+			Res->SetBoolField(TEXT("ok"), true);
+			Res->SetStringField(TEXT("object"), TargetObj->GetName());
+			Res->SetStringField(TEXT("property"), PropName);
+			Res->SetStringField(TEXT("value"), ExportedAfter);
+			SendResult(Id, Res);
+			return;
+		}
+
+		if (Method == TEXT("send_key"))
+		{
+			FString KeyName;
+			if (!Params->TryGetStringField(TEXT("key"), KeyName) || KeyName.IsEmpty())
+			{
+				SendError(Id, -32602, TEXT("Missing required string field 'key'"));
+				return;
+			}
+			const FKey Key(*KeyName);
+			if (!Key.IsValid())
+			{
+				SendError(Id, -32602, FString::Printf(TEXT("Unknown FKey name: %s"), *KeyName));
+				return;
+			}
+
+			FString Action = TEXT("press");
+			Params->TryGetStringField(TEXT("action"), Action);
+			Action = Action.ToLower();
+
+			if (Action == TEXT("down"))
+			{
+				const bool bOk = Host.InjectKeyEvent(Key, IE_Pressed);
+				TSharedRef<FJsonObject> Res = MakeShared<FJsonObject>();
+				Res->SetBoolField(TEXT("ok"), bOk);
+				Res->SetStringField(TEXT("key"), Key.GetFName().ToString());
+				Res->SetStringField(TEXT("action"), TEXT("down"));
+				SendResult(Id, Res);
+				return;
+			}
+			if (Action == TEXT("up"))
+			{
+				const bool bOk = Host.InjectKeyEvent(Key, IE_Released);
+				TSharedRef<FJsonObject> Res = MakeShared<FJsonObject>();
+				Res->SetBoolField(TEXT("ok"), bOk);
+				Res->SetStringField(TEXT("key"), Key.GetFName().ToString());
+				Res->SetStringField(TEXT("action"), TEXT("up"));
+				SendResult(Id, Res);
+				return;
+			}
+
+			int32 HoldFrames = 4;
+			Params->TryGetNumberField(TEXT("hold_frames"), HoldFrames);
+			HoldFrames = FMath::Clamp(HoldFrames, 1, 300);
+
+			if (!Host.InjectKeyEvent(Key, IE_Pressed))
+			{
+				SendError(Id, -32001, TEXT("No active viewport to receive key input"));
+				return;
+			}
+
+			FPendingCommand Cmd;
+			Cmd.Type = EPendingOpType::ReleaseKey;
+			Cmd.Id = Id;
+			Cmd.InputKey = Key;
+			Cmd.RemainingFrames = HoldFrames;
+			Cmd.StartTimeSeconds = FPlatformTime::Seconds();
+			ActivePendingCommand = MoveTemp(Cmd);
+			return;
+		}
+
+		if (Method == TEXT("send_mouse"))
+		{
+			FString Action = TEXT("move");
+			Params->TryGetStringField(TEXT("action"), Action);
+			Action = Action.ToLower();
+
+			FViewport* ActiveVp = Host.GetActiveViewport();
+			if (!ActiveVp)
+			{
+				SendError(Id, -32001, TEXT("No active viewport to receive mouse input"));
+				return;
+			}
+
+			double X = -1.0, Y = -1.0;
+			if (Params->TryGetNumberField(TEXT("x"), X) && Params->TryGetNumberField(TEXT("y"), Y))
+			{
+				ActiveVp->SetMouse(static_cast<int32>(X), static_cast<int32>(Y));
+			}
+
+			double Dx = 0.0, Dy = 0.0;
+			const bool bHasDx = Params->TryGetNumberField(TEXT("dx"), Dx);
+			const bool bHasDy = Params->TryGetNumberField(TEXT("dy"), Dy);
+
+			if (Action == TEXT("move"))
+			{
+				if (bHasDx && !FMath::IsNearlyZero(Dx))
+				{
+					Host.InjectAxisEvent(EKeys::MouseX, static_cast<float>(Dx), 1.0f / 60.0f);
+				}
+				if (bHasDy && !FMath::IsNearlyZero(Dy))
+				{
+					Host.InjectAxisEvent(EKeys::MouseY, static_cast<float>(Dy), 1.0f / 60.0f);
+				}
+				TSharedRef<FJsonObject> Res = MakeShared<FJsonObject>();
+				Res->SetBoolField(TEXT("ok"), true);
+				Res->SetStringField(TEXT("action"), TEXT("move"));
+				SendResult(Id, Res);
+				return;
+			}
+
+			if (Action == TEXT("wheel"))
+			{
+				double WheelDelta = 1.0;
+				Params->TryGetNumberField(TEXT("delta"), WheelDelta);
+				const FKey WheelKey = WheelDelta >= 0.0 ? EKeys::MouseScrollUp : EKeys::MouseScrollDown;
+				Host.InjectKeyEvent(WheelKey, IE_Pressed);
+				Host.InjectKeyEvent(WheelKey, IE_Released);
+				TSharedRef<FJsonObject> Res = MakeShared<FJsonObject>();
+				Res->SetBoolField(TEXT("ok"), true);
+				Res->SetStringField(TEXT("action"), TEXT("wheel"));
+				SendResult(Id, Res);
+				return;
+			}
+
+			FString ButtonStr = TEXT("left");
+			Params->TryGetStringField(TEXT("button"), ButtonStr);
+			ButtonStr = ButtonStr.ToLower();
+			FKey ButtonKey = EKeys::LeftMouseButton;
+			if (ButtonStr == TEXT("right")) { ButtonKey = EKeys::RightMouseButton; }
+			else if (ButtonStr == TEXT("middle")) { ButtonKey = EKeys::MiddleMouseButton; }
+
+			if (Action == TEXT("down"))
+			{
+				const bool bOk = Host.InjectKeyEvent(ButtonKey, IE_Pressed);
+				TSharedRef<FJsonObject> Res = MakeShared<FJsonObject>();
+				Res->SetBoolField(TEXT("ok"), bOk);
+				Res->SetStringField(TEXT("action"), TEXT("down"));
+				SendResult(Id, Res);
+				return;
+			}
+			if (Action == TEXT("up"))
+			{
+				const bool bOk = Host.InjectKeyEvent(ButtonKey, IE_Released);
+				TSharedRef<FJsonObject> Res = MakeShared<FJsonObject>();
+				Res->SetBoolField(TEXT("ok"), bOk);
+				Res->SetStringField(TEXT("action"), TEXT("up"));
+				SendResult(Id, Res);
+				return;
+			}
+
+			// Default: "click" (press + hold_frames + release)
+			int32 HoldFrames = 2;
+			Params->TryGetNumberField(TEXT("hold_frames"), HoldFrames);
+			HoldFrames = FMath::Clamp(HoldFrames, 1, 120);
+			Host.InjectKeyEvent(ButtonKey, IE_Pressed);
+
+			FPendingCommand Cmd;
+			Cmd.Type = EPendingOpType::ReleaseKey;
+			Cmd.Id = Id;
+			Cmd.InputKey = ButtonKey;
+			Cmd.RemainingFrames = HoldFrames;
+			Cmd.StartTimeSeconds = FPlatformTime::Seconds();
+			ActivePendingCommand = MoveTemp(Cmd);
+			return;
+		}
+
+		if (Method == TEXT("send_axis"))
+		{
+			FString KeyName;
+			if (!Params->TryGetStringField(TEXT("key"), KeyName) || KeyName.IsEmpty())
+			{
+				SendError(Id, -32602, TEXT("Missing required string field 'key'"));
+				return;
+			}
+			const FKey Key(*KeyName);
+			if (!Key.IsValid())
+			{
+				SendError(Id, -32602, FString::Printf(TEXT("Unknown FKey name: %s"), *KeyName));
+				return;
+			}
+			double Value = 1.0;
+			Params->TryGetNumberField(TEXT("value"), Value);
+			int32 Frames = 6;
+			Params->TryGetNumberField(TEXT("frames"), Frames);
+			Frames = FMath::Clamp(Frames, 1, 300);
+
+			if (!Host.InjectAxisEvent(Key, static_cast<float>(Value), 1.0f / 60.0f))
+			{
+				SendError(Id, -32001, TEXT("No active viewport to receive axis input"));
+				return;
+			}
+
+			FPendingCommand Cmd;
+			Cmd.Type = EPendingOpType::HoldAxis;
+			Cmd.Id = Id;
+			Cmd.InputKey = Key;
+			Cmd.AxisValue = static_cast<float>(Value);
+			Cmd.RemainingFrames = Frames - 1;
+			Cmd.StartTimeSeconds = FPlatformTime::Seconds();
+			ActivePendingCommand = MoveTemp(Cmd);
+			return;
+		}
+
+		if (Method == TEXT("trim_memory"))
+		{
+			bool bFlushRendering = true;
+			Params->TryGetBoolField(TEXT("flush_rendering"), bFlushRendering);
+			double BeforeMB = 0.0;
+			double AfterMB = 0.0;
+			Host.TrimMemory(bFlushRendering, BeforeMB, AfterMB);
+
+			TSharedRef<FJsonObject> Res = MakeShared<FJsonObject>();
+			Res->SetBoolField(TEXT("ok"), true);
+			Res->SetNumberField(TEXT("before_mb"), BeforeMB);
+			Res->SetNumberField(TEXT("after_mb"), AfterMB);
+			Res->SetNumberField(TEXT("freed_mb"), BeforeMB - AfterMB);
+			SendResult(Id, Res);
+			return;
+		}
+
 		if (Method == TEXT("exec"))
 		{
 			FString Command;
@@ -1026,17 +1431,33 @@ namespace UE::AgentEditor
 			Params->TryGetNumberField(TEXT("settle_frames"), SettleFrames);
 			SettleFrames = FMath::Clamp(SettleFrames, 0, 120);
 
-			if (!Host.IsInPIE())
-			{
-				Host.RequestRedraw(false, FMath::Max(1, SettleFrames));
-			}
-
 			FPendingCommand Cmd;
 			Cmd.Type = EPendingOpType::Capture;
 			Cmd.Id = Id;
 			Cmd.OutputPath = OutputPath;
 			Cmd.RemainingFrames = SettleFrames;
 			Cmd.StartTimeSeconds = FPlatformTime::Seconds();
+
+			// Optional one-shot buffer visualization override (e.g. BaseColor, Roughness, WorldNormal, SceneDepth).
+			FString BufferStr;
+			if (!Host.IsInPIE() && Params->TryGetStringField(TEXT("buffer"), BufferStr) && !BufferStr.IsEmpty())
+			{
+				if (TSharedPtr<FAgentEditorViewportClient> Client = Host.GetViewportClient())
+				{
+					Cmd.bRestoreViewMode = true;
+					Cmd.SavedViewMode = Client->GetViewMode();
+					Cmd.SavedBufferVisualizationMode = Client->CurrentBufferVisualizationMode;
+					Client->ChangeBufferVisualizationMode(FName(*BufferStr));
+					Client->SetViewMode(VMI_VisualizeBuffer);
+					Cmd.RemainingFrames = FMath::Max(2, SettleFrames);
+				}
+			}
+
+			if (!Host.IsInPIE())
+			{
+				Host.RequestRedraw(false, FMath::Max(1, Cmd.RemainingFrames));
+			}
+
 			ActivePendingCommand = MoveTemp(Cmd);
 			return;
 		}
@@ -1174,6 +1595,9 @@ namespace UE::AgentEditor
 			{
 				TSharedPtr<FJsonValue> CmdId = Cmd.Id;
 				const FString OutputPath = Cmd.OutputPath;
+				const bool bRestoreView = Cmd.bRestoreViewMode;
+				const EViewModeIndex SavedMode = Cmd.SavedViewMode;
+				const FName SavedBuf = Cmd.SavedBufferVisualizationMode;
 				ActivePendingCommand.Reset();
 
 				TSharedPtr<SAgentEditorViewport> Viewport = Host.GetAgentViewport();
@@ -1184,6 +1608,17 @@ namespace UE::AgentEditor
 				}
 
 				const FAgentCaptureResult Capture = Viewport->CaptureFrameToPng(OutputPath);
+
+				if (bRestoreView)
+				{
+					if (TSharedPtr<FAgentEditorViewportClient> Client = Host.GetViewportClient())
+					{
+						Client->CurrentBufferVisualizationMode = SavedBuf;
+						Client->SetViewMode(SavedMode);
+						Client->RequestSettleFrames(1);
+					}
+				}
+
 				if (!Capture.bSuccess)
 				{
 					SendError(CmdId, -32010, Capture.ErrorMessage);
@@ -1287,6 +1722,44 @@ namespace UE::AgentEditor
 				ActivePendingCommand.Reset();
 				TSharedRef<FJsonObject> Res = MakeShared<FJsonObject>();
 				Res->SetBoolField(TEXT("ok"), true);
+				SendResult(CmdId, Res);
+			}
+			return;
+
+		case EPendingOpType::ReleaseKey:
+			if (Cmd.RemainingFrames > 0)
+			{
+				--Cmd.RemainingFrames;
+				return;
+			}
+			{
+				TSharedPtr<FJsonValue> CmdId = Cmd.Id;
+				const FKey ReleaseKey = Cmd.InputKey;
+				ActivePendingCommand.Reset();
+				const bool bOk = Host.InjectKeyEvent(ReleaseKey, IE_Released);
+				TSharedRef<FJsonObject> Res = MakeShared<FJsonObject>();
+				Res->SetBoolField(TEXT("ok"), bOk);
+				Res->SetStringField(TEXT("key"), ReleaseKey.GetFName().ToString());
+				Res->SetStringField(TEXT("action"), TEXT("press"));
+				SendResult(CmdId, Res);
+			}
+			return;
+
+		case EPendingOpType::HoldAxis:
+			if (Cmd.RemainingFrames > 0)
+			{
+				--Cmd.RemainingFrames;
+				Host.InjectAxisEvent(Cmd.InputKey, Cmd.AxisValue, 1.0f / 60.0f);
+				return;
+			}
+			{
+				TSharedPtr<FJsonValue> CmdId = Cmd.Id;
+				const FKey AxisKey = Cmd.InputKey;
+				ActivePendingCommand.Reset();
+				Host.InjectAxisEvent(AxisKey, 0.0f, 1.0f / 60.0f);
+				TSharedRef<FJsonObject> Res = MakeShared<FJsonObject>();
+				Res->SetBoolField(TEXT("ok"), true);
+				Res->SetStringField(TEXT("key"), AxisKey.GetFName().ToString());
 				SendResult(CmdId, Res);
 			}
 			return;

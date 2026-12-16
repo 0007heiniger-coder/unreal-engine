@@ -9,6 +9,7 @@
 #include "HAL/PlatformProcess.h"
 #include "Misc/CString.h"
 #include "Misc/Parse.h"
+#include "Misc/Paths.h"
 #include "HAL/PlatformTime.h"
 #include "Math/UnrealMathUtility.h"
 #include "Misc/CoreDelegates.h"
@@ -30,6 +31,8 @@ namespace UE::AgentMode
 		static std::atomic<bool> GAgentEditorEnabled{false};
 		static std::atomic<uint32> GAgentSeed{0};
 		static std::atomic<bool> GProcessPrepared{false};
+		static std::atomic<bool> GStreamingActive{false};
+		static std::atomic<int32> GStreamingPeerCount{0};
 
 		static std::atomic<bool> GInherited{false}; // agent mode inherited from a parent process
 
@@ -44,7 +47,18 @@ namespace UE::AgentMode
 				return true;
 			}
 			const FString Env = FPlatformMisc::GetEnvironmentVariable(TEXT("UE_AGENT_EDITOR"));
-			return Env == TEXT("1") || Env.Equals(TEXT("true"), ESearchCase::IgnoreCase);
+			if (Env == TEXT("1") || Env.Equals(TEXT("true"), ESearchCase::IgnoreCase))
+			{
+				return true;
+			}
+			// Launching the dedicated AgentEditor executable automatically enables -AgentEditor mode.
+			const FString ExeBaseName = FPaths::GetBaseFilename(FPlatformProcess::ExecutablePath());
+			if (ExeBaseName.Equals(TEXT("AgentEditor"), ESearchCase::IgnoreCase) ||
+				ExeBaseName.StartsWith(TEXT("AgentEditor-"), ESearchCase::IgnoreCase))
+			{
+				return true;
+			}
+			return false;
 		}
 
 		static bool IsRequested(const TCHAR* CommandLine)
@@ -290,5 +304,29 @@ namespace UE::AgentMode
 	uint32 GetSeed()
 	{
 		return IsEnabled() ? Private::GAgentSeed.load() : 0;
+	}
+
+	void SetStreamingActive(bool bActive)
+	{
+		Private::GStreamingActive.store(bActive);
+		if (!bActive)
+		{
+			Private::GStreamingPeerCount.store(0);
+		}
+	}
+
+	bool IsStreamingActive()
+	{
+		return Private::GStreamingActive.load();
+	}
+
+	void SetStreamingPeerCount(int32 PeerCount)
+	{
+		Private::GStreamingPeerCount.store(FMath::Max(0, PeerCount));
+	}
+
+	int32 GetStreamingPeerCount()
+	{
+		return Private::GStreamingPeerCount.load();
 	}
 }

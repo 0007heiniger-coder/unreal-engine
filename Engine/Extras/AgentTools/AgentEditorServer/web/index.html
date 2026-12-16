@@ -1,0 +1,404 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>UE 5.9 AgentEditor Thin Client</title>
+  <style>
+    :root {
+      --bg: #0d1016;
+      --panel: #151a24;
+      --border: #262f40;
+      --text: #e6edf7;
+      --muted: #8b98b0;
+      --accent: #4c8dff;
+      --green: #2ecc71;
+      --red: #e74c3c;
+      --amber: #f39c12;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      height: 100vh;
+      display: flex;
+      flex-direction: column;
+      overflow: hidden;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      padding: 8px 14px;
+      background: var(--panel);
+      border-bottom: 1px solid var(--border);
+      flex-wrap: wrap;
+    }
+    .brand { font-weight: 700; font-size: 14px; letter-spacing: 0.3px; margin-right: 6px; }
+    .pill {
+      font-size: 12px;
+      padding: 3px 8px;
+      border-radius: 999px;
+      background: #1e2636;
+      border: 1px solid var(--border);
+      color: var(--muted);
+    }
+    .pill.ok { color: var(--green); border-color: #214e35; }
+    .pill.pie { color: var(--amber); border-color: #5c4014; }
+    button, select, input {
+      background: #1e2636;
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 5px 10px;
+      font-size: 12px;
+      cursor: pointer;
+    }
+    button:hover { border-color: var(--accent); }
+    button.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+    button.danger { background: #3b1c20; border-color: #6b2931; color: #ff8e99; }
+    main {
+      flex: 1;
+      display: grid;
+      grid-template-columns: 1fr 380px;
+      min-height: 0;
+    }
+    .viewport-pane {
+      position: relative;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      background: #06080c;
+      overflow: hidden;
+      outline: none;
+    }
+    #viewport-img, #webrtc-video {
+      max-width: 100%;
+      max-height: 100%;
+      object-fit: contain;
+      user-select: none;
+      -webkit-user-drag: none;
+    }
+    #webrtc-video { display: none; }
+    .viewport-hint {
+      position: absolute;
+      bottom: 10px;
+      left: 12px;
+      font-size: 11px;
+      color: rgba(230, 237, 247, 0.72);
+      background: rgba(13, 16, 22, 0.75);
+      padding: 4px 8px;
+      border-radius: 5px;
+      pointer-events: none;
+    }
+    aside {
+      display: flex;
+      flex-direction: column;
+      background: var(--panel);
+      border-left: 1px solid var(--border);
+      min-height: 0;
+    }
+    .section-title {
+      padding: 8px 12px;
+      font-size: 12px;
+      font-weight: 600;
+      color: var(--muted);
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .quick-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      padding: 8px 12px;
+      border-bottom: 1px solid var(--border);
+    }
+    .rpc-box {
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--border);
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+    }
+    textarea {
+      width: 100%;
+      min-height: 76px;
+      background: #0c0f15;
+      color: #cfe3ff;
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      padding: 8px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 12px;
+      resize: vertical;
+    }
+    #log {
+      flex: 1;
+      overflow-y: auto;
+      padding: 10px 12px;
+      font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+      font-size: 11.5px;
+      line-height: 1.45;
+      white-space: pre-wrap;
+      word-break: break-word;
+      color: #c7d4e8;
+    }
+    .spacer { flex: 1; }
+  </style>
+</head>
+<body>
+  <header>
+    <span class="brand">UE 5.9 AgentEditor</span>
+    <span id="pill-mode" class="pill">connecting…</span>
+    <span id="pill-plugins" class="pill">plugins: -</span>
+    <span id="pill-mem" class="pill">RAM: -</span>
+    <span id="pill-peers" class="pill">peers: 0</span>
+
+    <button id="btn-play" class="primary">Play (PIE)</button>
+    <button id="btn-sie">Simulate</button>
+    <button id="btn-stop" class="danger">Stop</button>
+
+    <select id="sel-viewmode" title="View Mode / Buffer Visualization">
+      <option value="lit">Lit</option>
+      <option value="unlit">Unlit</option>
+      <option value="wireframe">Wireframe</option>
+      <option value="detail_lighting">Detail Lighting</option>
+      <option value="shader_complexity">Shader Complexity</option>
+      <option value="buf:BaseColor">Buffer: BaseColor</option>
+      <option value="buf:Roughness">Buffer: Roughness</option>
+      <option value="buf:Metallic">Buffer: Metallic</option>
+      <option value="buf:WorldNormal">Buffer: WorldNormal</option>
+      <option value="buf:SceneDepth">Buffer: SceneDepth</option>
+    </select>
+
+    <button id="btn-grid">Grid: Off</button>
+    <button id="btn-live">Live Stream: Off</button>
+    <button id="btn-frame">Refresh Frame</button>
+    <button id="btn-trim">Trim RAM</button>
+
+    <div class="spacer"></div>
+    <input id="inp-token" type="password" placeholder="Bearer token (optional)" style="width:150px" />
+  </header>
+
+  <main>
+    <div id="viewport-pane" class="viewport-pane" tabindex="0">
+      <img id="viewport-img" alt="AgentEditor live viewport" />
+      <video id="webrtc-video" autoplay playsinline muted></video>
+      <div class="viewport-hint" id="viewport-hint">Click viewport to focus • WASD/Space/Mouse forward to PIE/Edit</div>
+    </div>
+
+    <aside>
+      <div class="section-title">
+        <span>Agent JSON-RPC Console</span>
+        <button id="btn-clear" style="padding:2px 6px;font-size:11px">Clear</button>
+      </div>
+      <div class="quick-actions">
+        <button data-rpc='{"method":"status","params":{}}'>status</button>
+        <button data-rpc='{"method":"list_plugins","params":{}}'>list_plugins</button>
+        <button data-rpc='{"method":"list_actors","params":{"limit":25}}'>list_actors</button>
+        <button data-rpc='{"method":"get_camera","params":{}}'>get_camera</button>
+        <button data-rpc='{"method":"trim_memory","params":{"flush_rendering":true}}'>trim_memory</button>
+      </div>
+      <div class="rpc-box">
+        <textarea id="rpc-input">{"method": "status", "params": {}}</textarea>
+        <button id="btn-send" class="primary">Send JSON-RPC</button>
+      </div>
+      <div id="log"></div>
+    </aside>
+  </main>
+
+  <script>
+    const qs = new URLSearchParams(window.location.search);
+    const tokenInput = document.getElementById("inp-token");
+    if (qs.get("token")) tokenInput.value = qs.get("token");
+
+    const logEl = document.getElementById("log");
+    const imgEl = document.getElementById("viewport-img");
+    const videoEl = document.getElementById("webrtc-video");
+    const paneEl = document.getElementById("viewport-pane");
+
+    let gridOn = false;
+    let liveOn = false;
+    let frameBusy = false;
+    let dragging = false;
+    let lastX = 0, lastY = 0;
+
+    function authHeaders() {
+      const h = { "Content-Type": "application/json" };
+      if (tokenInput.value.trim()) h["Authorization"] = "Bearer " + tokenInput.value.trim();
+      return h;
+    }
+
+    function appendLog(prefix, obj) {
+      const ts = new Date().toLocaleTimeString();
+      const text = typeof obj === "string" ? obj : JSON.stringify(obj, null, 2);
+      logEl.textContent = `[${ts}] ${prefix}\n${text}\n\n` + logEl.textContent.slice(0, 16000);
+    }
+
+    async function callRpc(method, params = {}) {
+      const res = await fetch("/api/rpc", {
+        method: "POST",
+        headers: authHeaders(),
+        body: JSON.stringify({ method, params }),
+      });
+      const data = await res.json();
+      if (!res.ok || !data.ok) throw new Error(data.error || `HTTP ${res.status}`);
+      return data.result;
+    }
+
+    async function refreshStatus() {
+      try {
+        const res = await fetch("/api/status", { headers: authHeaders() });
+        if (!res.ok) return;
+        const st = await res.json();
+        const modeEl = document.getElementById("pill-mode");
+        modeEl.textContent = `${st.project || "Engine"} • ${st.mode}`;
+        modeEl.className = "pill " + (st.mode === "edit" ? "ok" : "pie");
+        document.getElementById("pill-plugins").textContent = `plugins: ${st.enabled_plugins}`;
+        document.getElementById("pill-mem").textContent = `RAM: ${Math.round(st.memory_mb)} MB`;
+        document.getElementById("pill-peers").textContent = `peers: ${st.streaming_peers || 0}`;
+        if (st.signalling_url && !window.__psNotified) {
+          window.__psNotified = true;
+          document.getElementById("viewport-hint").textContent =
+            `PixelStreaming2 signalling ready at ${st.signalling_url} • Gateway PNG fallback active`;
+        }
+      } catch (_) {}
+    }
+
+    async function refreshFrame(settle = 0) {
+      if (frameBusy) return;
+      frameBusy = true;
+      try {
+        const q = new URLSearchParams({ settle: String(settle), t: String(Date.now()) });
+        if (tokenInput.value.trim()) q.set("token", tokenInput.value.trim());
+        const res = await fetch("/api/frame.png?" + q.toString(), { headers: authHeaders() });
+        if (!res.ok) return;
+        const blob = await res.blob();
+        const oldUrl = imgEl.dataset.blobUrl;
+        const newUrl = URL.createObjectURL(blob);
+        imgEl.src = newUrl;
+        imgEl.dataset.blobUrl = newUrl;
+        if (oldUrl) URL.revokeObjectURL(oldUrl);
+      } catch (_) {
+      } finally {
+        frameBusy = false;
+      }
+    }
+
+    async function runAction(label, method, params) {
+      try {
+        const result = await callRpc(method, params);
+        appendLog(label, result);
+        await refreshStatus();
+        await refreshFrame(1);
+      } catch (err) {
+        appendLog(label + " ERROR", err.message);
+      }
+    }
+
+    document.getElementById("btn-play").onclick = () => runAction("start_pie", "start_pie", { simulate: false, settle_frames: 6 });
+    document.getElementById("btn-sie").onclick = () => runAction("start_sie", "start_pie", { simulate: true, settle_frames: 6 });
+    document.getElementById("btn-stop").onclick = () => runAction("stop_pie", "stop_pie", {});
+    document.getElementById("btn-frame").onclick = () => refreshFrame(1);
+    document.getElementById("btn-trim").onclick = () => runAction("trim_memory", "trim_memory", { flush_rendering: true });
+    document.getElementById("btn-clear").onclick = () => { logEl.textContent = ""; };
+
+    document.getElementById("btn-grid").onclick = async () => {
+      gridOn = !gridOn;
+      document.getElementById("btn-grid").textContent = `Grid: ${gridOn ? "On" : "Off"}`;
+      await runAction("set_view_mode", "set_view_mode", { grid: gridOn });
+    };
+
+    document.getElementById("btn-live").onclick = () => {
+      liveOn = !liveOn;
+      document.getElementById("btn-live").textContent = `Live Stream: ${liveOn ? "On" : "Off"}`;
+    };
+
+    document.getElementById("sel-viewmode").onchange = async (e) => {
+      const v = e.target.value;
+      if (v.startsWith("buf:")) {
+        await runAction("buffer", "set_view_mode", { mode: "visualize_buffer", buffer: v.slice(4) });
+      } else {
+        await runAction("view_mode", "set_view_mode", { mode: v });
+      }
+    };
+
+    document.querySelectorAll("[data-rpc]").forEach((btn) => {
+      btn.onclick = () => {
+        document.getElementById("rpc-input").value = btn.dataset.rpc;
+        document.getElementById("btn-send").click();
+      };
+    });
+
+    document.getElementById("btn-send").onclick = async () => {
+      try {
+        const parsed = JSON.parse(document.getElementById("rpc-input").value);
+        await runAction(parsed.method, parsed.method, parsed.params || {});
+      } catch (err) {
+        appendLog("RPC ERROR", err.message);
+      }
+    };
+
+    // Map browser KeyboardEvent.code to UE FKey names for live remote play.
+    function mapKey(e) {
+      if (/^Key[A-Z]$/.test(e.code)) return e.code.slice(3);
+      if (/^Digit[0-9]$/.test(e.code)) return e.code.slice(5);
+      const map = {
+        Space: "SpaceBar", Enter: "Enter", Escape: "Escape", Tab: "Tab",
+        ShiftLeft: "LeftShift", ShiftRight: "RightShift",
+        ControlLeft: "LeftControl", ArrowUp: "Up", ArrowDown: "Down",
+        ArrowLeft: "Left", ArrowRight: "Right",
+      };
+      return map[e.code] || "";
+    }
+
+    paneEl.addEventListener("keydown", (e) => {
+      const k = mapKey(e);
+      if (!k) return;
+      e.preventDefault();
+      callRpc("send_key", { key: k, action: "down" }).catch(() => {});
+    });
+    paneEl.addEventListener("keyup", (e) => {
+      const k = mapKey(e);
+      if (!k) return;
+      e.preventDefault();
+      callRpc("send_key", { key: k, action: "up" }).then(() => refreshFrame(0)).catch(() => {});
+    });
+    paneEl.addEventListener("mousedown", (e) => {
+      paneEl.focus();
+      dragging = true;
+      lastX = e.clientX;
+      lastY = e.clientY;
+      const btn = e.button === 2 ? "right" : (e.button === 1 ? "middle" : "left");
+      callRpc("send_mouse", { action: "down", button: btn, x: e.offsetX, y: e.offsetY }).catch(() => {});
+    });
+    window.addEventListener("mouseup", (e) => {
+      if (!dragging) return;
+      dragging = false;
+      const btn = e.button === 2 ? "right" : (e.button === 1 ? "middle" : "left");
+      callRpc("send_mouse", { action: "up", button: btn }).then(() => refreshFrame(0)).catch(() => {});
+    });
+    paneEl.addEventListener("mousemove", (e) => {
+      if (!dragging) return;
+      const dx = e.clientX - lastX;
+      const dy = e.clientY - lastY;
+      lastX = e.clientX;
+      lastY = e.clientY;
+      callRpc("send_mouse", { action: "move", dx, dy }).catch(() => {});
+    });
+    paneEl.addEventListener("contextmenu", (e) => e.preventDefault());
+
+    setInterval(() => { refreshStatus(); }, 2500);
+    setInterval(() => { if (liveOn) refreshFrame(0); }, 250);
+
+    // Initial boot poll
+    (async () => {
+      await refreshStatus();
+      await refreshFrame(2);
+    })();
+  </script>
+</body>
+</html>

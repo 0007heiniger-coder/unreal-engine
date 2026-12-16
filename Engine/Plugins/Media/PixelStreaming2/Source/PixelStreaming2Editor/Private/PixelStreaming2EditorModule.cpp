@@ -26,6 +26,7 @@
 #include "Widgets/Notifications/SNotificationList.h"
 #include "Logging.h"
 #include "IPixelStreaming2Module.h"
+#include "Misc/AgentMode.h"
 #include "UtilsAsync.h"
 #include "LevelEditor.h"
 
@@ -47,8 +48,18 @@ namespace
 	}
 	void ResizeViewport(int Width, int Height)
 	{
+		if (UE::AgentMode::IsAgentEditorEnabled() || !FModuleManager::Get().IsModuleLoaded("LevelEditor"))
+		{
+			ResizeEditor(Width, Height);
+			return;
+		}
 		FLevelEditorModule& LevelEditorModule = FModuleManager::GetModuleChecked<FLevelEditorModule>("LevelEditor");
 		const TSharedPtr<SLevelViewport>  Viewport = LevelEditorModule.GetFirstActiveLevelViewport();
+		if (!Viewport.IsValid())
+		{
+			ResizeEditor(Width, Height);
+			return;
+		}
 		const FLevelEditorViewportClient* ViewportClient = Viewport ? &Viewport->GetLevelViewportClient() : nullptr;
 		const TSharedPtr<SEditorViewport> ViewportWidget = ViewportClient ? ViewportClient->GetEditorViewportWidget() : nullptr;
 		const TSharedPtr<FSceneViewport>  SceneViewport = ViewportClient ? ViewportWidget->GetSceneViewport() : nullptr;
@@ -89,7 +100,10 @@ namespace UE::EditorPixelStreaming2
 
 		FPixelStreaming2Style::ReloadTextures();
 
-		Toolbar = MakeShared<FPixelStreaming2Toolbar>();
+		if (!UE::AgentMode::IsAgentEditorEnabled())
+		{
+			Toolbar = MakeShared<FPixelStreaming2Toolbar>();
+		}
 
 		if (UPixelStreaming2Delegates* Delegates = UPixelStreaming2Delegates::Get())
 		{
@@ -141,6 +155,27 @@ namespace UE::EditorPixelStreaming2
 			return;
 		}
 
+		if (UPixelStreaming2Delegates* Delegates = UPixelStreaming2Delegates::Get())
+		{
+			if (NewConnectionHandle.IsValid())
+			{
+				Delegates->OnNewConnectionNative.Remove(NewConnectionHandle);
+				NewConnectionHandle.Reset();
+			}
+			if (ClosedConnectionHandle.IsValid())
+			{
+				Delegates->OnClosedConnectionNative.Remove(ClosedConnectionHandle);
+				ClosedConnectionHandle.Reset();
+			}
+			if (AllConnectionsClosedHandle.IsValid())
+			{
+				Delegates->OnAllConnectionsClosedNative.Remove(AllConnectionsClosedHandle);
+				AllConnectionsClosedHandle.Reset();
+			}
+		}
+		ActiveStreamingPeers.store(0);
+		UE::AgentMode::SetStreamingActive(false);
+
 		StopStreaming();
 		StopSignalling(true);
 		AllowedClientIPs.Empty();
@@ -158,13 +193,36 @@ namespace UE::EditorPixelStreaming2
 		// Bind to start/stop streaming so we disable/restore relevant editor settings
 		EditorStreamer->OnStreamingStarted().AddLambda([this](IPixelStreaming2Streamer* Streamer) {
 			DisableCPUThrottlingSetting();
+			UE::AgentMode::SetStreamingActive(true);
 		});
 		EditorStreamer->OnStreamingStopped().AddLambda([this](IPixelStreaming2Streamer* Streamer) {
+			ActiveStreamingPeers.store(0);
+			UE::AgentMode::SetStreamingActive(false);
 			if (!IsEngineExitRequested())
 			{
 				RestoreCPUThrottlingSetting();
 			}
 		});
+
+		if (UE::AgentMode::IsAgentEditorEnabled())
+		{
+			if (UPixelStreaming2Delegates* Delegates = UPixelStreaming2Delegates::Get())
+			{
+				NewConnectionHandle = Delegates->OnNewConnectionNative.AddLambda([this](FString StreamerId, FString PeerId) {
+					const int32 Count = ActiveStreamingPeers.fetch_add(1) + 1;
+					UE::AgentMode::SetStreamingPeerCount(Count);
+				});
+				ClosedConnectionHandle = Delegates->OnClosedConnectionNative.AddLambda([this](FString StreamerId, FString PeerId) {
+					int32 Prev = ActiveStreamingPeers.load();
+					while (Prev > 0 && !ActiveStreamingPeers.compare_exchange_weak(Prev, Prev - 1)) {}
+					UE::AgentMode::SetStreamingPeerCount(FMath::Max(0, Prev - 1));
+				});
+				AllConnectionsClosedHandle = Delegates->OnAllConnectionsClosedNative.AddLambda([this](FString StreamerId) {
+					ActiveStreamingPeers.store(0);
+					UE::AgentMode::SetStreamingPeerCount(0);
+				});
+			}
+		}
 
 		/**
 		 * Called before the engine exits. Separate from OnPreExit as OnEnginePreExit occurs before shutting down any core modules.
@@ -204,7 +262,27 @@ namespace UE::EditorPixelStreaming2
 		IMainFrameModule::Get().OnMainFrameCreationFinished().AddLambda([&](TSharedPtr<SWindow> RootWindow, bool bIsRunningStartupDialog) {
 			MaybeResizeEditor(RootWindow);
 
-			if (UPixelStreaming2PluginSettings::CVarEditorStartOnLaunch.GetValueOnAnyThread())
+			if (UE::AgentMode::IsAgentEditorEnabled())
+			{
+				FString RemoteUrlParam;
+				const bool bHasExplicitRemoteUrl =
+					FParse::Value(FCommandLine::Get(), TEXT("PixelStreamingURL="), RemoteUrlParam) ||
+					FParse::Value(FCommandLine::Get(), TEXT("PixelStreamingIP="), RemoteUrlParam);
+				const bool bWantAgentStreaming =
+					bHasExplicitRemoteUrl ||
+					FParse::Param(FCommandLine::Get(), TEXT("AgentEditorPixelStreaming")) ||
+					UPixelStreaming2PluginSettings::CVarEditorStartOnLaunch.GetValueOnAnyThread();
+
+				if (bWantAgentStreaming)
+				{
+					if (bHasExplicitRemoteUrl)
+					{
+						UPixelStreaming2PluginSettings::CVarEditorUseRemoteSignallingServer->Set(true, ECVF_SetByCode);
+					}
+					StartStreaming(EPixelStreaming2EditorStreamTypes::Editor);
+				}
+			}
+			else if (UPixelStreaming2PluginSettings::CVarEditorStartOnLaunch.GetValueOnAnyThread())
 			{
 				EPixelStreaming2EditorStreamTypes Source = UE::PixelStreaming2::GetEnumFromCVar<EPixelStreaming2EditorStreamTypes>(UPixelStreaming2PluginSettings::CVarEditorSource);
 				StartStreaming(Source);
@@ -254,6 +332,12 @@ namespace UE::EditorPixelStreaming2
 					ResizeEditor(Width, Height);
 				}
 			});
+
+		if (UE::AgentMode::IsAgentEditorEnabled() && InStreamType == EPixelStreaming2EditorStreamTypes::LevelEditorViewport)
+		{
+			// Single-viewport -AgentEditor has no SLevelViewport; stream the composited bare editor window cleanly (covers Edit Mode + in-window PIE).
+			InStreamType = EPixelStreaming2EditorStreamTypes::Editor;
+		}
 
 		switch (InStreamType)
 		{

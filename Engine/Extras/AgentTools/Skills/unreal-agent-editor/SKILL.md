@@ -15,12 +15,14 @@ description: Launch, configure, and drive the lightweight single-viewport -Agent
 
 | Goal | Recommended launch flags | Typical footprint (Mac arm64, `LowSpecBench`) |
 | --- | --- | --- |
-| Pure static-mesh / lighting / material render check (no skeletal anims) | `-AgentEditor -AgentEditorPreset=static -RenderOffScreen -NoSound` | **~4 plugins**, ~2.1–2.2 GB RSS, ~8–11s warm boot |
+| Pure static-mesh / lighting / material render check (no skeletal anims) | `-AgentEditor -AgentEditorPreset=static -RenderOffScreen -NoSound` | **3 plugins**, ~2.1–2.2 GB RSS, ~8–11s warm boot |
 | Default scene inspection, actor editing, viewport capture, PIE/SIE | `-AgentEditor -RenderOffScreen -NoSound` | **11 plugins**, ~2.2 GB RSS, ~10–12s warm boot |
+| Low-RAM / high-density cloud session (`384 MB` tex pool + lean RT/CSM) | `-AgentEditor -AgentEditorLowMem -RenderOffScreen -NoSound` | Tighter VRAM/tex pool + auto GC trim on map/PIE |
 | Interactive agent session with MCP + SceneCapture + FileSystem + Python | `-AgentEditor -RenderOffScreen -NoSound -ModelContextProtocolPort=38921` | **19 plugins**, ~2.2 GB RSS, ~9–10s warm boot |
 | Playable local preview window (visible GPU window for human + agent) | `-AgentEditor -ResX=1280 -ResY=720` *(omit `-RenderOffScreen`)* | 1 bare resizable window, full PIE input |
+| Standalone trimmed `AgentEditor` binary (auto-enables `-AgentEditor`) | `Engine/Binaries/<Platform>/AgentEditor MyProject.uproject -RenderOffScreen` | Built via `AgentEditor.Target.cs` (no `UnrealEditor` handoff) |
+| Remote thin-client WebRTC + HTTP gateway (server GPU -> browser) | `python3 Engine/Extras/AgentTools/AgentEditorServer/agent_editor_gateway.py --binary ... --project ...` | Browser viewer + PIE play + peer-aware idle scaling |
 | Blueprint/Material/Interchange MCP tools (`EditorToolset`) | `-AgentEditor -RenderOffScreen -ModelContextProtocolPort=38921 -AgentEditorPreset=full-mcp` | ~61 plugins (+Interchange/Niagara/HairStrands/Modeling) |
-| Remote thin-client WebRTC streaming (server GPU -> browser) | `-AgentEditor -RenderOffScreen -AgentEditorPreset=streaming -PixelStreamingURL=ws://...` | Adds `PixelStreaming2` |
 | Non-visual commandlet / cook / Python batch with zero rendering | See `unreal-headless-run` (`-AgentMode -nullrhi`) | Fastest when no GPU frames are needed |
 
 ---
@@ -62,6 +64,9 @@ Combine freely, e.g. `-AgentEditorPreset=vfx,audio` or `-AgentEditorPreset=stati
 | `-AgentEditorAllTargetPlatforms` | Load all cross-platform TargetPlatform/ShaderFormat modules and allow `UBT ValidatePlatforms` (host-only by default) |
 | `-AgentEditorEnableTrace` | Re-enable `UnrealTraceServer` / trace auto-start (disabled by default) |
 | `-AgentEditorIdleHz=<N>` | Set idle Edit Mode tick cap in Hz (default `15`; `0` disables throttling; CVar `AgentEditor.IdleTickRate`) |
+| `-AgentEditorLowMem` | Apply tight VRAM/texture/render-target/shadow pool caps (`384 MB` tex pool, `128 MB` RT pool min, CVar `AgentEditor.LowMem`) |
+| `-AgentEditorTexturePoolMB=<N>` | Cap `r.Streaming.PoolSize` to `<N>` MB (CVar `AgentEditor.TexturePoolSizeMB`) |
+| `-AgentEditorNoTrimMemory` | Disable automatic GC + allocator trim on `stop_pie` and `load_map` |
 | `-ResX=<W> -ResY=<H>` | Exact single-viewport size (defaults to `1280x720`) |
 | `-RenderOffScreen` | Headless GPU render target without popping up an OS window |
 
@@ -126,15 +131,21 @@ Executes each JSON-RPC line sequentially (ignoring blank lines and `#` / `//` co
 | `save_map` | `{}` | Save the current level |
 | `get_camera` | `{}` | Get `[x,y,z]`, `[pitch,yaw,roll]`, `fov` |
 | `set_camera` | `{"location":[x,y,z], "rotation":[p,y,r], "fov":65}` | Move viewport camera and queue settle frames |
-| `set_view_mode` | `{"mode":"lit"|"unlit"|"wireframe"|"detail_lighting"|"lighting_only"|"shader_complexity", "game_view":bool, "grid":bool}` | Configure viewport rendering mode & overlays |
+| `set_view_mode` | `{"mode":"lit"|"unlit"|"wireframe"|"detail_lighting"|"lighting_only"|"shader_complexity"|"visualize_buffer", "buffer":"BaseColor"|"Roughness"|"Metallic"|"WorldNormal"|"SceneDepth"|..., "game_view":bool, "grid":bool}` | Configure viewport rendering mode, G-buffer visualization, & overlays |
 | `set_realtime` | `{"enabled": true|false}` | Toggle continuous viewport rendering |
-| `capture` | `{"path":"/abs/frame.png", "settle_frames":4}` | Capture exact viewport backbuffer to PNG and return dimensions, byte size, and `non_black_ratio` |
+| `capture` | `{"path":"/abs/frame.png", "settle_frames":4, "buffer":"BaseColor"}` | Capture exact viewport backbuffer (or one-shot G-buffer visualization) to PNG and return dimensions, byte size, and `non_black_ratio` |
 | `list_actors` | `{"limit": 100, "class": "..."}` | List actors in active world (Edit or PIE) |
 | `spawn_actor` | `{"class":"StaticMeshActor", "mesh":"/Engine/BasicShapes/Cube.Cube", "location":[...], "rotation":[...], "scale":[...], "label":"MyCube"}` | Spawn actor in active world |
 | `set_actor_transform` | `{"name":"MyCube", "location":[...], "rotation":[...], "scale":[...]}` | Move/rotate/scale actor by name or label |
+| `get_actor_properties` | `{"name":"MyCube", "component":"", "filter":"", "limit":100}` | Inspect reflected UPROPERTY values on an actor or component |
+| `set_actor_property` | `{"name":"MyCube", "component":"", "property":"bHidden", "value":"True"}` | Modify any reflected UPROPERTY via `ImportText_Direct` + `PostEditChangeProperty` |
 | `destroy_actor` | `{"name":"MyCube"}` | Destroy actor by name or label |
 | `start_pie` | `{"simulate": false, "settle_frames": 8}` | Start in-window PIE (`simulate: false`) or SIE (`simulate: true`) |
-| `stop_pie` | `{}` | End PIE/SIE and restore Edit Mode camera |
+| `stop_pie` | `{}` | End PIE/SIE, restore Edit Mode camera, and trim memory |
+| `send_key` | `{"key":"W"|"SpaceBar"|..., "action":"press"|"down"|"up", "hold_frames":6}` | Inject keyboard/button input into active PIE or Edit viewport |
+| `send_mouse` | `{"action":"move"|"down"|"up"|"click"|"wheel", "x":480, "y":270, "dx":10, "dy":0, "button":"left"}` | Inject mouse position, look delta (`MouseX`/`MouseY`), clicks, or wheel |
+| `send_axis` | `{"key":"Gamepad_LeftY"|"MouseX", "value":1.0, "frames":10}` | Hold an analog input axis for N frames, then release to 0 |
+| `trim_memory` | `{"flush_rendering": true}` | Trigger GC + render/streaming/allocator trim and report `before_mb`/`after_mb`/`freed_mb` |
 | `wait_frames` | `{"frames": 10}` | Advance N rendered frames before replying |
 | `exec` | `{"command": "r.ScreenPercentage"}` | Run an Unreal console command and capture output |
 | `quit` | `{}` | Graceful clean shutdown (exit code `0`) |
@@ -163,3 +174,18 @@ Engine/Build/BatchFiles/Mac/Build.sh MyProjectEditor Mac Development -Project=/a
 
 - **macOS:** automatically routes Development/Debug linking through Angelo `ld64.lld` (`--ld-path=...`; Shipping keeps Apple `ld` unless `UE_MAC_FORCE_LLD=1`; opt out with `UE_MAC_USE_SYSTEM_LD=1` or `UE_DISABLE_COMPILER_TOOLCHAIN=1`).
 - **Linux:** automatically overlays Angelo Clang 24 + `ld.lld` while preserving the `LINUX_MULTIARCH_ROOT` glibc/`libc++` sysroot.
+
+---
+
+## 6. Standalone Trimmed `AgentEditor` Binary & Server-Side Hosting
+
+- **Build standalone `AgentEditor` binary:**
+  ```bash
+  COMPILER_TOOLCHAIN_LLVM_DIR="$HOME/.compiler-toolchain/llvm" \
+    Engine/Build/BatchFiles/Mac/Build.sh AgentEditor Mac Development
+  ```
+  Produces `Engine/Binaries/Mac/AgentEditor` (auto-enables `-AgentEditor` without extra flags and never hands off to `UnrealEditor`). For headless Linux GPU containers, run `Engine/Extras/AgentTools/AgentEditorServer/build_linux_agent_editor.sh` (enables `UE_AGENT_EDITOR_UNIQUE_BUILD=1` + `ApplyTrimProfile("AgentEditor")` + Angelo Clang 24 + `ld.lld`).
+- **Server-side Gateway + Thin-Client Web Viewer** (`Engine/Extras/AgentTools/AgentEditorServer/`):
+  - `agent_editor_gateway.py`: authenticated HTTP gateway (`/healthz`, `/readyz`, `/api/status`, `/api/frame.png`, `POST /api/rpc`) serving `web/index.html` (live viewport + Play/Simulate/Stop + ViewMode/G-buffer switcher + keyboard/mouse play forwarding + interactive JSON-RPC console).
+  - **Peer-aware `PixelStreaming2` scaling:** when launched with `-AgentEditorPixelStreaming` / `-PixelStreamingURL=ws://...`, `PixelStreaming2Editor` streams the composited single viewport across Edit Mode & PIE and reports active WebRTC peer count to `FAgentEditorHost` — waking continuous rendering when `peers > 0` and dropping back to idle on-demand `15 Hz` ticks when `peers == 0`.
+  - `Dockerfile`: non-root Ubuntu 24.04 Vulkan GPU container mounting read-only `/engine`, CoW `/project`, and shared Zen DDC `/ddc`.

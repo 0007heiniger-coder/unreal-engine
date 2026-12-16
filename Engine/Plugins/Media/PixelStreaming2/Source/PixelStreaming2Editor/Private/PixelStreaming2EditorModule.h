@@ -95,5 +95,10 @@ namespace UE::EditorPixelStreaming2
 		bool bOldCPUThrottlingSetting = false;
 		// Number of streamers that have requested the throttling be disabled
 		std::atomic<int> CpuThrottlingSetCount = 0;
+		// Active remote WebRTC peer count tracked for -AgentEditor peer-aware idle scaling
+		std::atomic<int32> ActiveStreamingPeers = 0;
+		FDelegateHandle NewConnectionHandle;
+		FDelegateHandle ClosedConnectionHandle;
+		FDelegateHandle AllConnectionsClosedHandle;
 	};
 } // namespace UE::EditorPixelStreaming2

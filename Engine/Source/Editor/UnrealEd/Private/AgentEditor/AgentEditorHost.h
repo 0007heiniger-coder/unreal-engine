@@ -181,11 +181,24 @@ namespace UE::AgentEditor
 
 		bool IsInPIE() const;
 		bool IsInSIE() const;
+		bool IsLowMemEnabled() const { return bLowMemMode; }
+
+		/** Apply -AgentEditorLowMem / -AgentEditorTexturePoolMB= VRAM and pool budgets. */
+		void ApplyLowMemoryBudgets();
+
+		/** Run GC + optional render/streaming/allocator trim to reclaim RAM & VRAM. */
+		void TrimMemory(bool bFlushRendering, double& OutBeforeMB, double& OutAfterMB);
+
+		/** Inject synthetic keyboard / mouse button input into active PIE or Edit viewport. */
+		bool InjectKeyEvent(const FKey& Key, EInputEvent EventType);
+
+		/** Inject synthetic analog axis / mouse delta input into active PIE or Edit viewport. */
+		bool InjectAxisEvent(const FKey& Key, float Delta, float DeltaTime, int32 NumSamples = 1);
 
 		/**
 		 * Returns the desired max engine tick rate (Hz) for -AgentEditor mode:
-		 * 0.0f (uncapped/normal) while active (PIE, SIE, realtime, settle frames, CLI work, or recent user input),
-		 * or AgentEditor.IdleTickRate (default 15 Hz) when idle in Edit Mode to cut idle CPU to ~1-3%.
+		 * 0.0f (uncapped/normal) while active (PIE, SIE, realtime, connected streaming peers, settle frames, CLI work, or recent user input),
+		 * or AgentEditor.IdleTickRate (default 15 Hz) when idle in Edit Mode to cut idle CPU to ~8%.
 		 */
 		float GetDesiredMaxTickRate() const;
 
@@ -196,6 +209,9 @@ namespace UE::AgentEditor
 		bool TickHost(float DeltaTime);
 
 		bool bInitialized = false;
+		bool bLowMemMode = false;
+		bool bExplicitRealtime = false;
+		bool bStreamingForcedRealtime = false;
 		FIntPoint DesiredResolution = FIntPoint(1280, 720);
 		TStrongObjectPtr<UTypedElementSelectionSet> SelectionSet;
 		TUniquePtr<FAgentEditorMainFrameProvider> MainFrameProvider;

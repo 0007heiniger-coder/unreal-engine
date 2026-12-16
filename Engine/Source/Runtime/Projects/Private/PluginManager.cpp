@@ -1683,19 +1683,31 @@ bool FPluginManager::FindTargetPlugins(FPluginDiscoveryContext& Context)
 						bAllowEnginePluginsEnabledByDefault = false;
 					}
 
-					for (const TPair<FString, bool>& Pair : Receipt->PluginNameToEnabledState)
+					// For the standalone AgentEditor binary receipt, its EnablePlugins list is the compiled-in
+					// superset (Core + MCP + PixelStreaming2). Unless -AgentEditorAllPlugins is passed, defer
+					// runtime activation to the -AgentEditor allowlist/preset/denylist block below so unused
+					// compiled-in plugins (e.g. PixelStreaming2, MCP, AnimationData in static mode) stay unloaded.
+					const bool bDeferAgentEditorReceipt =
+						UE::AgentMode::IsAgentEditorEnabled() &&
+						!FParse::Param(FCommandLine::Get(), TEXT("AgentEditorAllPlugins")) &&
+						Receipt->TargetName.Equals(TEXT("AgentEditor"), ESearchCase::IgnoreCase);
+
+					if (!bDeferAgentEditorReceipt)
 					{
-						const FString& PluginName = Pair.Key;
-						const bool bEnabled = Pair.Value;
-						if (!Context.ConfiguredPluginNames.Contains(PluginName))
+						for (const TPair<FString, bool>& Pair : Receipt->PluginNameToEnabledState)
 						{
-							if (!ConfigureEnabledPluginForCurrentTarget(FPluginReferenceDescriptor(PluginName, bEnabled), Context.EnabledPlugins,
-								SourceDescription, Context.AllowedOptionalDependencies))
+							const FString& PluginName = Pair.Key;
+							const bool bEnabled = Pair.Value;
+							if (!Context.ConfiguredPluginNames.Contains(PluginName))
 							{
-								bOutError = true;
-								break;
+								if (!ConfigureEnabledPluginForCurrentTarget(FPluginReferenceDescriptor(PluginName, bEnabled), Context.EnabledPlugins,
+									SourceDescription, Context.AllowedOptionalDependencies))
+								{
+									bOutError = true;
+									break;
+								}
+								Context.ConfiguredPluginNames.Add(PluginName);
 							}
-							Context.ConfiguredPluginNames.Add(PluginName);
 						}
 					}
 
@@ -2874,6 +2886,23 @@ bool FPluginManager::ConfigureEnabledPluginForTarget(const FPluginReferenceDescr
 			// that are only referenced by culled Editor UI modules (never linked by Runtime/UncookedOnly binaries).
 			if (UE::AgentMode::IsAgentEditorEnabled() && !FParse::Param(FCommandLine::Get(), TEXT("AgentEditorAllPlugins")))
 			{
+				auto IsStaticPresetActive = []() -> bool
+				{
+					FString PresetsStr;
+					if (FParse::Value(FCommandLine::Get(), TEXT("AgentEditorPreset="), PresetsStr, /*bShouldStopOnSeparator=*/false))
+					{
+						TArray<FString> Parts;
+						PresetsStr.ParseIntoArray(Parts, TEXT(","), true);
+						for (FString& Part : Parts)
+						{
+							if (Part.TrimStartAndEnd().Equals(TEXT("static"), ESearchCase::IgnoreCase))
+							{
+								return true;
+							}
+						}
+					}
+					return false;
+				};
 				const bool bPruneAgentEditorTransitiveDep =
 					(Plugin.GetName() == TEXT("ControlRig") &&
 						(NextReference.Name == TEXT("LevelSequenceEditor") ||
@@ -2883,7 +2912,10 @@ bool FPluginManager::ConfigureEnabledPluginForTarget(const FPluginReferenceDescr
 					(Plugin.GetName() == TEXT("GameplayInsights") &&
 						(NextReference.Name == TEXT("UdpMessaging") ||
 						 NextReference.Name == TEXT("SlateIM") ||
-						 NextReference.Name == TEXT("DebugDraw")));
+						 NextReference.Name == TEXT("DebugDraw"))) ||
+					(Plugin.GetName() == TEXT("EnhancedInput") &&
+						NextReference.Name == TEXT("DataValidation") &&
+						IsStaticPresetActive());
 				if (bPruneAgentEditorTransitiveDep)
 				{
 					UE_LOGF(LogPluginManager, Verbose, "AgentEditor: pruning UI-only transitive dependency '%ls' from plugin '%ls'.",
@@ -3092,10 +3124,31 @@ bool FPluginManager::TryLoadModulesForPlugin( const FPlugin& Plugin, const ELoad
 	if (UE::AgentMode::IsAgentEditorEnabled() && !FParse::Param(FCommandLine::Get(), TEXT("AgentEditorAllPlugins")))
 	{
 		const bool bIncludeTests = FParse::Param(FCommandLine::Get(), TEXT("AgentEditorIncludeTestModules"));
-		auto ShouldSkipAgentEditorModule = [bIncludeTests](const FModuleDescriptor& Mod) -> bool
+		bool bStaticPreset = false;
+		{
+			FString PresetsStr;
+			if (FParse::Value(FCommandLine::Get(), TEXT("AgentEditorPreset="), PresetsStr, /*bShouldStopOnSeparator=*/false))
+			{
+				TArray<FString> Parts;
+				PresetsStr.ParseIntoArray(Parts, TEXT(","), true);
+				for (FString& Part : Parts)
+				{
+					if (Part.TrimStartAndEnd().Equals(TEXT("static"), ESearchCase::IgnoreCase))
+					{
+						bStaticPreset = true;
+						break;
+					}
+				}
+			}
+		}
+		auto ShouldSkipAgentEditorModule = [bIncludeTests, bStaticPreset](const FModuleDescriptor& Mod) -> bool
 		{
 			const FString ModName = Mod.Name.ToString();
 			if (!bIncludeTests && ModName.EndsWith(TEXT("Tests"), ESearchCase::CaseSensitive))
+			{
+				return true;
+			}
+			if (bStaticPreset && Mod.Name == FName(TEXT("InputBlueprintNodes")))
 			{
 				return true;
 			}
