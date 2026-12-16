@@ -3863,8 +3863,10 @@ void UEditorEngine::SelectLevelInLevelBrowser( bool bDeselectOthers )
 		}
 	}
 
-	FLevelEditorModule& LevelEditorModule = FModuleManager::LoadModuleChecked<FLevelEditorModule>("LevelEditor");
-	LevelEditorModule.SummonWorldBrowserHierarchy();
+	if (FLevelEditorModule* LevelEditorModule = FModuleManager::Get().GetModulePtr<FLevelEditorModule>("LevelEditor"))
+	{
+		LevelEditorModule->SummonWorldBrowserHierarchy();
+	}
 }
 
 void UEditorEngine::DeselectLevelInLevelBrowser()
@@ -3878,8 +3880,10 @@ void UEditorEngine::DeselectLevelInLevelBrowser()
 		}
 	}
 	
-	FLevelEditorModule& LevelEditorModule = FModuleManager::LoadModuleChecked<FLevelEditorModule>("LevelEditor");
-	LevelEditorModule.SummonWorldBrowserHierarchy();
+	if (FLevelEditorModule* LevelEditorModule = FModuleManager::Get().GetModulePtr<FLevelEditorModule>("LevelEditor"))
+	{
+		LevelEditorModule->SummonWorldBrowserHierarchy();
+	}
 }
 
 void UEditorEngine::SelectAllActorsWithClass( bool bArchetype )

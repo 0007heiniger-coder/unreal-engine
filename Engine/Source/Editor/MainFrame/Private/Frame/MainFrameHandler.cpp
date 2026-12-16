@@ -2,6 +2,7 @@
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
 #include "Frame/MainFrameHandler.h"
+#include "Misc/AgentMode.h"
 #include "HAL/FileManager.h"
 #include "ThumbnailRendering/ThumbnailManager.h"
 #include "Frame/RootWindowLocation.h"
@@ -19,8 +20,24 @@ FAutoConsoleVariableRef CVarShowRestoreAssetsPromptInPIE(TEXT("Mainframe.ShowRes
 
 void FMainFrameHandler::ShowMainFrameWindow(TSharedRef<SWindow> Window, const bool bStartImmersive, const bool bStartPIE) const
 {
-	// Make sure viewport windows are maximized/immersed if they need to be
-	FLevelEditorModule& LevelEditor = FModuleManager::GetModuleChecked< FLevelEditorModule >( TEXT( "LevelEditor" ) );
+	// In -AgentEditor mode (or when LevelEditor is not loaded), show the single bare window directly
+	// without routing through LevelEditor tab/viewport chrome.
+	FLevelEditorModule* LevelEditor = UE::AgentMode::IsAgentEditorEnabled()
+		? nullptr
+		: FModuleManager::Get().GetModulePtr<FLevelEditorModule>(TEXT("LevelEditor"));
+	if (!LevelEditor)
+	{
+		Window->ShowWindow();
+		if (bStartPIE && GEditor)
+		{
+			FRequestPlaySessionParams SessionParams;
+			SessionParams.WorldType = EPlaySessionWorldType::PlayInEditor;
+			SessionParams.SessionDestination = EPlaySessionDestinationType::InProcess;
+			GEditor->RequestPlaySession(SessionParams);
+			Window->BringToFront(true);
+		}
+		return;
+	}
 
 	if( bStartPIE )
 	{
@@ -32,17 +49,17 @@ void FMainFrameHandler::ShowMainFrameWindow(TSharedRef<SWindow> Window, const bo
 			const bool bForceGameView = true;
 
 			// Start level viewport initially in immersive mode
-			LevelEditor.GoImmersiveWithActiveLevelViewport( bForceGameView );
+			LevelEditor->GoImmersiveWithActiveLevelViewport( bForceGameView );
 		}
 
-		LevelEditor.StartPlayInEditorSession();
+		LevelEditor->StartPlayInEditorSession();
 		Window->ShowWindow();
 		// Ensure the window is at the front or else we could end up capturing and locking the mouse to a window that isn't visible
 		bool bForceWindowToFront = true;
 		Window->BringToFront( bForceWindowToFront );
 
 		// Need to register after the window is shown or else we cant capture the mouse
-		TSharedPtr<IAssetViewport> Viewport = LevelEditor.GetFirstActiveViewport();
+		TSharedPtr<IAssetViewport> Viewport = LevelEditor->GetFirstActiveViewport();
 		Viewport->RegisterGameViewportIfPIE();
 
 		if (!bStartImmersive)
@@ -65,7 +82,7 @@ void FMainFrameHandler::ShowMainFrameWindow(TSharedRef<SWindow> Window, const bo
 			const bool bForceGameView = true;
 
 			// Start level viewport initially in immersive mode
-			LevelEditor.GoImmersiveWithActiveLevelViewport( bForceGameView );
+			LevelEditor->GoImmersiveWithActiveLevelViewport( bForceGameView );
 		}
 
 		// Show the window!
@@ -80,7 +97,7 @@ void FMainFrameHandler::ShowMainFrameWindow(TSharedRef<SWindow> Window, const bo
 		else
 		{
 			// Focus the level editor viewport
-			LevelEditor.FocusViewport();
+			LevelEditor->FocusViewport();
 
 			if(ShowRestoreAssetsPromptOnStartup)
 			{

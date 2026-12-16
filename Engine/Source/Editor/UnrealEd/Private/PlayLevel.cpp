@@ -2,6 +2,8 @@
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
 #include "PlayLevel.h"
+#include "AgentEditor/AgentEditorHost.h"
+#include "Misc/AgentMode.h"
 #include "Editor/EditorEngineDelegates.h"
 #include "PlaySessionUrlOptions.h"
 #include "HAL/FileManager.h"
@@ -1983,17 +1985,27 @@ FSceneViewport* UEditorEngine::GetGameSceneViewport(UGameViewportClient* Viewpor
 
 FViewport* UEditorEngine::GetActiveViewport()
 {
-	// Get the Level editor module and request the Active Viewport.
-	FLevelEditorModule& LevelEditorModule = FModuleManager::Get().GetModuleChecked<FLevelEditorModule>( TEXT("LevelEditor") );
-
-	TSharedPtr<IAssetViewport> ActiveLevelViewport = LevelEditorModule.GetFirstActiveViewport();
-
-	if ( ActiveLevelViewport.IsValid() )
+	if (UE::AgentMode::IsAgentEditorEnabled())
 	{
-		return ActiveLevelViewport->GetActiveViewport();
+		if (FViewport* AgentViewport = UE::AgentEditor::FAgentEditorHost::Get().GetActiveViewport())
+		{
+			return AgentViewport;
+		}
+		return GCurrentLevelEditingViewportClient ? GCurrentLevelEditingViewportClient->Viewport : nullptr;
 	}
-	
-	return nullptr;
+
+	// Get the Level editor module and request the Active Viewport.
+	if (FLevelEditorModule* LevelEditorModule = FModuleManager::Get().GetModulePtr<FLevelEditorModule>(TEXT("LevelEditor")))
+	{
+		TSharedPtr<IAssetViewport> ActiveLevelViewport = LevelEditorModule->GetFirstActiveViewport();
+
+		if (ActiveLevelViewport.IsValid())
+		{
+			return ActiveLevelViewport->GetActiveViewport();
+		}
+	}
+
+	return GCurrentLevelEditingViewportClient ? GCurrentLevelEditingViewportClient->Viewport : nullptr;
 }
 
 FViewport* UEditorEngine::GetPIEViewport()
@@ -2616,6 +2628,18 @@ void UEditorEngine::StartPlayInEditorSession(FRequestPlaySessionParams& InReques
 	// This reflects that the user has tried to launch a PIE session, but it may still
 	// create one-or-more new processes depending on multiplayer settings.
 	check(InRequestParams.SessionDestination == EPlaySessionDestinationType::InProcess);
+
+	// In -AgentEditor mode, default in-process PIE/SIE sessions into the single chromeless viewport
+	// so Edit Mode, PIE, and SIE seamlessly share one SWindow without spawning extra windows.
+	if (UE::AgentMode::IsAgentEditorEnabled()
+		&& !InRequestParams.DestinationSlateViewport.IsSet()
+		&& !InRequestParams.CustomPIEWindow.IsValid())
+	{
+		if (TSharedPtr<IAssetViewport> AgentViewport = UE::AgentEditor::FAgentEditorHost::Get().GetAssetViewport())
+		{
+			InRequestParams.DestinationSlateViewport = AgentViewport;
+		}
+	}
 
 	// Broadcast PreBeginPIE before checks that might block PIE below (BeginPIE is broadcast below after the checks)
 	FEditorDelegates::PreBeginPIE.Broadcast(InRequestParams.WorldType == EPlaySessionWorldType::SimulateInEditor);

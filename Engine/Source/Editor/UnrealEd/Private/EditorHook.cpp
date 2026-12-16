@@ -25,28 +25,32 @@ void UUnrealEdEngine::UpdateFloatingPropertyWindows(bool bForceRefresh, bool bNo
 {
 	if (const UTypedElementSelectionSet* SelectionSet = GetSelectedActors()->GetElementSelectionSet())
 	{
-		FLevelEditorModule& LevelEditor = FModuleManager::LoadModuleChecked<FLevelEditorModule>(TEXT("LevelEditor"));
-		LevelEditor.BroadcastElementSelectionChanged(SelectionSet, bForceRefresh);
-
-		if (bNotifyActorSelectionChanged)
+		if (FLevelEditorModule* LevelEditor = FModuleManager::Get().GetModulePtr<FLevelEditorModule>(TEXT("LevelEditor")))
 		{
-			// Assemble a set of valid selected actors.
-			TArray<UObject*> SelectedActors;
-			SelectionSet->ForEachSelectedObject<AActor>([&SelectedActors](AActor* InActor)
+			LevelEditor->BroadcastElementSelectionChanged(SelectionSet, bForceRefresh);
+
+			if (bNotifyActorSelectionChanged)
 			{
-				if (IsValidChecked(InActor))
+				// Assemble a set of valid selected actors.
+				TArray<UObject*> SelectedActors;
+				SelectionSet->ForEachSelectedObject<AActor>([&SelectedActors](AActor* InActor)
 				{
-					SelectedActors.Add(InActor);
-				}
-				return true;
-			});
-			LevelEditor.BroadcastActorSelectionChanged(SelectedActors, bForceRefresh);
+					if (IsValidChecked(InActor))
+					{
+						SelectedActors.Add(InActor);
+					}
+					return true;
+				});
+				LevelEditor->BroadcastActorSelectionChanged(SelectedActors, bForceRefresh);
+			}
 		}
 	}
 }
 
 void UUnrealEdEngine::UpdateFloatingPropertyWindowsFromActorList(const TArray<AActor*>& ActorList, bool bForceRefresh)
 {
-	FLevelEditorModule& LevelEditor = FModuleManager::LoadModuleChecked<FLevelEditorModule>(TEXT("LevelEditor"));
-	LevelEditor.BroadcastOverridePropertyEditorSelection(ActorList, bForceRefresh);
+	if (FLevelEditorModule* LevelEditor = FModuleManager::Get().GetModulePtr<FLevelEditorModule>(TEXT("LevelEditor")))
+	{
+		LevelEditor->BroadcastOverridePropertyEditorSelection(ActorList, bForceRefresh);
+	}
 }

@@ -2,11 +2,13 @@
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
 #include "Editor/UnrealEdEngine.h"
+#include "AgentEditor/AgentEditorHost.h"
 #include "HAL/PlatformFileManager.h"
 #include "HAL/FileManager.h"
 #include "Misc/FileHelper.h"
 #include "Misc/ConfigCacheIni.h"
 #include "Misc/CoreDelegates.h"
+#include "Misc/AgentMode.h"
 #include "Misc/App.h"
 #include "Model.h"
 #include "Modules/ModuleManager.h"
@@ -99,14 +101,22 @@ void UUnrealEdEngine::Init(IEngineLoop* InEngineLoop)
 
 	RebuildTemplateMapData();
 
+	const bool bIsAgentEditor = UE::AgentMode::IsAgentEditorEnabled();
+
 	// Build databases used by source code navigation
-	FSourceCodeNavigation::Initialize();
+	if (!bIsAgentEditor)
+	{
+		FSourceCodeNavigation::Initialize();
+	}
 
 	PackageAutoSaver.Reset(new FPackageAutoSaver);
-	PackageAutoSaver->LoadRestoreFile();	
+	if (!bIsAgentEditor)
+	{
+		PackageAutoSaver->LoadRestoreFile();
+	}
 
 #if !UE_BUILD_DEBUG
-	if( !GEditorSettingsIni.IsEmpty() )
+	if (!bIsAgentEditor && !GEditorSettingsIni.IsEmpty())
 	{
 		// We need the game agnostic ini for this code
 		PerformanceMonitor = new FPerformanceMonitor;
@@ -175,7 +185,7 @@ void UUnrealEdEngine::Init(IEngineLoop* InEngineLoop)
 	}
 
 	// register details panel customizations
-	if (!HasAnyFlags(RF_ClassDefaultObject))
+	if (!HasAnyFlags(RF_ClassDefaultObject) && !bIsAgentEditor)
 	{
 		FPropertyEditorModule& PropertyModule = FModuleManager::LoadModuleChecked<FPropertyEditorModule>("PropertyEditor");
 
@@ -223,7 +233,8 @@ void UUnrealEdEngine::Init(IEngineLoop* InEngineLoop)
 		}
 	}
 
-	if (!IsRunningCommandlet())
+	const bool bAllowCookServer = !bIsAgentEditor || FParse::Param(FCommandLine::Get(), TEXT("EnableCookOnTheFly"));
+	if (!IsRunningCommandlet() && bAllowCookServer)
 	{
 		UEditorExperimentalSettings const* ExperimentalSettings = GetDefault<UEditorExperimentalSettings>();
 		UCookerSettings const* CookerSettings = GetDefault<UCookerSettings>();
@@ -546,8 +557,8 @@ void UUnrealEdEngine::Tick(float DeltaSeconds, bool bIdleMode)
 	// Increment the "seconds since last autosave" counter, then try to autosave.
 	if (!GSlowTaskOccurred)
 	{
-		// Don't increment autosave count while in game/pie/automation testing
-		const bool PauseAutosave = (PlayWorld != nullptr) || GIsAutomationTesting;
+		// Don't increment autosave count while in game/pie/automation testing or AgentEditor mode
+		const bool PauseAutosave = (PlayWorld != nullptr) || GIsAutomationTesting || UE::AgentMode::IsAgentEditorEnabled();
 		if (!PauseAutosave && PackageAutoSaver.Get())
 		{
 			PackageAutoSaver->UpdateAutoSaveCount(DeltaSeconds);
@@ -566,7 +577,7 @@ void UUnrealEdEngine::Tick(float DeltaSeconds, bool bIdleMode)
 	}
 	bFirstTick = false;
 
-	if(PackageAutoSaver.Get())
+	if (PackageAutoSaver.Get() && !UE::AgentMode::IsAgentEditorEnabled())
 	{
 		PackageAutoSaver->AttemptAutoSave();
 	}
@@ -859,10 +870,12 @@ void UUnrealEdEngine::ShowActorProperties()
 		bHasUnlockedViews = PropertyEditorModule.HasUnlockedDetailViews();
 	
 		// If the slate main frame is shown, summon a new property viewer in the Level editor module
-		if(MainFrameModule.IsWindowInitialized())
+		if (MainFrameModule.IsWindowInitialized())
 		{
-			FLevelEditorModule& LevelEditorModule = FModuleManager::GetModuleChecked<FLevelEditorModule>( TEXT("LevelEditor") );
-			LevelEditorModule.SummonSelectionDetails();
+			if (FLevelEditorModule* LevelEditorModule = FModuleManager::Get().GetModulePtr<FLevelEditorModule>(TEXT("LevelEditor")))
+			{
+				LevelEditorModule->SummonSelectionDetails();
+			}
 		}
 
 		if( !bHasUnlockedViews )
@@ -1003,23 +1016,34 @@ void UUnrealEdEngine::OnHISMTreeBuilt(UHierarchicalInstancedStaticMeshComponent*
 
 void UUnrealEdEngine::RedrawLevelEditingViewports(bool bInvalidateHitProxies)
 {
-	// Redraw Slate based viewports
-	if( FModuleManager::Get().IsModuleLoaded("LevelEditor") )
+	if (UE::AgentMode::IsAgentEditorEnabled())
 	{
-		FLevelEditorModule& LevelEditor = FModuleManager::GetModuleChecked<FLevelEditorModule>( "LevelEditor" );
-		LevelEditor.BroadcastRedrawViewports( bInvalidateHitProxies );
+		UE::AgentEditor::FAgentEditorHost::Get().RequestRedraw(bInvalidateHitProxies);
+		return;
 	}
 
+	// Redraw Slate based viewports
+	if (FModuleManager::Get().IsModuleLoaded("LevelEditor"))
+	{
+		FLevelEditorModule& LevelEditor = FModuleManager::GetModuleChecked<FLevelEditorModule>("LevelEditor");
+		LevelEditor.BroadcastRedrawViewports(bInvalidateHitProxies);
+	}
 }
 
 
 void UUnrealEdEngine::TakeHighResScreenShots()
 {
-	// Tell all viewports to take a screenshot
-	if( FModuleManager::Get().IsModuleLoaded("LevelEditor") )
+	if (UE::AgentMode::IsAgentEditorEnabled())
 	{
-		FLevelEditorModule& LevelEditor = FModuleManager::GetModuleChecked<FLevelEditorModule>( "LevelEditor" );
-		LevelEditor.BroadcastTakeHighResScreenShots( );
+		UE::AgentEditor::FAgentEditorHost::Get().TakeHighResScreenShot();
+		return;
+	}
+
+	// Tell all viewports to take a screenshot
+	if (FModuleManager::Get().IsModuleLoaded("LevelEditor"))
+	{
+		FLevelEditorModule& LevelEditor = FModuleManager::GetModuleChecked<FLevelEditorModule>("LevelEditor");
+		LevelEditor.BroadcastTakeHighResScreenShots();
 	}
 }
 
@@ -1207,8 +1231,12 @@ int32 UUnrealEdEngine::GetSpriteCategoryIndex( const FName& InSpriteCategory )
 void UUnrealEdEngine::ShowLightingStaticMeshInfoWindow()
 {
 	// first invoke the stats viewer tab
-	FLevelEditorModule& LevelEditorModule = FModuleManager::GetModuleChecked<FLevelEditorModule>( TEXT("LevelEditor") );
-	TSharedPtr<FTabManager> LevelEditorTabManager = LevelEditorModule.GetLevelEditorTabManager();
+	FLevelEditorModule* LevelEditorModule = FModuleManager::Get().GetModulePtr<FLevelEditorModule>(TEXT("LevelEditor"));
+	if (!LevelEditorModule)
+	{
+		return;
+	}
+	TSharedPtr<FTabManager> LevelEditorTabManager = LevelEditorModule->GetLevelEditorTabManager();
 	LevelEditorTabManager->TryInvokeTab(FName("LevelEditorStatsViewer"));
 
 	// then switch pages
@@ -1220,8 +1248,12 @@ void UUnrealEdEngine::ShowLightingStaticMeshInfoWindow()
 void UUnrealEdEngine::OpenSceneStatsWindow()
 {
 	// first invoke the stats viewer tab
-	FLevelEditorModule& LevelEditorModule = FModuleManager::GetModuleChecked<FLevelEditorModule>( TEXT("LevelEditor") );
-	TSharedPtr<FTabManager> LevelEditorTabManager = LevelEditorModule.GetLevelEditorTabManager();
+	FLevelEditorModule* LevelEditorModule = FModuleManager::Get().GetModulePtr<FLevelEditorModule>(TEXT("LevelEditor"));
+	if (!LevelEditorModule)
+	{
+		return;
+	}
+	TSharedPtr<FTabManager> LevelEditorTabManager = LevelEditorModule->GetLevelEditorTabManager();
 	LevelEditorTabManager->TryInvokeTab(FName("LevelEditorStatsViewer"));
 
 	// then switch pages
@@ -1233,8 +1265,12 @@ void UUnrealEdEngine::OpenSceneStatsWindow()
 void UUnrealEdEngine::OpenTextureStatsWindow()
 {
 	// first invoke the stats viewer tab
-	FLevelEditorModule& LevelEditorModule = FModuleManager::GetModuleChecked<FLevelEditorModule>( TEXT("LevelEditor") );
-	TSharedPtr<FTabManager> LevelEditorTabManager = LevelEditorModule.GetLevelEditorTabManager();
+	FLevelEditorModule* LevelEditorModule = FModuleManager::Get().GetModulePtr<FLevelEditorModule>(TEXT("LevelEditor"));
+	if (!LevelEditorModule)
+	{
+		return;
+	}
+	TSharedPtr<FTabManager> LevelEditorTabManager = LevelEditorModule->GetLevelEditorTabManager();
 	LevelEditorTabManager->TryInvokeTab(FName("LevelEditorStatsViewer"));
 
 	// then switch pages

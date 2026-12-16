@@ -2,6 +2,7 @@
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
 #include "MainFrameModule.h"
+#include "Misc/AgentMode.h"
 #include "Features/IModularFeatures.h"
 #include "Widgets/Text/STextBlock.h"
 #include "Widgets/Layout/SBorder.h"
@@ -373,7 +374,10 @@ void FMainFrameModule::CreateDefaultMainFrameAuxiliary(const bool bStartImmersiv
 		bool bShowStartupDialogInPlaceOfMainEditor = false;
 		TSharedPtr<SWidget> MainFrameContent;
 
-		FGameProjectGenerationModule::Get();
+		if (!UE::AgentMode::IsAgentEditorEnabled())
+		{
+			FGameProjectGenerationModule::Get();
+		}
 
 		TArray<IEditorMainFrameProvider*> MainFrameProviders = IModularFeatures::Get().GetModularFeatureImplementations<IEditorMainFrameProvider>(IEditorMainFrameProvider::GetModularFeatureName());		
 		for (IEditorMainFrameProvider* Provider: MainFrameProviders)
@@ -420,8 +424,9 @@ void FMainFrameModule::CreateDefaultMainFrameAuxiliary(const bool bStartImmersiv
 		TSharedPtr<SWindow> RootWindowPtr = GetParentWindow();
 		if (!RootWindowPtr.IsValid())
 		{
-			constexpr float MinWidthToAvoidOverlap = 900.f;
-			constexpr float MinHeightToAvoidOverlap = 640.f;
+			const bool bIsAgentEditor = UE::AgentMode::IsAgentEditorEnabled();
+			const float MinWidthToAvoidOverlap = bIsAgentEditor ? 320.f : 900.f;
+			const float MinHeightToAvoidOverlap = bIsAgentEditor ? 240.f : 640.f;
 
 			TSharedRef<SWindow> RootWindow = SNew(SWindow)
 				.AutoCenter(WindowConfig.CenterRules)
@@ -722,8 +727,11 @@ void FMainFrameModule::CreateDefaultMainFrameAuxiliary(const bool bStartImmersiv
 			MainFrameHandler->ShowMainFrameWindow(RootWindow, bStartImmersive, bStartPIE);
 		}
 		
-		MRUFavoritesList = new FMainMRUFavoritesList;
-		MRUFavoritesList->ReadFromINI();
+		if (!UE::AgentMode::IsAgentEditorEnabled())
+		{
+			MRUFavoritesList = new FMainMRUFavoritesList;
+			MRUFavoritesList->ReadFromINI();
+		}
 
 		MainFrameCreationFinishedEvent.Broadcast(RootWindow, bShowStartupDialogInPlaceOfMainEditor);
 	}
@@ -954,8 +962,11 @@ void FMainFrameModule::StartupModule( )
 
 	MRUFavoritesList = NULL;
 
-	ProjectDialogProvider.Register();
-	HomeScreenProvider.Register();
+	if (!UE::AgentMode::IsAgentEditorEnabled())
+	{
+		ProjectDialogProvider.Register();
+		HomeScreenProvider.Register();
+	}
 
 	ensureMsgf(!IsRunningGame(), TEXT("The MainFrame module should only be loaded when running the editor.  Code that extends the editor, adds menu items, etc... should not run when running in -game mode or in a non-WITH_EDITOR build"));
 	MainFrameHandler = MakeShareable(new FMainFrameHandler);
@@ -974,20 +985,23 @@ void FMainFrameModule::StartupModule( )
 	HotReloadModule.OnModuleCompilerFinished().AddRaw( this, &FMainFrameModule::HandleLevelEditorModuleCompileFinished );
 	FCoreUObjectDelegates::ReloadCompleteDelegate.AddRaw( this, &FMainFrameModule::HandleReloadFinished );
 
-	ISourceCodeAccessModule& SourceCodeAccessModule = FModuleManager::LoadModuleChecked<ISourceCodeAccessModule>("SourceCodeAccess");
-	SourceCodeAccessModule.OnLaunchingCodeAccessor().AddRaw( this, &FMainFrameModule::HandleCodeAccessorLaunching );
-	SourceCodeAccessModule.OnDoneLaunchingCodeAccessor().AddRaw( this, &FMainFrameModule::HandleCodeAccessorLaunched );
-	SourceCodeAccessModule.OnOpenFileFailed().AddRaw( this, &FMainFrameModule::HandleCodeAccessorOpenFileFailed );
-
-	// HomeScreen Registration
-	if (UE::Editor::HomeScreen::IsHomeScreenEnabled())
+	if (!UE::AgentMode::IsAgentEditorEnabled())
 	{
-		FGlobalTabmanager::Get()->RegisterTabSpawner(
-			"HomeScreen", FOnSpawnTab::CreateRaw(this, &FMainFrameModule::SpawnHomeScreenWindow))
-			.SetAutoGenerateMenuEntry(false)
-			.SetMenuType(ETabSpawnerMenuType::Hidden)
-			.SetDisplayName(FText::GetEmpty());
-    }
+		ISourceCodeAccessModule& SourceCodeAccessModule = FModuleManager::LoadModuleChecked<ISourceCodeAccessModule>("SourceCodeAccess");
+		SourceCodeAccessModule.OnLaunchingCodeAccessor().AddRaw( this, &FMainFrameModule::HandleCodeAccessorLaunching );
+		SourceCodeAccessModule.OnDoneLaunchingCodeAccessor().AddRaw( this, &FMainFrameModule::HandleCodeAccessorLaunched );
+		SourceCodeAccessModule.OnOpenFileFailed().AddRaw( this, &FMainFrameModule::HandleCodeAccessorOpenFileFailed );
+
+		// HomeScreen Registration
+		if (UE::Editor::HomeScreen::IsHomeScreenEnabled())
+		{
+			FGlobalTabmanager::Get()->RegisterTabSpawner(
+				"HomeScreen", FOnSpawnTab::CreateRaw(this, &FMainFrameModule::SpawnHomeScreenWindow))
+				.SetAutoGenerateMenuEntry(false)
+				.SetMenuType(ETabSpawnerMenuType::Hidden)
+				.SetDisplayName(FText::GetEmpty());
+		}
+	}
 
 	ModuleCompileStartTime = 0.0f;
 
@@ -1033,8 +1047,11 @@ void FMainFrameModule::ShutdownModule( )
 	// Unregister HomeScreen tab on shutdown
 	FGlobalTabmanager::Get()->UnregisterTabSpawner(TEXT("HomeScreen"));
 
-	ProjectDialogProvider.UnRegister();
-	HomeScreenProvider.UnRegister();
+	if (!UE::AgentMode::IsAgentEditorEnabled())
+	{
+		ProjectDialogProvider.UnRegister();
+		HomeScreenProvider.UnRegister();
+	}
 }
 
 

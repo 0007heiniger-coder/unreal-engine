@@ -27,10 +27,25 @@ namespace UE::AgentMode
 	namespace Private
 	{
 		static std::atomic<bool> GAgentModeEnabled{false};
+		static std::atomic<bool> GAgentEditorEnabled{false};
 		static std::atomic<uint32> GAgentSeed{0};
 		static std::atomic<bool> GProcessPrepared{false};
 
 		static std::atomic<bool> GInherited{false}; // agent mode inherited from a parent process
+
+		static bool IsAgentEditorRequested(const TCHAR* CommandLine)
+		{
+			if (FParse::Param(CommandLine, TEXT("NoAgentEditor")))
+			{
+				return false;
+			}
+			if (FParse::Param(CommandLine, TEXT("AgentEditor")))
+			{
+				return true;
+			}
+			const FString Env = FPlatformMisc::GetEnvironmentVariable(TEXT("UE_AGENT_EDITOR"));
+			return Env == TEXT("1") || Env.Equals(TEXT("true"), ESearchCase::IgnoreCase);
+		}
 
 		static bool IsRequested(const TCHAR* CommandLine)
 		{
@@ -157,9 +172,34 @@ namespace UE::AgentMode
 
 		bool ApplyToCommandLine(TCHAR* CommandLine, int32 Capacity)
 		{
-			if (!CommandLine || !IsRequested(CommandLine))
+			if (!CommandLine)
 			{
-				return GAgentModeEnabled.load();
+				return GAgentModeEnabled.load() || GAgentEditorEnabled.load();
+			}
+
+			const bool bAgentEditor = IsAgentEditorRequested(CommandLine);
+			const bool bAgentMode = IsRequested(CommandLine);
+
+			if (bAgentEditor)
+			{
+				AppendSwitch(CommandLine, Capacity, TEXT("AgentEditor"));
+				AppendSwitch(CommandLine, Capacity, TEXT("unattended"));
+				AppendSwitch(CommandLine, Capacity, TEXT("nosplash"));
+				AppendSwitch(CommandLine, Capacity, TEXT("nopause"));
+				if (FParse::Param(CommandLine, TEXT("Headless")) && !FParse::Param(CommandLine, TEXT("nullrhi")))
+				{
+					AppendSwitch(CommandLine, Capacity, TEXT("RenderOffScreen"));
+				}
+				GAgentEditorEnabled.store(true);
+#if PLATFORM_WINDOWS
+				::SetErrorMode(::GetErrorMode() | SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);
+#endif
+				FPlatformMisc::SetEnvironmentVar(TEXT("UE_AGENT_EDITOR"), TEXT("1"));
+			}
+
+			if (!bAgentMode)
+			{
+				return GAgentModeEnabled.load() || GAgentEditorEnabled.load();
 			}
 			if (IsInheritedRequest(CommandLine))
 			{
@@ -222,6 +262,11 @@ namespace UE::AgentMode
 	bool IsEnabled()
 	{
 		return Private::GAgentModeEnabled.load();
+	}
+
+	bool IsAgentEditorEnabled()
+	{
+		return Private::GAgentEditorEnabled.load();
 	}
 
 	bool IsInherited()

@@ -2137,7 +2137,7 @@ EAppReturnType::Type FWindowsPlatformMisc::MessageBoxExt( EAppMsgType::Type MsgT
 
 	// UE 5.9: in agent mode, and under -unattended unless WindowsPlatform.SuppressMessageBoxWhenUnattended is false, no dialog
 	// is shown; the default answer is taken, logged and recorded in the run result
-	if (UE::AgentMode::IsEnabled() || (FCommandLine::IsInitialized() && FApp::IsUnattended() && UE::Core::Private::CVarSuppressMessageBoxWhenUnattended.GetValueOnAnyThread()))
+	if (UE::AgentMode::IsEnabled() || UE::AgentMode::IsAgentEditorEnabled() || (FCommandLine::IsInitialized() && FApp::IsUnattended() && UE::Core::Private::CVarSuppressMessageBoxWhenUnattended.GetValueOnAnyThread()))
 	{
 		EAppReturnType::Type Answer = EAppReturnType::Cancel;
 		switch (MsgType)

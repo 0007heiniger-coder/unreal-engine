@@ -3,6 +3,8 @@
 
 
 #include "Kismet2/DebuggerCommands.h"
+#include "AgentEditor/AgentEditorHost.h"
+#include "Misc/AgentMode.h"
 #include "Misc/Paths.h"
 #include "Misc/MessageDialog.h"
 #include "Misc/App.h"
@@ -253,6 +255,19 @@ namespace DebuggerCommands
 	}
 }
 
+static TSharedPtr<IAssetViewport> GetFirstActiveLevelOrAgentViewport()
+{
+	if (UE::AgentMode::IsAgentEditorEnabled())
+	{
+		return UE::AgentEditor::FAgentEditorHost::Get().GetAssetViewport();
+	}
+	if (FLevelEditorModule* LevelEditor = FModuleManager::Get().GetModulePtr<FLevelEditorModule>(TEXT("LevelEditor")))
+	{
+		return LevelEditor->GetFirstActiveViewport();
+	}
+	return nullptr;
+}
+
 /**
  * Called to leave K2 debugging mode
  */
@@ -266,7 +281,10 @@ static void LeaveDebuggingMode()
 	if (FSlateApplication::Get().InKismetDebuggingMode() && bIsResumingPlay)
 	{
 		// Focus the game view port when resuming from debugging.
-		FModuleManager::GetModuleChecked<FLevelEditorModule>("LevelEditor").FocusPIEViewport();
+		if (FLevelEditorModule* LevelEditor = FModuleManager::Get().GetModulePtr<FLevelEditorModule>("LevelEditor"))
+		{
+			LevelEditor->FocusPIEViewport();
+		}
 	}
 
 	// Tell the application to stop ticking in this stack frame. The parameter controls whether or not to recapture the mouse to the game viewport.
@@ -893,8 +911,11 @@ TSharedRef< SWidget > FPlayWorldCommands::GeneratePlayMenuContent(TSharedRef<FUI
 	}
 
 	// Get all menu extenders for this context menu from the level editor module
-	FLevelEditorModule& LevelEditorModule = FModuleManager::GetModuleChecked<FLevelEditorModule>(TEXT("LevelEditor"));
-	TSharedPtr<FExtender> MenuExtender = LevelEditorModule.AssembleExtenders(InCommandList, LevelEditorModule.GetAllLevelEditorToolbarPlayMenuExtenders());
+	TSharedPtr<FExtender> MenuExtender;
+	if (FLevelEditorModule* LevelEditorModule = FModuleManager::Get().GetModulePtr<FLevelEditorModule>(TEXT("LevelEditor")))
+	{
+		MenuExtender = LevelEditorModule->AssembleExtenders(InCommandList, LevelEditorModule->GetAllLevelEditorToolbarPlayMenuExtenders());
+	}
 	FToolMenuContext MenuContext(InCommandList, MenuExtender);
 	return UToolMenus::Get()->GenerateWidget(MenuName, MenuContext);
 }
@@ -905,10 +926,9 @@ TSharedRef< SWidget > FPlayWorldCommands::GeneratePlayMenuContent(TSharedRef<FUI
 
 void FPlayWorldCommandCallbacks::StartPlayFromHere()
 {
-	FLevelEditorModule& LevelEditorModule = FModuleManager::GetModuleChecked<FLevelEditorModule>("LevelEditor");
 	FStartPlayFromHereOptions Options;
 	Options.Mode = EPlayFromHereMode::Click;
-	Options.DestinationSlateViewport = LevelEditorModule.GetFirstActiveViewport();
+	Options.DestinationSlateViewport = GetFirstActiveLevelOrAgentViewport();
 	StartPlayFromHere(Options);
 }
 
@@ -940,9 +960,7 @@ bool FPlayWorldCommandCallbacks::StartPlayFromHere(const FStartPlayFromHereOptio
 		const UCapsuleComponent* DefaultCollisionComponent = CastChecked<UCapsuleComponent>(PlayerStartClass->GetDefaultObject<AActor>()->GetRootComponent());
 		const FVector CollisionExtent = FVector(DefaultCollisionComponent->GetScaledCapsuleRadius(), DefaultCollisionComponent->GetScaledCapsuleRadius(), DefaultCollisionComponent->GetScaledCapsuleHalfHeight());
 		StartLocation = GEditor->UnsnappedClickLocation + GEditor->ClickPlane * (FVector::BoxPushOut(GEditor->ClickPlane, CollisionExtent) + 0.1f);
-		FLevelEditorModule& LevelEditorModule = FModuleManager::GetModuleChecked<FLevelEditorModule>("LevelEditor");
-
-		const TSharedPtr<IAssetViewport> ActiveLevelViewport = LevelEditorModule.GetFirstActiveViewport();
+		const TSharedPtr<IAssetViewport> ActiveLevelViewport = GetFirstActiveLevelOrAgentViewport();
 		if (ActiveLevelViewport.IsValid() && ActiveLevelViewport->GetAssetViewportClient().IsPerspective())
 		{
 			StartRotation = ActiveLevelViewport->GetAssetViewportClient().GetViewRotation();
@@ -1172,9 +1190,7 @@ void FInternalPlayWorldCommandCallbacks::Simulate_Clicked()
 		return;
 	}
 
-	FLevelEditorModule& LevelEditorModule = FModuleManager::GetModuleChecked<FLevelEditorModule>(TEXT("LevelEditor"));
-
-	TSharedPtr<IAssetViewport> ActiveLevelViewport = LevelEditorModule.GetFirstActiveViewport();
+	TSharedPtr<IAssetViewport> ActiveLevelViewport = GetFirstActiveLevelOrAgentViewport();
 	if (ActiveLevelViewport.IsValid())
 	{
 		// Start a new simulation session!
@@ -1413,8 +1429,6 @@ void FInternalPlayWorldCommandCallbacks::PlayInViewport_Clicked()
 
 	TRACE_BOOKMARK(TEXT("PIE"));
 
-	FLevelEditorModule& LevelEditorModule = FModuleManager::GetModuleChecked<FLevelEditorModule>(TEXT("LevelEditor"));
-
 	/** Set PlayInViewPort as the last executed play command */
 	const FPlayWorldCommands& Commands = FPlayWorldCommands::Get();
 
@@ -1422,7 +1436,7 @@ void FInternalPlayWorldCommandCallbacks::PlayInViewport_Clicked()
 
 	RecordLastExecutedPlayMode();
 
-	TSharedPtr<IAssetViewport> ActiveLevelViewport = LevelEditorModule.GetFirstActiveViewport();
+	TSharedPtr<IAssetViewport> ActiveLevelViewport = GetFirstActiveLevelOrAgentViewport();
 
 	const bool bAtPlayerStart = (GetPlayModeLocation() == PlayLocation_DefaultPlayerStart);
 
@@ -1481,8 +1495,6 @@ void FInternalPlayWorldCommandCallbacks::PlayInEditorFloating_Clicked()
 		return;
 	}
 
-	FLevelEditorModule& LevelEditorModule = FModuleManager::GetModuleChecked<FLevelEditorModule>(TEXT("LevelEditor"));
-
 	SetLastExecutedPlayMode(PlayMode_InEditorFloating);
 
 	FRequestPlaySessionParams SessionParams;
@@ -1495,7 +1507,7 @@ void FInternalPlayWorldCommandCallbacks::PlayInEditorFloating_Clicked()
 		const bool bAtPlayerStart = (GetPlayModeLocation() == PlayLocation_DefaultPlayerStart);
 		if (!bAtPlayerStart)
 		{
-			TSharedPtr<IAssetViewport> ActiveLevelViewport = LevelEditorModule.GetFirstActiveViewport();
+			TSharedPtr<IAssetViewport> ActiveLevelViewport = GetFirstActiveLevelOrAgentViewport();
 
 			// Make sure we can find a path to the view port.  This will fail in cases where the view port widget
 			// is in a backgrounded tab, etc.  We can't currently support starting PIE in a backgrounded tab
@@ -1537,8 +1549,6 @@ void FInternalPlayWorldCommandCallbacks::PlayInVR_Clicked()
 		return;
 	}
 
-	FLevelEditorModule& LevelEditorModule = FModuleManager::GetModuleChecked<FLevelEditorModule>(TEXT("LevelEditor"));
-
 	SetLastExecutedPlayMode(PlayMode_InVR);
 	FRequestPlaySessionParams SessionParams;
 
@@ -1550,7 +1560,7 @@ void FInternalPlayWorldCommandCallbacks::PlayInVR_Clicked()
 		const bool bAtPlayerStart = (GetPlayModeLocation() == PlayLocation_DefaultPlayerStart);
 		if (!bAtPlayerStart)
 		{
-			TSharedPtr<IAssetViewport> ActiveLevelViewport = LevelEditorModule.GetFirstActiveViewport();
+			TSharedPtr<IAssetViewport> ActiveLevelViewport = GetFirstActiveLevelOrAgentViewport();
 
 			// Make sure we can find a path to the view port.  This will fail in cases where the view port widget
 			// is in a backgrounded tab, etc.  We can't currently support starting PIE in a backgrounded tab
@@ -1612,8 +1622,7 @@ void FInternalPlayWorldCommandCallbacks::PlayInNewProcess_Clicked(EPlayModeType 
 		const bool bAtPlayerStart = (GetPlayModeLocation() == PlayLocation_DefaultPlayerStart);
 		if (!bAtPlayerStart)
 		{
-			FLevelEditorModule& LevelEditorModule = FModuleManager::GetModuleChecked<FLevelEditorModule>(TEXT("LevelEditor"));
-			TSharedPtr<IAssetViewport> ActiveLevelViewport = LevelEditorModule.GetFirstActiveViewport();
+			TSharedPtr<IAssetViewport> ActiveLevelViewport = GetFirstActiveLevelOrAgentViewport();
 
 			if (ActiveLevelViewport.IsValid() && FSlateApplication::Get().FindWidgetWindow(ActiveLevelViewport->AsWidget()).IsValid())
 			{

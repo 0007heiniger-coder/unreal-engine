@@ -30,6 +30,7 @@
 #include "Misc/TimeGuard.h"
 #include "Misc/Paths.h"
 #include "Misc/PathViews.h"
+#include "Misc/AgentMode.h"
 #include "Misc/RunResult.h"
 #include "Misc/ConfigCacheIni.h"
 #include "Misc/CoreMisc.h"
@@ -3151,7 +3152,7 @@ int32 FEngineLoop::PreInitPreStartupScreen(const TCHAR* CmdLine)
 		FSlateApplication::InitializeCoreStyle();
 	}
 
-	if (GIsEditor)
+	if (GIsEditor && !UE::AgentMode::IsAgentEditorEnabled())
 	{
 		// The editor makes use of all cultures in its UI, so pre-load the resource data now to avoid a hitch later
 		FInternationalization::Get().LoadAllCultureData();

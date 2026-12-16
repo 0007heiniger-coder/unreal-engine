@@ -601,7 +601,8 @@ void FMainFrameActionCallbacks::ToggleFullscreen_Execute()
 
 bool FMainFrameActionCallbacks::FullScreen_IsChecked()
 {
-	const TSharedPtr<SDockTab> LevelEditorTabPtr = FModuleManager::Get().GetModuleChecked<FLevelEditorModule>( "LevelEditor" ).GetLevelEditorTab();
+	FLevelEditorModule* LevelEditorModule = FModuleManager::Get().GetModulePtr<FLevelEditorModule>("LevelEditor");
+	const TSharedPtr<SDockTab> LevelEditorTabPtr = LevelEditorModule ? LevelEditorModule->GetLevelEditorTab() : TSharedPtr<SDockTab>();
 
 	const TSharedPtr<SWindow> LevelEditorWindow = LevelEditorTabPtr.IsValid()
 		? LevelEditorTabPtr->GetParentWindow()

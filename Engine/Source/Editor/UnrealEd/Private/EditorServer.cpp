@@ -3,6 +3,8 @@
 
 
 #include "CoreMinimal.h"
+#include "AgentEditor/AgentEditorHost.h"
+#include "Misc/AgentMode.h"
 #include "EngineDefines.h"
 #include "Misc/MessageDialog.h"
 #include "HAL/FileManager.h"
@@ -1961,6 +1963,10 @@ void UEditorEngine::EditorDestroyWorld( FWorldContext & Context, const FText& Cl
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(UEditorEngine::EditorDestroyWorld);
 
+	if (UE::AgentMode::IsAgentEditorEnabled())
+	{
+		UE::AgentEditor::FAgentEditorHost::Get().NotifyMapChanged(Context.World(), EMapChangeType::TearDownWorld);
+	}
 	if( FModuleManager::Get().IsModuleLoaded("LevelEditor") )
 	{
 		FLevelEditorModule& LevelEditor = FModuleManager::GetModuleChecked<FLevelEditorModule>("LevelEditor");
@@ -2261,6 +2267,10 @@ UWorld* UEditorEngine::NewMap(bool bIsPartitionedWorld)
 	FMessageLog("LoadErrors").NewPage(LOCTEXT("NewMapLogPage", "New Map"));
 	FEditorDelegates::DisplayLoadErrors.Broadcast();
 
+	if (UE::AgentMode::IsAgentEditorEnabled())
+	{
+		UE::AgentEditor::FAgentEditorHost::Get().NotifyMapChanged(NewWorld, EMapChangeType::NewMap);
+	}
 	if( FModuleManager::Get().IsModuleLoaded("LevelEditor") )
 	{
 		FLevelEditorModule& LevelEditor = FModuleManager::GetModuleChecked<FLevelEditorModule>("LevelEditor");
@@ -2842,6 +2852,10 @@ bool UEditorEngine::Map_Load(const TCHAR* Str, FOutputDevice& Ar)
 
 					FEditorDelegates::DisplayLoadErrors.Broadcast();
 
+					if (UE::AgentMode::IsAgentEditorEnabled())
+					{
+						UE::AgentEditor::FAgentEditorHost::Get().NotifyMapChanged(Context.World(), EMapChangeType::LoadMap);
+					}
 					if( FModuleManager::Get().IsModuleLoaded("LevelEditor") )
 					{
 						FLevelEditorModule& LevelEditor = FModuleManager::GetModuleChecked<FLevelEditorModule>("LevelEditor");

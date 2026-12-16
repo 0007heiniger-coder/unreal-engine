@@ -576,8 +576,10 @@ void UUnrealEdEngine::PasteComponents(TArray<UActorComponent*>& OutPastedCompone
 	if (OutPastedComponents.Num() > 0)
 	{
 		// Make sure all the SCS trees have a chance to update
-		FLevelEditorModule& LevelEditor = FModuleManager::LoadModuleChecked<FLevelEditorModule>("LevelEditor");
-		LevelEditor.BroadcastComponentsEdited();
+		if (FLevelEditorModule* LevelEditor = FModuleManager::Get().GetModulePtr<FLevelEditorModule>("LevelEditor"))
+		{
+			LevelEditor->BroadcastComponentsEdited();
+		}
 	}
 }
 
@@ -853,8 +855,10 @@ void UUnrealEdEngine::DuplicateComponents(const TArray<UActorComponent*>& InComp
 	if (OutNewComponents.Num() > 0)
 	{
 		// Make sure all the SCS trees have a chance to update
-		FLevelEditorModule& LevelEditor = FModuleManager::LoadModuleChecked<FLevelEditorModule>("LevelEditor");
-		LevelEditor.BroadcastComponentsEdited();
+		if (FLevelEditorModule* LevelEditor = FModuleManager::Get().GetModulePtr<FLevelEditorModule>("LevelEditor"))
+		{
+			LevelEditor->BroadcastComponentsEdited();
+		}
 	}
 }
 
@@ -1090,8 +1094,10 @@ bool UUnrealEdEngine::DeleteComponents(const TArray<UActorComponent*>& InCompone
 	if (NumDeletedComponents > 0)
 	{
 		// Make sure all the SCS trees have a chance to rebuild
-		FLevelEditorModule& LevelEditor = FModuleManager::LoadModuleChecked<FLevelEditorModule>("LevelEditor");
-		LevelEditor.BroadcastComponentsEdited();
+		if (FLevelEditorModule* LevelEditor = FModuleManager::Get().GetModulePtr<FLevelEditorModule>("LevelEditor"))
+		{
+			LevelEditor->BroadcastComponentsEdited();
+		}
 
 		// Remove all references to destroyed components once at the end, instead of once for each component destroyed
 		{

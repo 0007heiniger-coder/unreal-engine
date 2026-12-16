@@ -6,6 +6,8 @@
 =============================================================================*/
 
 #include "UnrealEdGlobals.h"
+#include "AgentEditor/AgentEditorHost.h"
+#include "Misc/AgentMode.h"
 #include "StatusBarSubsystem.h"
 #include "Stats/Stats.h"
 #include "Async/TaskGraphInterfaces.h"
@@ -298,11 +300,20 @@ int32 EditorInit( IEngineLoop& EngineLoop )
 	
 	SlowTask.EnterProgressFrame(10);
 
-	// Prime our array of default directories for loading and saving content files to
-	FEditorDirectories::Get().LoadLastDirectories();
+	const bool bIsAgentEditor = UE::AgentMode::IsAgentEditorEnabled();
 
-	// Cache the available targets for the current project, so we can display the appropriate options in the package project menu
-	FDesktopPlatformModule::Get()->GetTargetsForCurrentProject();
+	// Prime our array of default directories for loading and saving content files to
+	if (!bIsAgentEditor)
+	{
+		FEditorDirectories::Get().LoadLastDirectories();
+
+		// Cache the available targets for the current project, so we can display the appropriate options in the package project menu
+		FDesktopPlatformModule::Get()->GetTargetsForCurrentProject();
+	}
+	else
+	{
+		UE::AgentEditor::FAgentEditorHost::Get().Initialize();
+	}
 
 	// =================== CORE EDITOR INIT FINISHED ===================
 
@@ -327,12 +338,15 @@ int32 EditorInit( IEngineLoop& EngineLoop )
 			{
 				if (FSlateApplication::IsInitialized())
 				{
-					// Real editor UI (UnrealEditor / UEFN) is coming up: let top-level docking areas get a status bar.
-					// Gated here so that a standalone program reusing the docking system doesn't opt in by default.
-					FModuleManager::Get().LoadModuleChecked(TEXT("StatusBar"));
-					if (UStatusBarSubsystem* StatusBarSubsystem = GEditor ? GEditor->GetEditorSubsystem<UStatusBarSubsystem>() : nullptr)
+					if (!bIsAgentEditor)
 					{
-						StatusBarSubsystem->ConnectToGlobalTabManager();
+						// Real editor UI (UnrealEditor / UEFN) is coming up: let top-level docking areas get a status bar.
+						// Gated here so that a standalone program reusing the docking system doesn't opt in by default.
+						FModuleManager::Get().LoadModuleChecked(TEXT("StatusBar"));
+						if (UStatusBarSubsystem* StatusBarSubsystem = GEditor ? GEditor->GetEditorSubsystem<UStatusBarSubsystem>() : nullptr)
+						{
+							StatusBarSubsystem->ConnectToGlobalTabManager();
+						}
 					}
 
 					MainFrameModule.CreateDefaultMainFrame(bStartImmersive, bStartPIE);
@@ -353,7 +367,7 @@ int32 EditorInit( IEngineLoop& EngineLoop )
 	const bool bDoAutomatedMapBuild = FParse::Param( FCommandLine::Get(), TEXT("AutomatedMapBuild") );
 
 	// Prompt to update the game project file to the current version, if necessary
-	if ( FPaths::IsProjectFilePathSet() )
+	if (!bIsAgentEditor && FPaths::IsProjectFilePathSet())
 	{
 		FGameProjectGenerationModule::Get().CheckForOutOfDateGameProjectFile();
 		FGameProjectGenerationModule::Get().CheckAndWarnProjectFilenameValid();
@@ -373,12 +387,20 @@ int32 EditorInit( IEngineLoop& EngineLoop )
 		}
 	}
 
-	FModuleManager::LoadModuleChecked<IModuleInterface>(TEXT("HierarchicalLODOutliner"));
+	if (!bIsAgentEditor)
+	{
+		FModuleManager::LoadModuleChecked<IModuleInterface>(TEXT("HierarchicalLODOutliner"));
+	}
 
 	//we have to remove invalid keys * after * all the plugins and modules have been loaded.  Doing this in the editor should be caught during a config save
 	if (UInputSettings* InputSettings = UInputSettings::GetInputSettings())
 	{
 		InputSettings->RemoveInvalidKeys();
+	}
+
+	if (bIsAgentEditor)
+	{
+		UE::AgentEditor::FAgentEditorHost::Get().OnEditorInitialized();
 	}
 
 	// This will be ultimately returned from main(), so no error should be 0.
@@ -411,13 +433,21 @@ void EditorExit()
 	TRACE_CPUPROFILER_EVENT_SCOPE(EditorExit);
 	LLM_SCOPE(ELLMTag::EngineMisc);
 
+	if (UE::AgentMode::IsAgentEditorEnabled())
+	{
+		UE::AgentEditor::FAgentEditorHost::Get().Shutdown();
+	}
+
 	// Save out any config settings for the editor so they don't get lost
 	GEditor->SaveConfig();
 	GLevelEditorModeTools().SaveConfig();
 
 
 	// Save out default file directories
-	FEditorDirectories::Get().SaveLastDirectories();
+	if (!UE::AgentMode::IsAgentEditorEnabled())
+	{
+		FEditorDirectories::Get().SaveLastDirectories();
+	}
 
 	// Allow the game thread to finish processing any latent tasks.
 	// Some editor functions may queue tasks that need to be run before the editor is finished.

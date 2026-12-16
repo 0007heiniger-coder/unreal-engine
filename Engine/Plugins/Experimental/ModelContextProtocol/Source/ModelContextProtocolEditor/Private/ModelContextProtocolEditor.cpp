@@ -11,6 +11,7 @@
 #include "ModelContextProtocolSettings.h"
 
 #include "CoreGlobals.h"
+#include "Misc/AgentMode.h"
 #include "PropertyEditorModule.h"
 #include "UObject/UObjectBase.h"
 
@@ -21,11 +22,14 @@ FModelContextProtocolEditorModule::~FModelContextProtocolEditorModule() = defaul
 
 void FModelContextProtocolEditorModule::StartupModule()
 {
-	FPropertyEditorModule& PropertyEditorModule = FModuleManager::LoadModuleChecked<FPropertyEditorModule>("PropertyEditor");
-	PropertyEditorModule.RegisterCustomClassLayout(
-		UModelContextProtocolSettings::StaticClass()->GetFName(),
-		FOnGetDetailCustomizationInstance::CreateStatic(&FModelContextProtocolSettingsCustomization::MakeInstance));
-	PropertyEditorModule.NotifyCustomizationModuleChanged();
+	if (!UE::AgentMode::IsAgentEditorEnabled())
+	{
+		FPropertyEditorModule& PropertyEditorModule = FModuleManager::LoadModuleChecked<FPropertyEditorModule>("PropertyEditor");
+		PropertyEditorModule.RegisterCustomClassLayout(
+			UModelContextProtocolSettings::StaticClass()->GetFName(),
+			FOnGetDetailCustomizationInstance::CreateStatic(&FModelContextProtocolSettingsCustomization::MakeInstance));
+		PropertyEditorModule.NotifyCustomizationModuleChanged();
+	}
 
 	ModalDialogPump = MakeUnique<FModelContextProtocolModalDialogPump>(&FModelContextProtocolEditorModule::TickServerDuringModalLoop);
 	SelectionResourceProvider = MakeShared<FModelContextProtocolSelectionResourceProvider>();

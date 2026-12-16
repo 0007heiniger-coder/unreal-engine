@@ -7,6 +7,7 @@
 #include "Animation/Skeleton.h"
 #include "Materials/MaterialInterface.h"
 #include "Modules/ModuleManager.h"
+#include "Misc/AgentMode.h"
 #include "Misc/PackageName.h"
 #include "Misc/ITransaction.h"
 #include "Framework/Application/SlateApplication.h"
@@ -2407,7 +2408,14 @@ FLevelEditorViewportClient::FLevelEditorViewportClient(const TSharedPtr<SLevelVi
 	// Sign up for notifications about users changing settings.
 	GetMutableDefault<ULevelEditorViewportSettings>()->OnSettingChanged().AddRaw(this, &FLevelEditorViewportClient::HandleViewportSettingChanged);
 
-	FModuleManager::LoadModuleChecked<FLevelEditorModule>("LevelEditor").OnMapChanged().AddRaw(this, &FLevelEditorViewportClient::OnMapChanged);
+	if (!UE::AgentMode::IsAgentEditorEnabled())
+	{
+		FModuleManager::LoadModuleChecked<FLevelEditorModule>("LevelEditor").OnMapChanged().AddRaw(this, &FLevelEditorViewportClient::OnMapChanged);
+	}
+	else if (FLevelEditorModule* LevelEditor = FModuleManager::Get().GetModulePtr<FLevelEditorModule>("LevelEditor"))
+	{
+		LevelEditor->OnMapChanged().AddRaw(this, &FLevelEditorViewportClient::OnMapChanged);
+	}
 
 	DropPreviewElements = StaticDropPreviewElements.Pin();
 	if (!StaticDropPreviewElements.IsValid() && UTypedElementRegistry::GetInstance())
@@ -2439,7 +2447,10 @@ FLevelEditorViewportClient::~FLevelEditorViewportClient()
 	FEditorSupportDelegates::CleanseEditor.RemoveAll(this);
 	FEditorDelegates::PreBeginPIE.RemoveAll(this);
 
-	FModuleManager::LoadModuleChecked<FLevelEditorModule>("LevelEditor").OnMapChanged().RemoveAll(this);
+	if (FLevelEditorModule* LevelEditor = FModuleManager::Get().GetModulePtr<FLevelEditorModule>("LevelEditor"))
+	{
+		LevelEditor->OnMapChanged().RemoveAll(this);
+	}
 
 	if(GEngine)
 	{
@@ -3470,11 +3481,19 @@ TSharedPtr<FDragTool> FLevelEditorViewportClient::MakeDragTool( EDragTool::Type 
 	return DragTool;
 }
 
-static const FLevelViewportCommands& GetLevelViewportCommands()
+static const FLevelViewportCommands* GetLevelViewportCommandsPtr()
 {
 	static FName LevelEditorName("LevelEditor");
+	if (UE::AgentMode::IsAgentEditorEnabled())
+	{
+		if (FLevelEditorModule* LevelEditor = FModuleManager::Get().GetModulePtr<FLevelEditorModule>(LevelEditorName))
+		{
+			return &LevelEditor->GetLevelViewportCommands();
+		}
+		return nullptr;
+	}
 	FLevelEditorModule& LevelEditor = FModuleManager::LoadModuleChecked<FLevelEditorModule>( LevelEditorName );
-	return LevelEditor.GetLevelViewportCommands();
+	return &LevelEditor.GetLevelViewportCommands();
 }
 
 void FLevelEditorViewportClient::SetCurrentViewport()
@@ -3616,9 +3635,10 @@ bool FLevelEditorViewportClient::InputKey(const FInputKeyEventArgs& InEventArgs)
 
 	bool bHandled = FEditorViewportClient::InputKey(InEventArgs);
 
-	// Handle input for the height preview mode. 
-	bool bEnablePreviewMeshChordPressed = IsCommandChordPressed(GetLevelViewportCommands().EnablePreviewMesh);
-	bool bCyclePreviewMeshChordPressed = IsCommandChordPressed(GetLevelViewportCommands().CyclePreviewMesh);
+	// Handle input for the height preview mode.
+	const FLevelViewportCommands* LevelViewportCommands = GetLevelViewportCommandsPtr();
+	bool bEnablePreviewMeshChordPressed = LevelViewportCommands ? IsCommandChordPressed(LevelViewportCommands->EnablePreviewMesh) : false;
+	bool bCyclePreviewMeshChordPressed = LevelViewportCommands ? IsCommandChordPressed(LevelViewportCommands->CyclePreviewMesh) : false;
 	if (!InputState.IsMouseButtonEvent() && (bEnablePreviewMeshChordPressed || bCyclePreviewMeshChordPressed))
 	{
 		GEditor->SetPreviewMeshMode(true);

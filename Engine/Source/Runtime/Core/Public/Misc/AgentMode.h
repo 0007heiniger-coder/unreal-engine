@@ -26,6 +26,14 @@ namespace UE::AgentMode
 	CORE_API bool IsEnabled();
 
 	/**
+	 * True when lightweight single-viewport agentic editor mode is active (-AgentEditor or UE_AGENT_EDITOR=1).
+	 * Strips heavy editor UI chrome (LevelEditor, ContentBrowser, Outliner, Details, StatusBar, etc.) while
+	 * keeping UEditorEngine, GPU rendering, in-window PIE, and CLI/MCP control.
+	 * Does not force -RenderOffScreen unless -RenderOffScreen, -Headless, or -AgentMode is also specified.
+	 */
+	CORE_API bool IsAgentEditorEnabled();
+
+	/**
 	 * True when this process only inherited agent mode from an agent-mode parent (UE_AGENT_MODE=1 with
 	 * UE_AGENT_MODE_PARENT set, no -AgentMode of its own): dialogs and error boxes stay suppressed, but it gets no implied
 	 * switches, no result or instance file, no hang default and no mangled-argument exit. -NoAgentMode or UE_AGENT_MODE=0

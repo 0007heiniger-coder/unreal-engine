@@ -11,6 +11,7 @@
 #include "Containers/VersePath.h"
 #include "Misc/MessageDialog.h"
 #include "HAL/FileManager.h"
+#include "Misc/AgentMode.h"
 #include "Misc/CommandLine.h"
 #include "Misc/ScopedSlowTask.h"
 #include "Misc/AutomationTest.h"
@@ -2174,15 +2175,17 @@ void FUnrealEdMisc::RestartEditor(bool bWarn, const TOptional<FString>& NewComma
 
 void FUnrealEdMisc::BeginPerformanceSurvey()
 {
-	// Don't attempt to run the survey if analytics isn't available
-	if(!FEngineAnalytics::IsAvailable())
+	// Don't attempt to run the survey if analytics isn't available or in AgentEditor mode
+	if (!FEngineAnalytics::IsAvailable() || UE::AgentMode::IsAgentEditorEnabled())
 	{
 		return;
 	}
 
 	// Tell the level editor we want to be notified when selection changes
-	FLevelEditorModule& LevelEditor = FModuleManager::LoadModuleChecked<FLevelEditorModule>( LevelEditorName );
-	OnMapChangedDelegateHandle = LevelEditor.OnMapChanged().AddRaw( this, &FUnrealEdMisc::OnMapChanged );
+	if (FLevelEditorModule* LevelEditor = FModuleManager::Get().GetModulePtr<FLevelEditorModule>(LevelEditorName))
+	{
+		OnMapChangedDelegateHandle = LevelEditor->OnMapChanged().AddRaw(this, &FUnrealEdMisc::OnMapChanged);
+	}
 
 	// Initialize survey variables
 	bIsSurveyingPerformance = true;
@@ -2269,8 +2272,10 @@ void FUnrealEdMisc::CancelPerformanceSurvey()
 	bIsSurveyingPerformance = false;
 	FrameRateSamples.Empty();
 
-	FLevelEditorModule& LevelEditor = FModuleManager::LoadModuleChecked<FLevelEditorModule>( LevelEditorName );
-	LevelEditor.OnMapChanged().Remove( OnMapChangedDelegateHandle );
+	if (FLevelEditorModule* LevelEditor = FModuleManager::Get().GetModulePtr<FLevelEditorModule>(LevelEditorName))
+	{
+		LevelEditor->OnMapChanged().Remove(OnMapChangedDelegateHandle);
+	}
 }
 
 void FUnrealEdMisc::OnMapChanged( UWorld* World, EMapChangeType MapChangeType )

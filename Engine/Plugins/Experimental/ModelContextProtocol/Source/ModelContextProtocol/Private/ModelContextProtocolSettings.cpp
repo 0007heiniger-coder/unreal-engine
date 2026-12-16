@@ -5,6 +5,7 @@
 
 #include "CoreGlobals.h"
 #include "HttpPath.h"
+#include "Misc/AgentMode.h"
 #include "Misc/CommandLine.h"
 #include "ModelContextProtocol.h"
 #include "ModelContextProtocolUtils.h"
@@ -36,6 +37,15 @@ bool UE::ModelContextProtocol::ShouldAutoStartServer()
 	if (FParse::Param(FCommandLine::Get(), TEXT("ModelContextProtocolStartServer")))
 	{
 		return true;
+	}
+
+	if (UE::AgentMode::IsAgentEditorEnabled())
+	{
+		uint32 ExplicitPort = 0;
+		if (FParse::Value(FCommandLine::Get(), TEXT("ModelContextProtocolPort="), ExplicitPort) && ExplicitPort >= 1 && ExplicitPort <= 65535)
+		{
+			return true;
+		}
 	}
 
 	if (FParse::Param(FCommandLine::Get(), TEXT("StartModelContextProtocolServer")))
