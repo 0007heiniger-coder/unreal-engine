@@ -260,7 +260,9 @@ void FVulkanCommandBuffer::Begin(FVulkanQueryPool* OptionalQueryPool, VkRenderPa
 		FScopeLock ScopeLock(CommandBufferPool.GetCS());
 		if (State == EState::NeedReset)
 		{
-			VulkanRHI::vkResetCommandBuffer(CommandBufferHandle, 0);
+			// Mali CSF backs primary command buffers with hardware CS rings; releasing resources on reset avoids Frame-3 CS_FAULT/DEVICE_LOST.
+			const VkCommandBufferResetFlags ResetFlags = (Device.GetVendorId() == EGpuVendorId::Arm) ? VK_COMMAND_BUFFER_RESET_RELEASE_RESOURCES_BIT : 0;
+			VulkanRHI::vkResetCommandBuffer(CommandBufferHandle, ResetFlags);
 		}
 		else
 		{

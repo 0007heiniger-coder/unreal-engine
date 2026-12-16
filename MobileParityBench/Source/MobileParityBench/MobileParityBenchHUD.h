@@ -7,6 +7,56 @@
 #include "GameFramework/HUD.h"
 #include "MobileParityBenchHUD.generated.h"
 
+struct FMobileTierSpec
+{
+	FString Name;
+	bool bRequiresNanite = false;
+	bool bRequiresLumen = false;
+	int32 Nanite = 0;
+	int32 GIQuality = 0;
+	int32 ReflQuality = 0;
+	int32 DGIMethod = 0;
+	int32 ReflMethod = 0;
+	int32 LumenDiffAllow = 0;
+	int32 LumenReflAllow = 0;
+	int32 FinalGatherMethod = 0;
+	int32 SurfaceAtlasSize = 1024;
+	int32 GlobalSDFRes = 128;
+	int32 IFGGridRes = 48;
+	int32 IFGProbeRes = 8;
+	int32 IFGOccProbeRes = 8;
+	int32 IFGAtlasProbes = 64;
+	int32 IFGBudget = 50;
+	int32 SPGDownsample = 16;
+	int32 ShortRangeAO = 0;
+	int32 VSM = 0;
+	int32 TSRHistorySP = 100;
+	int32 ScreenPct = 100;
+	int32 SSRQuality = 0;
+	int32 DFAO = 0;
+	int32 DFShadow = 0;
+};
+
+struct FMobileTierResult
+{
+	FString TierName;
+	float AvgFPS = 0.0f;
+	float AvgMs = 0.0f;
+	float MinMs = 0.0f;
+	float MaxMs = 0.0f;
+	float AvgGpuMs = 0.0f;
+	double UsedMB = 0.0;
+	double PeakUsedMB = 0.0;
+	int32 ResX = 0;
+	int32 ResY = 0;
+	int32 ScreenPct = 100;
+	int32 NaniteActive = 0;
+	int32 LumenGI = 0;
+	int32 LumenRefl = 0;
+	int32 VSM = 0;
+	FString SummaryLine;
+};
+
 UCLASS()
 class MOBILEPARITYBENCH_API AMobileParityBenchHUD : public AHUD
 {
@@ -18,6 +68,10 @@ public:
 
 private:
 	void LogStartupCapabilities();
+	void InitTierLadder();
+	void ApplyTier(int32 TierIndex);
+	void UpdateAutoCycle(double Now, float FrameMs, float GpuMs, double UsedMB, double PeakUsedMB, int32 ResX, int32 ResY, bool bNaniteActive, bool bLumenGI);
+	static void SetCVarInt(const TCHAR* CVarName, int32 Value);
 	static void EmitParityLog(const TCHAR* AndroidTag, const FString& Line);
 	static FString ReadCVarValue(const TCHAR* CVarName);
 	static int32 ReadCVarInt(const TCHAR* CVarName, int32 DefaultValue = -1);
@@ -34,4 +88,22 @@ private:
 	float WindowMinMs = 999.0f;
 	float WindowMaxMs = 0.0f;
 	int64 TotalFrames = 0;
+
+	// Round 2 in-app auto-cycling tier benchmark (enabled in Test builds or via -AutoCycleTiers)
+	bool bAutoCycleTiers = false;
+	bool bTierCycleFinished = false;
+	TArray<FMobileTierSpec> TierLadder;
+	TArray<FMobileTierResult> TierResults;
+	int32 CurrentTierIndex = -1;
+	double TierStartTime = 0.0;
+	double TierMeasureStartTime = 0.0;
+	int32 TierWarmupFrames = 0;
+	int32 TierMeasureFrames = 0;
+	bool bInTierMeasure = false;
+	double TierSumMs = 0.0;
+	double TierSumGpuMs = 0.0;
+	int32 TierGpuSamples = 0;
+	float TierMinMs = 999.0f;
+	float TierMaxMs = 0.0f;
+	double TierPeakMB = 0.0;
 };

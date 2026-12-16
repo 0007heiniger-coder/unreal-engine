@@ -2224,23 +2224,13 @@ void FVulkanAndroidPlatform::PostInitGPU(const FVulkanDevice& InDevice)
 	SetupRequiresMergedDepthStencilLayoutWorkaround(InDevice);
 	SetupSupportsNullPixelShader(InDevice);
 
-	// Disable faulty combined D24S8/D32S8 AFBC on ARM Mali GPUs prior to G710 (e.g. Mali-G78 on Pixel 6) when running SM5.
+	// Disable faulty combined D24S8/D32S8 AFBC on ARM Mali GPUs (both pre-G710 JM and G710/G715 CSF) when running SM5.
 	bRequiresDisableDepthStencilCompression = false;
 	if (InDevice.GetVendorId() == EGpuVendorId::Arm && GMaxRHIFeatureLevel >= ERHIFeatureLevel::SM5)
 	{
 		const FString GPUFamily = FAndroidMisc::GetGPUFamily();
-		const bool bIsPreG710Mali = GPUFamily.Contains(TEXT("Mali-G78"))
-			|| GPUFamily.Contains(TEXT("Mali-G77"))
-			|| GPUFamily.Contains(TEXT("Mali-G68"))
-			|| GPUFamily.Contains(TEXT("Mali-G57"))
-			|| GPUFamily.Contains(TEXT("Mali-G76"))
-			|| GPUFamily.Contains(TEXT("Mali-G72"))
-			|| GPUFamily.Contains(TEXT("Mali-G52"));
-		if (bIsPreG710Mali)
-		{
-			bRequiresDisableDepthStencilCompression = true;
-			UE_LOGF(LogRHI, Display, "Enabling spec-validated depth-stencil compression opt-out on pre-G710 Mali GPU (%ls) to avoid D32S8 AFBC corruption.", *GPUFamily);
-		}
+		bRequiresDisableDepthStencilCompression = true;
+		UE_LOGF(LogRHI, Display, "Enabling spec-validated depth-stencil compression opt-out on ARM Mali SM5 GPU (%ls) to avoid D32S8 AFBC corruption/faults.", *GPUFamily);
 	}
 
 	// The Vulkan specification does not provide concrete guidance on anisotropic filtering for 3D textures, 

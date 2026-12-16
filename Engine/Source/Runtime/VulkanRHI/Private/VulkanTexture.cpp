@@ -638,7 +638,9 @@ void FVulkanTexture::GenerateImageCreateInfo(
 		}
 	}
 
-	if (!bAppliedDepthStencilCompressionOptOut && EnumHasAnyFlags(InDesc.Flags, TexCreate_LossyCompression | TexCreate_LossyCompressionLowBitrate) && InDevice.GetOptionalExtensions().HasEXTImageCompressionControl)
+	// Avoid ARM Mali SM5 AFRC explicit fixed-rate compression faults on deferred/post-process targets (e.g. Mali-G710/G715 CSF).
+	const bool bAllowLossyCompression = (InDevice.GetVendorId() != EGpuVendorId::Arm) || (GMaxRHIFeatureLevel < ERHIFeatureLevel::SM5);
+	if (!bAppliedDepthStencilCompressionOptOut && bAllowLossyCompression && EnumHasAnyFlags(InDesc.Flags, TexCreate_LossyCompression | TexCreate_LossyCompressionLowBitrate) && InDevice.GetOptionalExtensions().HasEXTImageCompressionControl)
 	{
 		VkImageCompressionControlEXT& CompressionControl = OutImageCreateInfo.CompressionControl;
 		CompressionControl = VkImageCompressionControlEXT{ VK_STRUCTURE_TYPE_IMAGE_COMPRESSION_CONTROL_EXT };
@@ -2024,7 +2026,8 @@ FVulkanTexture::FVulkanTexture(FVulkanDevice& InDevice, const FRHITextureCreateD
 			extern int32 GVulkanEnableDedicatedImageMemory;
 			// Per https://developer.nvidia.com/what%E2%80%99s-your-vulkan-memory-type
 			VkDeviceSize SizeToBeConsideredForDedicated = 12 * 1024 * 1024;
-			if ((bRequiresDedicatedAllocation || ((bRenderTarget || MemoryRequirements.size >= SizeToBeConsideredForDedicated) && GVulkanEnableDedicatedImageMemory)) && !bMemoryless)
+			const bool bAllowDedicatedHeuristic = (GVulkanEnableDedicatedImageMemory != 0) && (InDevice.GetVendorId() != EGpuVendorId::Arm);
+			if ((bRequiresDedicatedAllocation || ((bRenderTarget || MemoryRequirements.size >= SizeToBeConsideredForDedicated) && bAllowDedicatedHeuristic)) && !bMemoryless)
 			{
 				const bool bForceDedicated = bRequiresDedicatedAllocation;
 				if (!InDevice.GetMemoryManager().AllocateDedicatedImageMemory(Allocation, this, Image, MemoryFlags, MetaType, bExternal, bForceDedicated, __FILE__, __LINE__))

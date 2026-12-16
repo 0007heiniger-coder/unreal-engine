@@ -233,9 +233,9 @@ static void GetVkStageAndAccessFlags(ERHIAccess RHIAccess, FRHITransitionInfo::E
 			}
 			else
 			{
-				// Releasing a resource at end-of-lifetime requires no downstream visibility stall.
-				StageFlags = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
-				AccessFlags = 0;
+				// Preserve full barrier visibility across layout transition on Discard dst (required for Mali CSF async command streams).
+				StageFlags = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+				AccessFlags = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
 				Layout = SRVLayout;
 			}
 			return;
@@ -549,8 +549,8 @@ static void GetDepthOrStencilStageAndAccessFlags(ERHIAccess Access, VkPipelineSt
 		}
 		else
 		{
-			StageFlags = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
-			AccessFlags = 0;
+			StageFlags = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+			AccessFlags = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
 		}
 		return;
 	}

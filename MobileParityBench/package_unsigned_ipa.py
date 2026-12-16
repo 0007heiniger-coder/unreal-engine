@@ -22,11 +22,12 @@ def main() -> int:
     parser.add_argument("--project", default="MobileParityBench")
     parser.add_argument("--bundle-id", default="com.antigravity.mobileparitybench")
     parser.add_argument("--out-ipa", default="MobileParityBench/Saved/Packaged/IOS/MobileParityBench.ipa")
+    parser.add_argument("--exe-name", default=None, help="Binary filename under Binaries/IOS/ (default: <project>)")
     args = parser.parse_args()
 
     root = Path(args.repo_root)
     proj = root / args.project
-    exe_src = proj / "Binaries" / "IOS" / args.project
+    exe_src = proj / "Binaries" / "IOS" / (args.exe_name or args.project)
     plist_src = proj / "Intermediate" / "IOS" / f"{args.project}-Info.plist"
     staged_dir = proj / "Saved" / "StagedBuilds" / "IOS"
     cooked_src = staged_dir / "cookeddata"
