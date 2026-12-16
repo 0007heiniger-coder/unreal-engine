@@ -3,6 +3,7 @@
 
 #include "CoreMinimal.h"
 #include "HAL/FileManager.h"
+#include "Misc/AgentMode.h"
 #include "Misc/App.h"
 #include "Misc/ConfigCacheIni.h"
 #include "Misc/CommandLine.h"
@@ -366,6 +367,11 @@ static bool NeedsToRunSetupPlatformsUBT()
 
 void LaunchUBTValidatePlatformsProc(FName PlatformName = NAME_None)
 {
+	if (UE::AgentMode::IsAgentEditorEnabled() && !FParse::Param(FCommandLine::Get(), TEXT("AgentEditorAllTargetPlatforms")))
+	{
+		return;
+	}
+
 	FString UBTParams(TEXT("-Mode=ValidatePlatforms -OutputSDKs "));
 	if (PlatformName == NAME_None)
 	{
@@ -1225,14 +1231,15 @@ protected:
 			SlowTask.EnterProgressFrame(1);
 
 #if WITH_EDITOR
-			// if we have the editor and we are using -game (but not with -platformrhi)
-			// only need to instantiate the current platform if we are not using OverrideSP command
-			// If we are using OverrideSP command that means our SP is a preview SP 
-			// Because of that we must also load the TPS of the Platform we are previewing.
-			if (IsRunningGame())
+			// In -game or -AgentEditor mode (unless -AgentEditorAllTargetPlatforms or -platformrhi= is set),
+			// only instantiate the running host platform (plus any preview shader platform).
+			const bool bRestrictToHostPlatform =
+				IsRunningGame() ||
+				(UE::AgentMode::IsAgentEditorEnabled() && !FParse::Param(FCommandLine::Get(), TEXT("AgentEditorAllTargetPlatforms")));
+			if (bRestrictToHostPlatform)
 			{
 				static bool bUsingPlatformRHI = FString(FCommandLine::Get()).Contains(TEXT("-platformrhi="));
-				if (!bUsingPlatformRHI && PlatformName != FPlatformProperties::IniPlatformName() && 
+				if (!bUsingPlatformRHI && PlatformName != FPlatformProperties::IniPlatformName() &&
 					(PlatformName != PlatformNamePreview))
 				{
 					continue;

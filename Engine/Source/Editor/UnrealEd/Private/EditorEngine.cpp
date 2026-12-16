@@ -3,6 +3,8 @@
 
 #include "Editor/EditorEngine.h"
 
+#include "AgentEditor/AgentEditorHost.h"
+#include "Misc/AgentMode.h"
 #include "Tasks/TickingPipe.h"
 #include "Misc/MessageDialog.h"
 #include "HAL/FileManager.h"
@@ -2589,6 +2591,15 @@ void UEditorEngine::Tick( float DeltaSeconds, bool bIdleMode )
 
 float UEditorEngine::GetMaxTickRate( float DeltaTime, bool bAllowFrameRateSmoothing ) const
 {
+	if (UE::AgentMode::IsAgentEditorEnabled())
+	{
+		const float AgentIdleRate = UE::AgentEditor::FAgentEditorHost::Get().GetDesiredMaxTickRate();
+		if (AgentIdleRate > 0.0f)
+		{
+			return AgentIdleRate;
+		}
+	}
+
 	float MaxTickRate = 0.0f;
 	if( !ShouldThrottleCPUUsage() )
 	{

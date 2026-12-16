@@ -18,6 +18,7 @@
 #include "FileHelpers.h"
 #include "Framework/Application/SlateApplication.h"
 #include "GameFramework/Actor.h"
+#include "Interfaces/IPluginManager.h"
 #include "LevelEditor.h"
 #include "HAL/FileManager.h"
 #include "HAL/PlatformMemory.h"
@@ -541,6 +542,8 @@ namespace UE::AgentEditor
 
 		Status->SetBoolField(TEXT("level_editor_ui_active"), bLevelEditorUiActive);
 		Status->SetNumberField(TEXT("top_level_windows"), TopLevelWindows);
+		Status->SetNumberField(TEXT("enabled_plugins"), IPluginManager::Get().GetEnabledPlugins().Num());
+		Status->SetNumberField(TEXT("desired_max_tick_rate"), Host.GetDesiredMaxTickRate());
 		Status->SetBoolField(TEXT("level_editor_module_loaded"), LevelEditorModule != nullptr);
 		Status->SetBoolField(TEXT("property_editor_module_loaded"), FModuleManager::Get().IsModuleLoaded(TEXT("PropertyEditor")));
 		Status->SetBoolField(TEXT("status_bar_module_loaded"), FModuleManager::Get().IsModuleLoaded(TEXT("StatusBar")));

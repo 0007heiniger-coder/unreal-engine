@@ -50,9 +50,22 @@ namespace UnrealBuildTool
 	/// </summary>
 	class MacToolChain : AppleToolChain
 	{
+		private readonly FileReference? AngeloLd64LldPath;
+
 		public MacToolChain(ReadOnlyTargetRules? Target, ClangToolChainOptions InOptions, ILogger InLogger)
 			: base(Target, () => new MacToolChainSettings(true, InLogger), InOptions, InLogger)
 		{
+			AngeloLd64LldPath = CompilerToolchainOverlay.ResolveMacLldPath(Target);
+		}
+
+		/// <inheritdoc/>
+		public override void GetVersionInfo(List<string> Lines)
+		{
+			base.GetVersionInfo(Lines);
+			if (AngeloLd64LldPath != null)
+			{
+				Lines.Add($"Using Angelo compiler-toolchain Mach-O linker: {AngeloLd64LldPath}");
+			}
 		}
 
 		/// <summary>
@@ -295,6 +308,11 @@ namespace UnrealBuildTool
 
 			// Needed to make sure install_name_tool will be able to update paths in Mach-O headers
 			Arguments.Add("-headerpad_max_install_names");
+
+			if (AngeloLd64LldPath != null)
+			{
+				Arguments.Add($"--ld-path=\"{AngeloLd64LldPath}\"");
+			}
 		}
 
 		public static string LoadEngineDisplayVersion(bool bIgnorePatchVersion = false)
@@ -541,7 +559,9 @@ namespace UnrealBuildTool
 			LinkAction.CommandPath = LinkerPath;
 			string Arch = UnrealArchitectureConfig.ForPlatform(UnrealTargetPlatform.Mac).ConvertToReadableArchitecture(LinkEnvironment.Architecture);
 			LinkAction.CommandDescription = $"{(bBuildImportLibraryOnly ? "LinkStub" : "Link")} [{Arch}]";
-			LinkAction.CommandVersion = Info.ClangVersionString;
+			LinkAction.CommandVersion = (AngeloLd64LldPath != null && !LinkEnvironment.bIsBuildingLibrary)
+				? $"{Info.ClangVersionString}+angelo-ld64.lld"
+				: Info.ClangVersionString;
 			LinkAction.bProducesImportLibrary = bBuildImportLibraryOnly || LinkEnvironment.bIsBuildingDLL;
 			LinkAction.bCanExecuteInUBA = true;
 			LinkAction.CacheBucket = GetCacheBucket(Target, LinkEnvironment);

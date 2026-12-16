@@ -24,13 +24,17 @@ namespace UnrealBuildTool
 			public FileReference Objcopy { get; init; }
 			public FileReference DumpSyms { get; init; }
 			public FileReference BreakpadEncoder { get; init; }
+			public bool bUsingCompilerToolchainOverlay { get; init; }
+			public FileReference? CustomLldPath { get; init; }
 
-			public LinuxToolChainInfo(DirectoryReference? BaseLinuxPath, DirectoryReference? MultiArchRoot, FileReference Clang, FileReference Archiver, FileReference Objcopy, ILogger Logger)
+			public LinuxToolChainInfo(DirectoryReference? BaseLinuxPath, DirectoryReference? MultiArchRoot, FileReference Clang, FileReference Archiver, FileReference Objcopy, ILogger Logger, bool bUsingCompilerToolchainOverlay = false, FileReference? CustomLldPath = null)
 				: base(BaseLinuxPath, Clang, Archiver, Logger)
 			{
 				this.BaseLinuxPath = BaseLinuxPath;
 				this.MultiArchRoot = MultiArchRoot;
 				this.Objcopy = Objcopy;
+				this.bUsingCompilerToolchainOverlay = bUsingCompilerToolchainOverlay;
+				this.CustomLldPath = CustomLldPath;
 				// these are supplied by the engine and do not change depending on the circumstances
 				DumpSyms = FileReference.Combine(Unreal.EngineDirectory, "Binaries", "Linux", $"dump_syms{BuildHostPlatform.Current.BinarySuffix}");
 				BreakpadEncoder = FileReference.Combine(Unreal.EngineDirectory, "Binaries", "Linux", $"BreakpadSymbolEncoder{BuildHostPlatform.Current.BinarySuffix}");
@@ -59,9 +63,12 @@ namespace UnrealBuildTool
 			PlatformSDK = InSDK;
 
 			// prevent unknown clangs since the build is likely to fail on too old or too new compilers
-			if ((CompilerVersionLessThan(20, 0, 0) || CompilerVersionGreaterOrEqual(21, 0, 0)) && !Options.HasFlag(ClangToolChainOptions.UseAutoRTFMCompiler))
+			bool bAllowedClangVersion = LinuxInfo.bUsingCompilerToolchainOverlay
+				? (!CompilerVersionLessThan(20, 0, 0) && CompilerVersionLessThan(25, 0, 0))
+				: (!CompilerVersionLessThan(20, 0, 0) && CompilerVersionLessThan(21, 0, 0));
+			if (!bAllowedClangVersion && !Options.HasFlag(ClangToolChainOptions.UseAutoRTFMCompiler))
 			{
-				throw new BuildLogEventException("This version of the Unreal Engine can only be compiled with clang 20.x. clang {Version} may not build it - please use a different version.", Info.ClangVersion);
+				throw new BuildLogEventException("This version of the Unreal Engine can only be compiled with clang 20.x (or 20.x-24.x via compiler-toolchain overlay). clang {Version} may not build it - please use a different version.", Info.ClangVersion);
 			}
 		}
 
@@ -70,6 +77,10 @@ namespace UnrealBuildTool
 		{
 			base.GetVersionInfo(Lines);
 			Lines.Add($"Using {(LinuxInfo.BaseLinuxPath == null ? "system toolchain" : $"toolchain located at '{LinuxInfo.BaseLinuxPath}'")}");
+			if (LinuxInfo.bUsingCompilerToolchainOverlay)
+			{
+				Lines.Add($"Using Angelo compiler-toolchain overlay (clang: '{Info.Clang}'{(LinuxInfo.CustomLldPath != null ? $", lld: '{LinuxInfo.CustomLldPath}'" : "")})");
+			}
 			Lines.Add($"Using {(ShouldUseLibcxx() ? "bundled libc++" : "compiler default (most likely libstdc++)")} standard C++ library.");
 			if (TargetRules != null)
 			{
@@ -107,12 +118,18 @@ namespace UnrealBuildTool
 
 			bool bForceUseSystemCompiler = PlatformSDK.ForceUseSystemCompiler();
 
+			FileReference? OverlayClang = Options.HasFlag(ClangToolChainOptions.UseAutoRTFMCompiler) ? null : CompilerToolchainOverlay.ResolveTool("clang++");
+			FileReference? OverlayLld = CompilerToolchainOverlay.ResolveTool("ld.lld");
+			FileReference? OverlayAr = CompilerToolchainOverlay.ResolveTool("llvm-ar");
+			FileReference? OverlayObjcopy = CompilerToolchainOverlay.ResolveTool("llvm-objcopy");
+			bool bUseOverlay = OverlayClang != null || OverlayLld != null;
+
 			if (bForceUseSystemCompiler)
 			{
 				// use native linux toolchain
-				FileReference? ClangPath = FileReference.FromString(LinuxCommon.WhichClang(Logger));
-				FileReference? LlvmArPath = FileReference.FromString(LinuxCommon.Which("llvm-ar", Logger));
-				FileReference? ObjcopyPath = FileReference.FromString(LinuxCommon.Which("llvm-objcopy", Logger));
+				FileReference? ClangPath = OverlayClang ?? FileReference.FromString(LinuxCommon.WhichClang(Logger));
+				FileReference? LlvmArPath = OverlayAr ?? FileReference.FromString(LinuxCommon.Which("llvm-ar", Logger));
+				FileReference? ObjcopyPath = OverlayObjcopy ?? FileReference.FromString(LinuxCommon.Which("llvm-objcopy", Logger));
 
 				if (ClangPath == null)
 				{
@@ -129,7 +146,7 @@ namespace UnrealBuildTool
 
 				bIsCrossCompiling = false;
 
-				return new LinuxToolChainInfo(null, null, ClangPath, LlvmArPath, ObjcopyPath, Logger);
+				return new LinuxToolChainInfo(null, null, ClangPath, LlvmArPath, ObjcopyPath, Logger, bUseOverlay, OverlayLld);
 			}
 			else
 			{
@@ -144,9 +161,9 @@ namespace UnrealBuildTool
 				}
 
 				// set up the path to our toolchain
-				FileReference ClangPath = FileReference.Combine(BaseLinuxPath, "bin", $"clang++{BuildHostPlatform.Current.BinarySuffix}");
-				FileReference LlvmArPath = FileReference.Combine(BaseLinuxPath, "bin", $"llvm-ar{BuildHostPlatform.Current.BinarySuffix}");
-				FileReference ObjcopyPath = FileReference.Combine(BaseLinuxPath, "bin", $"llvm-objcopy{BuildHostPlatform.Current.BinarySuffix}");
+				FileReference ClangPath = OverlayClang ?? FileReference.Combine(BaseLinuxPath, "bin", $"clang++{BuildHostPlatform.Current.BinarySuffix}");
+				FileReference LlvmArPath = OverlayAr ?? FileReference.Combine(BaseLinuxPath, "bin", $"llvm-ar{BuildHostPlatform.Current.BinarySuffix}");
+				FileReference ObjcopyPath = OverlayObjcopy ?? FileReference.Combine(BaseLinuxPath, "bin", $"llvm-objcopy{BuildHostPlatform.Current.BinarySuffix}");
 
 				// if we have RTFMCompiler enabled switch the compiler but leave the sysroot to use our toolchain
 				// this *shouldnt* cause issues as these compiler should ideally be the same version
@@ -176,7 +193,7 @@ namespace UnrealBuildTool
 
 				bIsCrossCompiling = true;
 
-				return new LinuxToolChainInfo(BaseLinuxPath, MultiArchRoot, ClangPath, LlvmArPath, ObjcopyPath, Logger);
+				return new LinuxToolChainInfo(BaseLinuxPath, MultiArchRoot, ClangPath, LlvmArPath, ObjcopyPath, Logger, bUseOverlay, OverlayLld);
 			}
 		}
 
@@ -570,7 +587,12 @@ namespace UnrealBuildTool
 			if (CrossCompiling())
 			{
 				Arguments.Add($"-target {CompileEnvironment.Architecture.LinuxName}");        // Set target triple
-				Arguments.Add($"--sysroot=\"{NormalizeCommandLinePath(LinuxInfo.BaseLinuxPath!, CompileEnvironment.RootPaths)}\"");
+				string NormalizedSysRoot = NormalizeCommandLinePath(LinuxInfo.BaseLinuxPath!, CompileEnvironment.RootPaths);
+				Arguments.Add($"--sysroot=\"{NormalizedSysRoot}\"");
+				if (LinuxInfo.bUsingCompilerToolchainOverlay)
+				{
+					Arguments.Add($"--gcc-toolchain=\"{NormalizedSysRoot}\"");
+				}
 			}
 
 			base.GetCompileArguments_Global(CompileEnvironment, Arguments);
@@ -746,7 +768,14 @@ namespace UnrealBuildTool
 
 			// always select the driver g++ in-case we are using a different binary for clang, such as clang/clang-cl
 			Arguments.Add("--driver-mode=g++");
-			Arguments.Add((BuildHostPlatform.Current.Platform == UnrealTargetPlatform.Win64) ? "-fuse-ld=lld.exe" : "-fuse-ld=lld");
+			if (LinuxInfo.CustomLldPath != null)
+			{
+				Arguments.Add($"--ld-path=\"{LinuxInfo.CustomLldPath}\"");
+			}
+			else
+			{
+				Arguments.Add((BuildHostPlatform.Current.Platform == UnrealTargetPlatform.Win64) ? "-fuse-ld=lld.exe" : "-fuse-ld=lld");
+			}
 
 			if (Options.HasFlag(ClangToolChainOptions.CompressDebugFile))
 			{
@@ -837,7 +866,12 @@ namespace UnrealBuildTool
 			{
 				Arguments.Add($"-target {LinkEnvironment.Architecture.LinuxName}");        // Set target triple
 				DirectoryReference SysRootPath = LinuxInfo.BaseLinuxPath!;
-				Arguments.Add($"--sysroot=\"{NormalizeCommandLinePath(SysRootPath, LinkEnvironment.RootPaths)}\"");
+				string NormalizedSysRoot = NormalizeCommandLinePath(SysRootPath, LinkEnvironment.RootPaths);
+				Arguments.Add($"--sysroot=\"{NormalizedSysRoot}\"");
+				if (LinuxInfo.bUsingCompilerToolchainOverlay)
+				{
+					Arguments.Add($"--gcc-toolchain=\"{NormalizedSysRoot}\"");
+				}
 
 				// Linking with the toolchain on linux appears to not search usr/
 				if (BuildHostPlatform.Current.Platform == UnrealTargetPlatform.Linux)
@@ -1084,7 +1118,9 @@ namespace UnrealBuildTool
 			}
 
 			// because the logic choosing between lld and ld is somewhat messy atm (lld fails to link .DSO due to bugs), make the name of the linker clear
-			LinkAction.CommandVersion = Info.ClangVersionString;
+			LinkAction.CommandVersion = LinuxInfo.CustomLldPath != null
+				? $"{Info.ClangVersionString}+angelo-lld"
+				: Info.ClangVersionString;
 			LinkAction.StatusDescription = OutputFile.Location.GetFileName();
 			LinkAction.CacheBucket = GetCacheBucket(TargetRules, LinkEnvironment);
 			LinkAction.ArtifactMode = ArtifactMode.Enabled;
@@ -1472,7 +1508,20 @@ namespace UnrealBuildTool
 			{
 				// starting with clang 16.x the directory naming changed to include major version only
 				string ClangVersionString = (Info.ClangVersion.Major >= 16) ? Info.ClangVersion.Major.ToString() : Info.ClangVersion.ToString();
-				ExtraArguments.Add($"-isystem {System.IO.Path.Combine(InternalSdkPath, "lib", "clang", ClangVersionString, "include").Replace("\\", "/", StringComparison.Ordinal)}");
+				string ClangIncludeDir = System.IO.Path.Combine(InternalSdkPath, "lib", "clang", ClangVersionString, "include");
+				if (!Directory.Exists(ClangIncludeDir) && LinuxInfo.bUsingCompilerToolchainOverlay)
+				{
+					string? OverlayClangRoot = Path.GetDirectoryName(Info.Clang.Directory.FullName);
+					if (OverlayClangRoot != null)
+					{
+						string OverlayIncludeDir = System.IO.Path.Combine(OverlayClangRoot, "lib", "clang", ClangVersionString, "include");
+						if (Directory.Exists(OverlayIncludeDir))
+						{
+							ClangIncludeDir = OverlayIncludeDir;
+						}
+					}
+				}
+				ExtraArguments.Add($"-isystem {ClangIncludeDir.Replace("\\", "/", StringComparison.Ordinal)}");
 				ExtraArguments.Add($"-isystem {System.IO.Path.Combine(InternalSdkPath, "usr", "include").Replace("\\", "/", StringComparison.Ordinal)}");
 			}
 		}

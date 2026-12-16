@@ -35,6 +35,7 @@ namespace UE::AgentEditor
 		void Start(const FString& InScriptPath);
 		void Stop();
 		void Tick(float DeltaTime);
+		bool HasPendingWork() const { return ActivePendingCommand.IsSet() || !PendingLines.IsEmpty(); }
 
 	private:
 		enum class EPendingOpType : uint8

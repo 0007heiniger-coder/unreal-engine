@@ -59,6 +59,7 @@ namespace UE::AgentEditor
 		bool ConsumeSettleFrame();
 
 		int32 GetPendingSettleFrames() const { return PendingSettleFrames; }
+		double GetLastInputTimeSeconds() const { return LastInputTimeSeconds; }
 
 		void HandleMapChanged(UWorld* InWorld, EMapChangeType MapChangeType);
 		void SetGridEnabled(bool bEnabled);
@@ -66,6 +67,7 @@ namespace UE::AgentEditor
 
 	private:
 		int32 PendingSettleFrames = 0;
+		double LastInputTimeSeconds = 0.0;
 	};
 
 	/**
@@ -179,6 +181,13 @@ namespace UE::AgentEditor
 
 		bool IsInPIE() const;
 		bool IsInSIE() const;
+
+		/**
+		 * Returns the desired max engine tick rate (Hz) for -AgentEditor mode:
+		 * 0.0f (uncapped/normal) while active (PIE, SIE, realtime, settle frames, CLI work, or recent user input),
+		 * or AgentEditor.IdleTickRate (default 15 Hz) when idle in Edit Mode to cut idle CPU to ~1-3%.
+		 */
+		float GetDesiredMaxTickRate() const;
 
 	private:
 		FAgentEditorHost() = default;

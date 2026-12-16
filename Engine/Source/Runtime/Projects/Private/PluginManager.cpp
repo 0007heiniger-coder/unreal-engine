@@ -16,6 +16,7 @@
 #include "Misc/ConfigUtilities.h"
 #include "Misc/ScopedSlowTask.h"
 #include "Misc/CoreDelegates.h"
+#include "Misc/AgentMode.h"
 #include "Misc/App.h"
 #include "Misc/EngineVersion.h"
 #include "Misc/FileHelper.h"
@@ -1791,6 +1792,100 @@ bool FPluginManager::FindTargetPlugins(FPluginDiscoveryContext& Context)
 		}
 
 		{
+			// In -AgentEditor mode (unless -AgentEditorAllPlugins is specified), disable default Engine plugins
+			// and enable only the minimal core allowlist (+ opt-in MCP / PixelStreaming2 / -AgentEditorPlugins= / INI).
+			// Project-level plugins (.uproject Plugins and Project/Plugins/*) remain enabled as normal.
+			const bool bAgentEditorCullPlugins =
+				UE::AgentMode::IsAgentEditorEnabled() &&
+				!FParse::Param(FCommandLine::Get(), TEXT("AgentEditorAllPlugins"));
+
+			if (bAgentEditorCullPlugins)
+			{
+				bAllowEnginePluginsEnabledByDefault = false;
+
+				TArray<FString> AgentEditorAllowlist;
+				AgentEditorAllowlist.Add(TEXT("EnhancedInput"));
+				AgentEditorAllowlist.Add(TEXT("ACLPlugin"));
+				AgentEditorAllowlist.Add(TEXT("AnimationData"));
+				AgentEditorAllowlist.Add(TEXT("ExampleDeviceProfileSelector"));
+
+				uint32 McpPort = 0;
+				const bool bWantMcp =
+					FParse::Param(FCommandLine::Get(), TEXT("ModelContextProtocolStartServer")) ||
+					FParse::Param(FCommandLine::Get(), TEXT("StartModelContextProtocolServer")) ||
+					FParse::Param(FCommandLine::Get(), TEXT("AgentEditorEnableMCP")) ||
+					(FParse::Value(FCommandLine::Get(), TEXT("ModelContextProtocolPort="), McpPort) && McpPort >= 1 && McpPort <= 65535);
+				if (bWantMcp)
+				{
+					AgentEditorAllowlist.Add(TEXT("ModelContextProtocol"));
+					AgentEditorAllowlist.Add(TEXT("ToolsetRegistry"));
+					AgentEditorAllowlist.Add(TEXT("SceneCaptureToolset"));
+					AgentEditorAllowlist.Add(TEXT("FileSystemToolset"));
+					// EditorToolset transitively pulls Interchange/HairStrands/Niagara/ModelingTools/TEDS (~44 plugins);
+					// keep it opt-in via -AgentEditorFullMCP or -AgentEditorPlugins=EditorToolset.
+					if (FParse::Param(FCommandLine::Get(), TEXT("AgentEditorFullMCP")))
+					{
+						AgentEditorAllowlist.Add(TEXT("EditorToolset"));
+					}
+				}
+
+				FString PixelStreamingParam;
+				const bool bWantPixelStreaming =
+					FParse::Param(FCommandLine::Get(), TEXT("AgentEditorPixelStreaming")) ||
+					FParse::Value(FCommandLine::Get(), TEXT("PixelStreamingURL="), PixelStreamingParam) ||
+					FParse::Value(FCommandLine::Get(), TEXT("PixelStreamingIP="), PixelStreamingParam);
+				if (bWantPixelStreaming)
+				{
+					AgentEditorAllowlist.Add(TEXT("PixelStreaming2"));
+				}
+
+				FString ExtraAgentPluginsStr;
+				if (FParse::Value(FCommandLine::Get(), TEXT("AgentEditorPlugins="), ExtraAgentPluginsStr) && !ExtraAgentPluginsStr.IsEmpty())
+				{
+					TArray<FString> ParsedExtras;
+					ExtraAgentPluginsStr.ParseIntoArray(ParsedExtras, TEXT(","), true);
+					for (FString& ExtraName : ParsedExtras)
+					{
+						ExtraName.TrimStartAndEndInline();
+						if (!ExtraName.IsEmpty())
+						{
+							AgentEditorAllowlist.AddUnique(ExtraName);
+						}
+					}
+				}
+
+				if (GConfig)
+				{
+					TArray<FString> IniExtras;
+					GConfig->GetArray(TEXT("AgentEditor.Plugins"), TEXT("EnablePlugins"), IniExtras, GEngineIni);
+					for (const FString& ExtraName : IniExtras)
+					{
+						if (!ExtraName.IsEmpty())
+						{
+							AgentEditorAllowlist.AddUnique(ExtraName);
+						}
+					}
+				}
+
+				int32 EnabledAllowlistCount = 0;
+				for (const FString& AllowedName : AgentEditorAllowlist)
+				{
+					if (AllPlugins.Contains(AllowedName) && !Context.ConfiguredPluginNames.Contains(AllowedName))
+					{
+						if (ConfigureEnabledPluginForCurrentTarget(FPluginReferenceDescriptor(AllowedName, true),
+							Context.EnabledPlugins, TEXTVIEW("AgentEditor core allowlist"), Context.AllowedOptionalDependencies))
+						{
+							Context.ConfiguredPluginNames.Add(AllowedName);
+							++EnabledAllowlistCount;
+						}
+					}
+				}
+
+				UE_LOGF(LogPluginManager, Display,
+					"AgentEditor plugin culling active: enabled %d core allowlist engine plugins (pass -AgentEditorAllPlugins to load all default engine plugins).",
+					EnabledAllowlistCount);
+			}
+
 			// Add the plugins which are enabled by default
 			SCOPED_BOOT_TIMING("AddPluginsEnabledByDefault");
 
@@ -2635,6 +2730,29 @@ bool FPluginManager::ConfigureEnabledPluginForTarget(const FPluginReferenceDescr
 				continue;
 			}
 #endif
+#if WITH_EDITOR
+			// In -AgentEditor mode (unless -AgentEditorAllPlugins), prune UI-only transitive plugin edges
+			// that are only referenced by culled Editor UI modules (never linked by Runtime/UncookedOnly binaries).
+			if (UE::AgentMode::IsAgentEditorEnabled() && !FParse::Param(FCommandLine::Get(), TEXT("AgentEditorAllPlugins")))
+			{
+				const bool bPruneAgentEditorTransitiveDep =
+					(Plugin.GetName() == TEXT("ControlRig") &&
+						(NextReference.Name == TEXT("LevelSequenceEditor") ||
+						 NextReference.Name == TEXT("PropertyAccessEditor") ||
+						 NextReference.Name == TEXT("SequencerScripting") ||
+						 NextReference.Name == TEXT("TweeningUtils"))) ||
+					(Plugin.GetName() == TEXT("GameplayInsights") &&
+						(NextReference.Name == TEXT("UdpMessaging") ||
+						 NextReference.Name == TEXT("SlateIM") ||
+						 NextReference.Name == TEXT("DebugDraw")));
+				if (bPruneAgentEditorTransitiveDep)
+				{
+					UE_LOGF(LogPluginManager, Verbose, "AgentEditor: pruning UI-only transitive dependency '%ls' from plugin '%ls'.",
+						*NextReference.Name, *Plugin.GetName());
+					continue;
+				}
+			}
+#endif
 
 			const TSharedRef<FPlugin>* NextPluginPtr = DiscoveredPluginMapUtils::FindPluginInMap(AllPlugins, NextReference.Name);
 			bool bIsNewlySeen = false;
@@ -2831,7 +2949,48 @@ TSharedPtr<FPlugin> FPluginManager::FindPluginInstance(const FString& Name)
 bool FPluginManager::TryLoadModulesForPlugin( const FPlugin& Plugin, const ELoadingPhase::Type LoadingPhase ) const
 {
 	TMap<FName, EModuleLoadResult> ModuleLoadFailures;
-	FModuleDescriptor::LoadModulesForPhase(LoadingPhase, Plugin.Descriptor.Modules, ModuleLoadFailures);
+#if WITH_EDITOR
+	if (UE::AgentMode::IsAgentEditorEnabled() && !FParse::Param(FCommandLine::Get(), TEXT("AgentEditorAllPlugins")))
+	{
+		const bool bIncludeTests = FParse::Param(FCommandLine::Get(), TEXT("AgentEditorIncludeTestModules"));
+		auto ShouldSkipAgentEditorModule = [bIncludeTests](const FModuleDescriptor& Mod) -> bool
+		{
+			const FString ModName = Mod.Name.ToString();
+			if (!bIncludeTests && ModName.EndsWith(TEXT("Tests"), ESearchCase::CaseSensitive))
+			{
+				return true;
+			}
+			// Pure editor-UI / debugger plugin modules with zero inbound Runtime/UncookedOnly dylib links.
+			static const TSet<FName> CulledUiModules = {
+				FName(TEXT("ControlRigEditor")),
+				FName(TEXT("InputEditor")),
+				FName(TEXT("ACLPluginEditor")),
+				FName(TEXT("FileSandboxUI")),
+				FName(TEXT("GameplayInsightsEditor")),
+				FName(TEXT("RewindDebugger")),
+				FName(TEXT("RewindDebuggerVLog")),
+				FName(TEXT("RewindDebuggerRuntime")),
+				FName(TEXT("RewindDebuggerVLogRuntime")),
+			};
+			return CulledUiModules.Contains(Mod.Name);
+		};
+
+		TArray<FModuleDescriptor> FilteredModules;
+		FilteredModules.Reserve(Plugin.Descriptor.Modules.Num());
+		for (const FModuleDescriptor& Mod : Plugin.Descriptor.Modules)
+		{
+			if (!ShouldSkipAgentEditorModule(Mod))
+			{
+				FilteredModules.Add(Mod);
+			}
+		}
+		FModuleDescriptor::LoadModulesForPhase(LoadingPhase, FilteredModules, ModuleLoadFailures);
+	}
+	else
+#endif
+	{
+		FModuleDescriptor::LoadModulesForPhase(LoadingPhase, Plugin.Descriptor.Modules, ModuleLoadFailures);
+	}
 
 	FText FailureMessage;
 	for( auto FailureIt( ModuleLoadFailures.CreateConstIterator() ); FailureIt; ++FailureIt )

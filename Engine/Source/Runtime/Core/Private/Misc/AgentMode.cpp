@@ -190,6 +190,19 @@ namespace UE::AgentMode
 				{
 					AppendSwitch(CommandLine, Capacity, TEXT("RenderOffScreen"));
 				}
+				// Avoid spawning UnrealTraceServer and allocating the in-memory trace buffer unless explicitly requested.
+				FString TraceUnused;
+				const bool bExplicitTrace =
+					FParse::Value(CommandLine, TEXT("-trace="), TraceUnused, false) ||
+					FParse::Value(CommandLine, TEXT("-tracehost="), TraceUnused) ||
+					FParse::Param(CommandLine, TEXT("tracehost")) ||
+					FParse::Param(CommandLine, TEXT("traceautostart=1")) ||
+					FParse::Param(CommandLine, TEXT("AgentEditorEnableTrace"));
+				if (!bExplicitTrace)
+				{
+					AppendSwitch(CommandLine, Capacity, TEXT("notraceserver"));
+					AppendSwitch(CommandLine, Capacity, TEXT("traceautostart=0"));
+				}
 				GAgentEditorEnabled.store(true);
 #if PLATFORM_WINDOWS
 				::SetErrorMode(::GetErrorMode() | SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX);

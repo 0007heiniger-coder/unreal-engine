@@ -56,6 +56,12 @@ namespace UE::AgentEditor
 			TEXT("Default number of on-demand frames rendered after scene/camera mutations in -AgentEditor mode."),
 			ECVF_Default);
 
+		static TAutoConsoleVariable<float> CVarAgentEditorIdleTickRate(
+			TEXT("AgentEditor.IdleTickRate"),
+			15.0f,
+			TEXT("Max engine tick rate (Hz) while -AgentEditor is idle in Edit Mode (not in PIE, not realtime, no pending settle frames or CLI work). 0 disables throttling."),
+			ECVF_Default);
+
 		static const FText DisableRealtimeOnPIEText = NSLOCTEXT("AgentEditor", "DisableRealtimeOnPIE", "Disable AgentEditor Viewport Realtime for PIE");
 		static const FText AgentEditorRealtimeOverrideText = NSLOCTEXT("AgentEditor", "AgentEditorRealtimeOverride", "AgentEditor Explicit Realtime");
 	}
@@ -162,13 +168,15 @@ namespace UE::AgentEditor
 
 	bool FAgentEditorViewportClient::InputKey(const FInputKeyEventArgs& InEventArgs)
 	{
-		// Wake on-demand rendering when a local user interacts with the viewport window.
+		// Wake on-demand rendering and unthrottle ticks when a local user interacts with the viewport window.
+		LastInputTimeSeconds = FPlatformTime::Seconds();
 		RequestSettleFrames(2);
 		return FLevelEditorViewportClient::InputKey(InEventArgs);
 	}
 
 	bool FAgentEditorViewportClient::InputAxis(const FInputKeyEventArgs& InEventArgs)
 	{
+		LastInputTimeSeconds = FPlatformTime::Seconds();
 		RequestSettleFrames(2);
 		return FLevelEditorViewportClient::InputAxis(InEventArgs);
 	}
@@ -699,6 +707,12 @@ namespace UE::AgentEditor
 		FParse::Value(FCommandLine::Get(), TEXT("ResY="), ResY);
 		DesiredResolution = FIntPoint(FMath::Clamp(ResX, 320, 7680), FMath::Clamp(ResY, 240, 4320));
 
+		float CmdIdleHz = -1.0f;
+		if (FParse::Value(FCommandLine::Get(), TEXT("AgentEditorIdleHz="), CmdIdleHz) && CmdIdleHz >= 0.0f)
+		{
+			Private::CVarAgentEditorIdleTickRate->Set(CmdIdleHz, ECVF_SetByCommandline);
+		}
+
 		// SLevelEditor normally creates and binds the editor's UTypedElementSelectionSet.
 		// Since -AgentEditor bypasses SLevelEditor, bind our own lightweight selection set so
 		// UEdMode::Enter(), FEditorModeTools, and EditorActorSubsystem never dereference null.
@@ -886,6 +900,32 @@ namespace UE::AgentEditor
 	bool FAgentEditorHost::IsInSIE() const
 	{
 		return GEditor != nullptr && GEditor->bIsSimulatingInEditor;
+	}
+
+	float FAgentEditorHost::GetDesiredMaxTickRate() const
+	{
+		if (!bInitialized || IsInPIE() || IsInSIE() || IsRealtime())
+		{
+			return 0.0f;
+		}
+		if (CliBridge && CliBridge->HasPendingWork())
+		{
+			return 0.0f;
+		}
+		if (TSharedPtr<FAgentEditorViewportClient> Client = GetViewportClient())
+		{
+			if (Client->GetPendingSettleFrames() > 0)
+			{
+				return 0.0f;
+			}
+			const double LastInput = Client->GetLastInputTimeSeconds();
+			if (LastInput > 0.0 && (FPlatformTime::Seconds() - LastInput) < 1.0)
+			{
+				return 0.0f;
+			}
+		}
+		const float IdleHz = Private::CVarAgentEditorIdleTickRate.GetValueOnGameThread();
+		return IdleHz > 0.0f ? FMath::Clamp(IdleHz, 1.0f, 120.0f) : 0.0f;
 	}
 
 	bool FAgentEditorHost::TickHost(float DeltaTime)

@@ -1,0 +1,23 @@
+{
+	"Description": "UE 5.9 trim profile: lightweight single-viewport / headless AgentEditor target. Disables default Engine plugins in favor of a minimal gameplay + rendering + lean MCP allowlist (EditorToolset remains opt-in) and strips CEF3, ChaosVD, RewindDebugger, PerfCounters, IoStoreOnDemand, and engine test modules. Opt in from an Editor Target.cs via ApplyTrimProfile(\"AgentEditor\").",
+	"bAllowEnginePluginsEnabledByDefault": false,
+	"EnablePlugins": [
+		"EnhancedInput",
+		"ACLPlugin",
+		"AnimationData",
+		"ExampleDeviceProfileSelector",
+		"ModelContextProtocol",
+		"ToolsetRegistry",
+		"SceneCaptureToolset",
+		"FileSystemToolset"
+	],
+	"bDisabledPluginsOverrideDependencies": true,
+	"bExcludeEngineTestModules": true,
+	"bCompileCEF3": false,
+	"bCompileChaosVisualDebuggerSupport": false,
+	"bCompileRewindDebuggerSupport": false,
+	"bWithPerfCounters": false,
+	"bCompileIoStoreOnDemand": false,
+	"bEnableTraceSecureConnection": false,
+	"bUseGameplayDebugger": false
+}

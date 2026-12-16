@@ -16,6 +16,7 @@
 #include "HAL/IConsoleManager.h"
 #include "ISourceControlModule.h"
 #include "ISourceControlProvider.h"
+#include "Misc/AgentMode.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
 #include "Misc/ScopedSlowTask.h"
@@ -91,6 +92,13 @@ FUncontrolledChangelistsModule::~FUncontrolledChangelistsModule() = default;
 
 void FUncontrolledChangelistsModule::StartupModule()
 {
+	if (UE::AgentMode::IsAgentEditorEnabled())
+	{
+		bIsEnabled = false;
+		bWasEnabledLastFrame = false;
+		return;
+	}
+
 	bIsEnabled = USourceControlPreferences::AreUncontrolledChangelistsEnabled();
 
 	const bool bIsEnabledThisFrame = IsEnabled();
