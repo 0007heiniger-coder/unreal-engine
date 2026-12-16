@@ -582,6 +582,42 @@ namespace UE::AgentEditor
 			return;
 		}
 
+		if (Method == TEXT("list_plugins"))
+		{
+			TArray<FString> EnabledNames;
+			for (const TSharedRef<IPlugin>& Plugin : IPluginManager::Get().GetEnabledPlugins())
+			{
+				EnabledNames.Add(Plugin->GetName());
+			}
+			EnabledNames.Sort();
+
+			TArray<TSharedPtr<FJsonValue>> PluginValues;
+			PluginValues.Reserve(EnabledNames.Num());
+			for (const FString& Name : EnabledNames)
+			{
+				PluginValues.Add(MakeShared<FJsonValueString>(Name));
+			}
+
+			static const TCHAR* PresetNames[] = {
+				TEXT("minimal"), TEXT("static"), TEXT("mcp"), TEXT("full-mcp"),
+				TEXT("vfx"), TEXT("audio"), TEXT("python"), TEXT("import"),
+				TEXT("sequencer"), TEXT("pcg"), TEXT("streaming"), TEXT("modeling"),
+				TEXT("cloth"), TEXT("gameplay-abilities"), TEXT("water")
+			};
+			TArray<TSharedPtr<FJsonValue>> PresetValues;
+			for (const TCHAR* Preset : PresetNames)
+			{
+				PresetValues.Add(MakeShared<FJsonValueString>(Preset));
+			}
+
+			TSharedRef<FJsonObject> Res = MakeShared<FJsonObject>();
+			Res->SetNumberField(TEXT("count"), EnabledNames.Num());
+			Res->SetArrayField(TEXT("plugins"), PluginValues);
+			Res->SetArrayField(TEXT("available_presets"), PresetValues);
+			SendResult(Id, Res);
+			return;
+		}
+
 		if (Method == TEXT("get_camera"))
 		{
 			TSharedPtr<FAgentEditorViewportClient> Client = Host.GetViewportClient();

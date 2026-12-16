@@ -1809,6 +1809,94 @@ bool FPluginManager::FindTargetPlugins(FPluginDiscoveryContext& Context)
 				AgentEditorAllowlist.Add(TEXT("AnimationData"));
 				AgentEditorAllowlist.Add(TEXT("ExampleDeviceProfileSelector"));
 
+				TSet<FString> AgentEditorDenylist;
+
+				auto ApplyAgentEditorPreset = [&AgentEditorAllowlist, &AgentEditorDenylist](const FString& PresetRaw)
+				{
+					const FString Preset = PresetRaw.TrimStartAndEnd().ToLower();
+					if (Preset.IsEmpty() || Preset == TEXT("minimal") || Preset == TEXT("default"))
+					{
+						return;
+					}
+					else if (Preset == TEXT("static"))
+					{
+						// Static-scene subset: omits skeletal animation authoring stack (AnimationData -> ControlRig/RigVM/Python).
+						AgentEditorDenylist.Add(TEXT("AnimationData"));
+					}
+					else if (Preset == TEXT("mcp"))
+					{
+						AgentEditorAllowlist.AddUnique(TEXT("ModelContextProtocol"));
+						AgentEditorAllowlist.AddUnique(TEXT("ToolsetRegistry"));
+						AgentEditorAllowlist.AddUnique(TEXT("SceneCaptureToolset"));
+						AgentEditorAllowlist.AddUnique(TEXT("FileSystemToolset"));
+					}
+					else if (Preset == TEXT("full-mcp") || Preset == TEXT("fullmcp"))
+					{
+						AgentEditorAllowlist.AddUnique(TEXT("ModelContextProtocol"));
+						AgentEditorAllowlist.AddUnique(TEXT("ToolsetRegistry"));
+						AgentEditorAllowlist.AddUnique(TEXT("SceneCaptureToolset"));
+						AgentEditorAllowlist.AddUnique(TEXT("FileSystemToolset"));
+						AgentEditorAllowlist.AddUnique(TEXT("EditorToolset"));
+					}
+					else if (Preset == TEXT("vfx") || Preset == TEXT("niagara"))
+					{
+						AgentEditorAllowlist.AddUnique(TEXT("Niagara"));
+					}
+					else if (Preset == TEXT("audio") || Preset == TEXT("metasound"))
+					{
+						AgentEditorAllowlist.AddUnique(TEXT("Metasound"));
+						AgentEditorAllowlist.AddUnique(TEXT("AudioSynesthesia"));
+					}
+					else if (Preset == TEXT("python"))
+					{
+						AgentEditorAllowlist.AddUnique(TEXT("PythonScriptPlugin"));
+						AgentEditorAllowlist.AddUnique(TEXT("EditorScriptingUtilities"));
+					}
+					else if (Preset == TEXT("import") || Preset == TEXT("interchange"))
+					{
+						AgentEditorAllowlist.AddUnique(TEXT("Interchange"));
+						AgentEditorAllowlist.AddUnique(TEXT("InterchangeEditor"));
+					}
+					else if (Preset == TEXT("sequencer"))
+					{
+						AgentEditorAllowlist.AddUnique(TEXT("LevelSequenceEditor"));
+						AgentEditorAllowlist.AddUnique(TEXT("SequencerScripting"));
+						AgentEditorAllowlist.AddUnique(TEXT("MovieRenderPipeline"));
+					}
+					else if (Preset == TEXT("pcg"))
+					{
+						AgentEditorAllowlist.AddUnique(TEXT("PCG"));
+					}
+					else if (Preset == TEXT("streaming") || Preset == TEXT("pixelstreaming"))
+					{
+						AgentEditorAllowlist.AddUnique(TEXT("PixelStreaming2"));
+					}
+					else if (Preset == TEXT("modeling"))
+					{
+						AgentEditorAllowlist.AddUnique(TEXT("ModelingToolsEditorMode"));
+						AgentEditorAllowlist.AddUnique(TEXT("MeshModelingToolset"));
+					}
+					else if (Preset == TEXT("cloth"))
+					{
+						AgentEditorAllowlist.AddUnique(TEXT("ChaosCloth"));
+						AgentEditorAllowlist.AddUnique(TEXT("ChaosClothEditor"));
+					}
+					else if (Preset == TEXT("gameplay-abilities") || Preset == TEXT("gas"))
+					{
+						AgentEditorAllowlist.AddUnique(TEXT("GameplayAbilities"));
+					}
+					else if (Preset == TEXT("water"))
+					{
+						AgentEditorAllowlist.AddUnique(TEXT("Water"));
+					}
+					else
+					{
+						UE_LOGF(LogPluginManager, Warning,
+							"AgentEditor: unknown preset '%ls'. Valid presets: minimal, static, mcp, full-mcp, vfx, audio, python, import, sequencer, pcg, streaming, modeling, cloth, gameplay-abilities, water.",
+							*PresetRaw);
+					}
+				};
+
 				uint32 McpPort = 0;
 				const bool bWantMcp =
 					FParse::Param(FCommandLine::Get(), TEXT("ModelContextProtocolStartServer")) ||
@@ -1817,15 +1905,12 @@ bool FPluginManager::FindTargetPlugins(FPluginDiscoveryContext& Context)
 					(FParse::Value(FCommandLine::Get(), TEXT("ModelContextProtocolPort="), McpPort) && McpPort >= 1 && McpPort <= 65535);
 				if (bWantMcp)
 				{
-					AgentEditorAllowlist.Add(TEXT("ModelContextProtocol"));
-					AgentEditorAllowlist.Add(TEXT("ToolsetRegistry"));
-					AgentEditorAllowlist.Add(TEXT("SceneCaptureToolset"));
-					AgentEditorAllowlist.Add(TEXT("FileSystemToolset"));
+					ApplyAgentEditorPreset(TEXT("mcp"));
 					// EditorToolset transitively pulls Interchange/HairStrands/Niagara/ModelingTools/TEDS (~44 plugins);
-					// keep it opt-in via -AgentEditorFullMCP or -AgentEditorPlugins=EditorToolset.
+					// keep it opt-in via -AgentEditorFullMCP, -AgentEditorPreset=full-mcp, or -AgentEditorPlugins=EditorToolset.
 					if (FParse::Param(FCommandLine::Get(), TEXT("AgentEditorFullMCP")))
 					{
-						AgentEditorAllowlist.Add(TEXT("EditorToolset"));
+						ApplyAgentEditorPreset(TEXT("full-mcp"));
 					}
 				}
 
@@ -1836,11 +1921,32 @@ bool FPluginManager::FindTargetPlugins(FPluginDiscoveryContext& Context)
 					FParse::Value(FCommandLine::Get(), TEXT("PixelStreamingIP="), PixelStreamingParam);
 				if (bWantPixelStreaming)
 				{
-					AgentEditorAllowlist.Add(TEXT("PixelStreaming2"));
+					ApplyAgentEditorPreset(TEXT("streaming"));
+				}
+
+				FString PresetsStr;
+				if (FParse::Value(FCommandLine::Get(), TEXT("AgentEditorPreset="), PresetsStr, /*bShouldStopOnSeparator=*/false) && !PresetsStr.IsEmpty())
+				{
+					TArray<FString> ParsedPresets;
+					PresetsStr.ParseIntoArray(ParsedPresets, TEXT(","), true);
+					for (const FString& PresetName : ParsedPresets)
+					{
+						ApplyAgentEditorPreset(PresetName);
+					}
+				}
+
+				if (GConfig)
+				{
+					TArray<FString> IniPresets;
+					GConfig->GetArray(TEXT("AgentEditor.Plugins"), TEXT("EnablePresets"), IniPresets, GEngineIni);
+					for (const FString& PresetName : IniPresets)
+					{
+						ApplyAgentEditorPreset(PresetName);
+					}
 				}
 
 				FString ExtraAgentPluginsStr;
-				if (FParse::Value(FCommandLine::Get(), TEXT("AgentEditorPlugins="), ExtraAgentPluginsStr) && !ExtraAgentPluginsStr.IsEmpty())
+				if (FParse::Value(FCommandLine::Get(), TEXT("AgentEditorPlugins="), ExtraAgentPluginsStr, /*bShouldStopOnSeparator=*/false) && !ExtraAgentPluginsStr.IsEmpty())
 				{
 					TArray<FString> ParsedExtras;
 					ExtraAgentPluginsStr.ParseIntoArray(ParsedExtras, TEXT(","), true);
@@ -1867,9 +1973,42 @@ bool FPluginManager::FindTargetPlugins(FPluginDiscoveryContext& Context)
 					}
 				}
 
+				FString DisableAgentPluginsStr;
+				if (FParse::Value(FCommandLine::Get(), TEXT("AgentEditorDisablePlugins="), DisableAgentPluginsStr, /*bShouldStopOnSeparator=*/false) && !DisableAgentPluginsStr.IsEmpty())
+				{
+					TArray<FString> ParsedDisables;
+					DisableAgentPluginsStr.ParseIntoArray(ParsedDisables, TEXT(","), true);
+					for (FString& DisableName : ParsedDisables)
+					{
+						DisableName.TrimStartAndEndInline();
+						if (!DisableName.IsEmpty())
+						{
+							AgentEditorDenylist.Add(DisableName);
+						}
+					}
+				}
+
+				if (GConfig)
+				{
+					TArray<FString> IniDisables;
+					GConfig->GetArray(TEXT("AgentEditor.Plugins"), TEXT("DisablePlugins"), IniDisables, GEngineIni);
+					for (const FString& DisableName : IniDisables)
+					{
+						if (!DisableName.IsEmpty())
+						{
+							AgentEditorDenylist.Add(DisableName);
+						}
+					}
+				}
+
 				int32 EnabledAllowlistCount = 0;
 				for (const FString& AllowedName : AgentEditorAllowlist)
 				{
+					if (AgentEditorDenylist.Contains(AllowedName))
+					{
+						Context.ConfiguredPluginNames.Add(AllowedName);
+						continue;
+					}
 					if (AllPlugins.Contains(AllowedName) && !Context.ConfiguredPluginNames.Contains(AllowedName))
 					{
 						if (ConfigureEnabledPluginForCurrentTarget(FPluginReferenceDescriptor(AllowedName, true),
@@ -1882,8 +2021,8 @@ bool FPluginManager::FindTargetPlugins(FPluginDiscoveryContext& Context)
 				}
 
 				UE_LOGF(LogPluginManager, Display,
-					"AgentEditor plugin culling active: enabled %d core allowlist engine plugins (pass -AgentEditorAllPlugins to load all default engine plugins).",
-					EnabledAllowlistCount);
+					"AgentEditor plugin culling active: enabled %d allowlist engine plugins (%d explicitly disabled; use -AgentEditorPreset=, -AgentEditorPlugins=, -AgentEditorDisablePlugins=, or -AgentEditorAllPlugins).",
+					EnabledAllowlistCount, AgentEditorDenylist.Num());
 			}
 
 			// Add the plugins which are enabled by default
