@@ -16,7 +16,7 @@ FGBufferData HairSampleToGBufferData(in FHairSample In, in float InDualScatterin
 	Out.Depth = ConvertFromDeviceZ(In.Depth);
 	Out.GBufferAO = 1;
 	Out.CustomData = float4(InDualScatteringRoughnessOverride, 0, In.Backlit, 0);
-	Out.IndirectIrradiance = 1000000;
+	Out.IndirectIrradiance = 65504.0;
 	Out.DiffuseColor = In.BaseColor;
 	Out.SpecularColor = DielectricSpecularToF0(In.Specular);
 	Out.PrecomputedShadowFactors = 1;

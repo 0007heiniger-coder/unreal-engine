@@ -567,10 +567,10 @@ void DenoiserSpatialCS(
 				}
 				#endif
 
-#if INPUT_TYPE != INPUT_TYPE_FRONTLAYERTRANSLUCENCY
+#if ADDITIVE_WRITE_TO_SCENE_COLOR
 				RWSceneColor[ScreenCoord] = RWSceneColor[ScreenCoord] + AccumulatedSceneColor;
 				AccumulateSeparatedSubsurfaceDiffuse(ScreenCoord, AccumulatedSceneColor);
-#endif // INPUT_TYPE != INPUT_TYPE_FRONTLAYERTRANSLUCENCY
+#endif // ADDITIVE_WRITE_TO_SCENE_COLOR
 			}
 		}
 	#if DEBUG_MODE
@@ -581,10 +581,10 @@ void DenoiserSpatialCS(
 		}
 	#endif
 
-#if INPUT_TYPE == INPUT_TYPE_FRONTLAYERTRANSLUCENCY
-		// SceneColor texture for front layer translucency is not cleared so always need to write output in this pass
+#if !ADDITIVE_WRITE_TO_SCENE_COLOR
+		// Write-only output path (FrontLayerTranslucency or Vulkan SM5 non-TypedUAVLoad fallback composited additively)
 		RWSceneColor[ScreenCoord] = AccumulatedSceneColor;
-#endif // INPUT_TYPE == INPUT_TYPE_FRONTLAYERTRANSLUCENCY
+#endif // !ADDITIVE_WRITE_TO_SCENE_COLOR
 	}
 	#else
 		#error "Missing DenoiserSpatialCS definition for INPUT_TYPE."

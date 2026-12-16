@@ -2892,10 +2892,10 @@ bool ShouldCompileMegaLightsShaders(EShaderPlatform ShaderPlatform)
 		return false;
 	}
 
-	// SM6 because it uses typed loads to accumulate lights
-	return IsFeatureLevelSupported(ShaderPlatform, ERHIFeatureLevel::SM6)
+	// SM6 (or Vulkan Android SM5 with typed-load or additive-composite fallback) + wave ops + inline ray tracing
+	return (IsFeatureLevelSupported(ShaderPlatform, ERHIFeatureLevel::SM6) || IsVulkanMobileSM5Platform(ShaderPlatform))
 		&& RHISupportsWaveOperations(ShaderPlatform)
-		&& RHISupportsRayTracing(ShaderPlatform);
+		&& (RHISupportsRayTracing(ShaderPlatform) || IsVulkanMobileSM5Platform(ShaderPlatform));
 }
 
 static TAutoConsoleVariable<int32> CVarForwardShadingForceSkyBoxBlending(

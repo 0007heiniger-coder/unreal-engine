@@ -52,10 +52,11 @@ void AMobileParityBenchHUD::BeginPlay()
 		bShowDebugOverlay = false;
 	}
 
+	bMegaLightsBench = FParse::Param(CmdLine, TEXT("MegaLightsBench"));
 #if UE_BUILD_TEST
 	bAutoCycleTiers = !FParse::Param(CmdLine, TEXT("NoAutoCycleTiers"));
 #else
-	bAutoCycleTiers = FParse::Param(CmdLine, TEXT("AutoCycleTiers"));
+	bAutoCycleTiers = bMegaLightsBench || FParse::Param(CmdLine, TEXT("AutoCycleTiers"));
 #endif
 
 	if (bAutoCycleTiers)
@@ -86,6 +87,58 @@ void AMobileParityBenchHUD::InitTierLadder()
 	const EShaderPlatform SP = GMaxRHIShaderPlatform;
 	const bool bSupportsLumen = DoesPlatformSupportLumenGI(SP);
 	const bool bSupportsNanite = FDataDrivenShaderPlatformInfo::GetSupportsNanite(SP) && NaniteAtomicsSupported(SP);
+	const bool bSupportsMegaLights = ShouldCompileMegaLightsShaders(SP);
+	const bool bSupportsInlineRT = GRHISupportsInlineRayTracing && GRHISupportsRayTracing;
+
+	if (bMegaLightsBench)
+	{
+		// Round 3: 7-Tier 28-Light MegaLights Mobile A/B Ladder
+		auto MakeMLTier = [bSupportsInlineRT](const TCHAR* InName, int32 InMLAllowed, int32 InMLSamples, int32 InVSM, int32 InLumen, int32 InNanite, int32 InSP)
+		{
+			FMobileTierSpec T;
+			T.Name = InName;
+			T.MegaLightsAllowed = InMLAllowed;
+			T.MegaLightsSamples = InMLSamples;
+			T.MegaLightsAllowNoHWRT = (!bSupportsInlineRT && InMLAllowed != 0) ? 1 : 0;
+			T.VSM = InVSM;
+			T.Nanite = InNanite;
+			T.ScreenPct = InSP;
+			T.TSRHistorySP = 100;
+			if (InLumen != 0)
+			{
+				T.GIQuality = 1;
+				T.DGIMethod = 1;
+				T.LumenDiffAllow = 1;
+				T.FinalGatherMethod = 0;
+				T.SurfaceAtlasSize = 1024;
+				T.GlobalSDFRes = 128;
+				T.IFGGridRes = 48;
+				T.IFGProbeRes = 8;
+				T.IFGOccProbeRes = 8;
+				T.IFGAtlasProbes = 64;
+				T.IFGBudget = 50;
+			}
+			return T;
+		};
+
+		TierLadder.Add(MakeMLTier(TEXT("ML0_Trad_28L_CSM_SP75"), 0, 2, 0, 0, 0, 75));
+		TierLadder.Add(MakeMLTier(TEXT("ML1_Trad_28L_VSM_SP75"), 0, 2, 1, 0, 0, 75));
+		if (bSupportsMegaLights)
+		{
+			TierLadder.Add(MakeMLTier(TEXT("ML2_MegaLights_1spp_SP75"), 1, 1, 0, 0, 0, 75));
+			TierLadder.Add(MakeMLTier(TEXT("ML3_MegaLights_2spp_SP75"), 1, 2, 0, 0, 0, 75));
+			TierLadder.Add(MakeMLTier(TEXT("ML4_MegaLights_2spp_SP100"), 1, 2, 0, 0, 0, 100));
+			if (bSupportsLumen)
+			{
+				TierLadder.Add(MakeMLTier(TEXT("ML5_MegaLights_LumenLow_SP75"), 1, 2, 0, 1, 0, 75));
+				if (bSupportsNanite)
+				{
+					TierLadder.Add(MakeMLTier(TEXT("ML6_MegaLights_Lumen_Nanite_SP75"), 1, 2, 0, 1, 1, 75));
+				}
+			}
+		}
+		return;
+	}
 
 	auto AddTier = [this, bSupportsLumen, bSupportsNanite](const FMobileTierSpec& Spec)
 	{
@@ -297,6 +350,23 @@ void AMobileParityBenchHUD::ApplyTier(int32 TierIndex)
 	SetCVarInt(TEXT("r.SSR.Quality"), T.SSRQuality);
 	SetCVarInt(TEXT("r.DistanceFieldAO"), T.DFAO);
 	SetCVarInt(TEXT("r.DistanceFieldShadowing"), T.DFShadow);
+	if (bMegaLightsBench)
+	{
+		SetCVarInt(TEXT("r.MegaLights.Allowed"), T.MegaLightsAllowed);
+		SetCVarInt(TEXT("r.MegaLights.NumSamplesPerPixel"), T.MegaLightsSamples);
+		SetCVarInt(TEXT("r.MegaLights.AllowWithoutHardwareRayTracing"), T.MegaLightsAllowNoHWRT);
+		SetCVarInt(TEXT("r.MegaLights.DownsampleMode"), 2);
+		SetCVarInt(TEXT("r.MegaLights.ScreenTraces.Quality"), 0);
+		SetCVarInt(TEXT("r.MegaLights.ScreenTraces.MaxIterations"), 24);
+		SetCVarInt(TEXT("r.MegaLights.HardwareRayTracing.MaxIterations"), 512);
+		SetCVarInt(TEXT("r.MegaLights.TraceCompaction.ThreadGroupSize"), 16);
+		SetCVarInt(TEXT("r.MegaLights.Spatial.NumSamples"), 2);
+		SetCVarInt(TEXT("r.MegaLights.Spatial.UseHistorySpatialVariance"), 0);
+		SetCVarInt(TEXT("r.MegaLights.Volume"), 0);
+		SetCVarInt(TEXT("r.MegaLights.TranslucencyVolume"), 0);
+		SetCVarInt(TEXT("r.MegaLights.Transmission"), 0);
+		SetCVarInt(TEXT("r.MegaLights.LightingChannels"), 0);
+	}
 
 	const double Now = FPlatformTime::Seconds();
 	TierStartTime = Now;
@@ -312,8 +382,8 @@ void AMobileParityBenchHUD::ApplyTier(int32 TierIndex)
 	TierPeakMB = 0.0;
 
 	EmitParityLog(TEXT("UE_MOBILE_TIER_START"), FString::Printf(
-		TEXT("UE_MOBILE_TIER_START: Index=%d/%d Tier=%s Nanite=%d GI=%d Refl=%d VSM=%d SP=%d Build=%s"),
-		TierIndex + 1, TierLadder.Num(), *T.Name, T.Nanite, T.LumenDiffAllow, T.LumenReflAllow, T.VSM, T.ScreenPct, GetBuildConfigTag()));
+		TEXT("UE_MOBILE_TIER_START: Index=%d/%d Tier=%s Nanite=%d GI=%d Refl=%d VSM=%d MegaLights=%d MLSPP=%d SP=%d Build=%s"),
+		TierIndex + 1, TierLadder.Num(), *T.Name, T.Nanite, T.LumenDiffAllow, T.LumenReflAllow, T.VSM, T.MegaLightsAllowed, T.MegaLightsSamples, T.ScreenPct, GetBuildConfigTag()));
 }
 
 void AMobileParityBenchHUD::UpdateAutoCycle(double Now, float FrameMs, float GpuMs, double UsedMB, double PeakUsedMB, int32 ResX, int32 ResY, bool bNaniteActive, bool bLumenGI)
@@ -388,11 +458,12 @@ void AMobileParityBenchHUD::UpdateAutoCycle(double Now, float FrameMs, float Gpu
 	Res.LumenGI = bLumenGI ? 1 : 0;
 	Res.LumenRefl = (bLumenGI && T.LumenReflAllow != 0) ? 1 : 0;
 	Res.VSM = T.VSM;
+	Res.MegaLights = T.MegaLightsAllowed;
 	Res.SummaryLine = FString::Printf(
-		TEXT("UE_MOBILE_TIER_RESULT: Tier=%s FPS=%.1f AvgMs=%.2f MinMs=%.2f MaxMs=%.2f GpuMs=%.2f UsedMB=%.1f TierPeakMB=%.1f PeakMB=%.1f Res=%dx%d SP=%d Nanite=%d LumenGI=%d LumenRefl=%d VSM=%d Build=%s Profile=%s ShaderPlatform=%s GPU=\"%s\""),
+		TEXT("UE_MOBILE_TIER_RESULT: Tier=%s FPS=%.1f AvgMs=%.2f MinMs=%.2f MaxMs=%.2f GpuMs=%.2f UsedMB=%.1f TierPeakMB=%.1f PeakMB=%.1f Res=%dx%d SP=%d Nanite=%d LumenGI=%d LumenRefl=%d VSM=%d MegaLights=%d Build=%s Profile=%s ShaderPlatform=%s GPU=\"%s\""),
 		*Res.TierName, Res.AvgFPS, Res.AvgMs, Res.MinMs, Res.MaxMs, Res.AvgGpuMs,
 		Res.UsedMB, TierPeakMB, Res.PeakUsedMB, Res.ResX, Res.ResY, Res.ScreenPct,
-		Res.NaniteActive, Res.LumenGI, Res.LumenRefl, Res.VSM,
+		Res.NaniteActive, Res.LumenGI, Res.LumenRefl, Res.VSM, Res.MegaLights,
 		GetBuildConfigTag(), *ProfileName, *SPName, *GRHIAdapterName);
 
 	EmitParityLog(TEXT("UE_MOBILE_TIER_RESULT"), Res.SummaryLine);
@@ -495,6 +566,9 @@ void AMobileParityBenchHUD::LogStartupCapabilities()
 	const int32 bUseNanite = UseNanite(SP) ? 1 : 0;
 	const int32 bLumenGISupported = DoesPlatformSupportLumenGI(SP) ? 1 : 0;
 	const int32 bDistanceFieldsSupported = DoesPlatformSupportDistanceFields(SP) ? 1 : 0;
+	const int32 bMegaLightsCompiled = ShouldCompileMegaLightsShaders(SP) ? 1 : 0;
+	const int32 bRHIRayTracing = GRHISupportsRayTracing ? 1 : 0;
+	const int32 bRHIInlineRT = GRHISupportsInlineRayTracing ? 1 : 0;
 
 	FString AndroidVulkanClause;
 #if PLATFORM_ANDROID
@@ -553,8 +627,8 @@ void AMobileParityBenchHUD::LogStartupCapabilities()
 		bPSUAVs, bWaveOps, bScalarBlock));
 
 	EmitParityLog(TEXT("UE_MOBILE_PARITY_CAPS"), FString::Printf(
-		TEXT("UE_MOBILE_PARITY_CAPS: [Features] GetSupportsNanite=%d | GetSupportsUInt64ImageAtomics=%d | GetSupportsNaniteVisBufferAtomics32=%d | NaniteUsesVisBufferAtomics32=%d | NaniteAtomicsSupported=%d | UseNanite=%d | DoesPlatformSupportLumenGI=%d | DoesPlatformSupportDistanceFields=%d"),
-		bDDSupportsNanite, bDDUInt64ImageAtomics, bDDNaniteVis32, bNaniteVis32, bNaniteAtomics, bUseNanite, bLumenGISupported, bDistanceFieldsSupported));
+		TEXT("UE_MOBILE_PARITY_CAPS: [Features] GetSupportsNanite=%d | GetSupportsUInt64ImageAtomics=%d | GetSupportsNaniteVisBufferAtomics32=%d | NaniteUsesVisBufferAtomics32=%d | NaniteAtomicsSupported=%d | UseNanite=%d | DoesPlatformSupportLumenGI=%d | DoesPlatformSupportDistanceFields=%d | MegaLightsCompiled=%d | RHIRayTracing=%d | RHIInlineRT=%d | MegaLightsBench=%d"),
+		bDDSupportsNanite, bDDUInt64ImageAtomics, bDDNaniteVis32, bNaniteVis32, bNaniteAtomics, bUseNanite, bLumenGISupported, bDistanceFieldsSupported, bMegaLightsCompiled, bRHIRayTracing, bRHIInlineRT, bMegaLightsBench ? 1 : 0));
 
 #if PLATFORM_ANDROID
 	EmitParityLog(TEXT("UE_MOBILE_PARITY_CAPS"), FString::Printf(

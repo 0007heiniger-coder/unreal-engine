@@ -4,8 +4,14 @@
 #include "MobileParityBenchActor.h"
 #include "Camera/CameraComponent.h"
 #include "Components/DirectionalLightComponent.h"
+#include "Components/PointLightComponent.h"
+#include "Components/RectLightComponent.h"
 #include "Components/SkyLightComponent.h"
+#include "Components/SpotLightComponent.h"
 #include "Components/StaticMeshComponent.h"
+#include "Engine/DirectionalLight.h"
+#include "Engine/PostProcessVolume.h"
+#include "Engine/SkyLight.h"
 #include "Engine/StaticMesh.h"
 #include "Engine/StaticMeshActor.h"
 #include "Engine/World.h"
@@ -62,6 +68,7 @@ void AMobileParityBenchActor::BeginPlay()
 		bFreezeCamera = true;
 	}
 	bHideHUD = FParse::Param(CmdLine, TEXT("HideHUD"));
+	bMegaLightsBench = FParse::Param(CmdLine, TEXT("MegaLightsBench"));
 
 	bAutoScreenshot = FParse::Value(CmdLine, TEXT("AutoScreenshot="), AutoScreenshotPath);
 	int32 RequestedFrame = AutoScreenshotFrame;
@@ -110,6 +117,11 @@ void AMobileParityBenchActor::BeginPlay()
 		{
 			UE_LOG(LogTemp, Warning, TEXT("MobileParityBenchActor: Map has < 3 placed meshes; spawning fallback Cornell-atrium props."));
 			SpawnFallbackScene();
+		}
+
+		if (bMegaLightsBench)
+		{
+			SetupMegaLightsBenchScene();
 		}
 	}
 }
@@ -192,6 +204,163 @@ void AMobileParityBenchActor::SpawnFallbackScene()
 	}
 }
 
+void AMobileParityBenchActor::SetupMegaLightsBenchScene()
+{
+	UWorld* World = GetWorld();
+	if (!World)
+	{
+		return;
+	}
+
+	// Dim sun and skylight so the 28 dynamic shadow-casting local lights dominate the frame
+	for (TActorIterator<ADirectionalLight> It(World); It; ++It)
+	{
+		if (UDirectionalLightComponent* DLC = Cast<UDirectionalLightComponent>(It->GetLightComponent()))
+		{
+			DLC->SetIntensity(0.45f);
+		}
+	}
+	for (TActorIterator<ASkyLight> It(World); It; ++It)
+	{
+		if (USkyLightComponent* SLC = It->GetLightComponent())
+		{
+			SLC->SetIntensity(0.20f);
+		}
+	}
+
+	bool bFoundPPV = false;
+	for (TActorIterator<APostProcessVolume> It(World); It; ++It)
+	{
+		It->Settings.bOverride_bMegaLights = true;
+		It->Settings.bMegaLights = true;
+		bFoundPPV = true;
+	}
+	if (!bFoundPPV)
+	{
+		if (APostProcessVolume* PPV = World->SpawnActor<APostProcessVolume>())
+		{
+			PPV->bUnbound = true;
+			PPV->Settings.bOverride_bMegaLights = true;
+			PPV->Settings.bMegaLights = true;
+		}
+	}
+
+	int32 LightIdx = 0;
+	auto SpawnPoint = [this, &LightIdx](const FVector& Loc, const FLinearColor& Color, float Intensity, float AttenRadius, float SourceRadius) -> UPointLightComponent*
+	{
+		UPointLightComponent* PL = NewObject<UPointLightComponent>(this, *FString::Printf(TEXT("MegaPointLight_%d"), LightIdx++));
+		PL->SetMobility(EComponentMobility::Movable);
+		PL->SetRelativeLocation(Loc);
+		PL->SetIntensityUnits(ELightUnits::Candelas);
+		PL->SetIntensity(Intensity);
+		PL->SetLightColor(Color);
+		PL->SetAttenuationRadius(AttenRadius);
+		PL->SetSourceRadius(SourceRadius);
+		PL->CastShadows = true;
+		PL->bAllowMegaLights = true;
+		PL->MegaLightsShadowMethod = EMegaLightsShadowMethod::Default;
+		PL->SetupAttachment(RootScene);
+		PL->RegisterComponent();
+		return PL;
+	};
+
+	auto SpawnSpot = [this, &LightIdx](const FVector& Loc, const FVector& Target, const FLinearColor& Color, float Intensity, float AttenRadius, float InnerDeg, float OuterDeg, float SourceRadius)
+	{
+		USpotLightComponent* SL = NewObject<USpotLightComponent>(this, *FString::Printf(TEXT("MegaSpotLight_%d"), LightIdx++));
+		SL->SetMobility(EComponentMobility::Movable);
+		SL->SetRelativeLocation(Loc);
+		SL->SetRelativeRotation((Target - Loc).Rotation());
+		SL->SetIntensityUnits(ELightUnits::Candelas);
+		SL->SetIntensity(Intensity);
+		SL->SetLightColor(Color);
+		SL->SetAttenuationRadius(AttenRadius);
+		SL->SetInnerConeAngle(InnerDeg);
+		SL->SetOuterConeAngle(OuterDeg);
+		SL->SetSourceRadius(SourceRadius);
+		SL->CastShadows = true;
+		SL->bAllowMegaLights = true;
+		SL->MegaLightsShadowMethod = EMegaLightsShadowMethod::Default;
+		SL->SetupAttachment(RootScene);
+		SL->RegisterComponent();
+	};
+
+	auto SpawnRect = [this, &LightIdx](const FVector& Loc, const FVector& Target, const FLinearColor& Color, float Intensity, float AttenRadius, float Width, float Height)
+	{
+		URectLightComponent* RL = NewObject<URectLightComponent>(this, *FString::Printf(TEXT("MegaRectLight_%d"), LightIdx++));
+		RL->SetMobility(EComponentMobility::Movable);
+		RL->SetRelativeLocation(Loc);
+		RL->SetRelativeRotation((Target - Loc).Rotation());
+		RL->SetIntensityUnits(ELightUnits::Candelas);
+		RL->SetIntensity(Intensity);
+		RL->SetLightColor(Color);
+		RL->SetAttenuationRadius(AttenRadius);
+		RL->SetSourceWidth(Width);
+		RL->SetSourceHeight(Height);
+		RL->SetBarnDoorAngle(60.0f);
+		RL->CastShadows = true;
+		RL->bAllowMegaLights = true;
+		RL->MegaLightsShadowMethod = EMegaLightsShadowMethod::Default;
+		RL->SetupAttachment(RootScene);
+		RL->RegisterComponent();
+	};
+
+	// 1. 8x Colonnade Sconces (alternating warm amber & cool cyan)
+	const float ColX[4] = { -320.0f, -80.0f, 160.0f, 400.0f };
+	for (int32 i = 0; i < 4; ++i)
+	{
+		const FLinearColor Warm(1.0f, 0.72f, 0.40f);
+		const FLinearColor Cool(0.45f, 0.80f, 1.0f);
+		SpawnPoint(FVector(ColX[i], -365.0f, 240.0f), (i % 2 == 0) ? Warm : Cool, 14.0f, 460.0f, 14.0f);
+		SpawnPoint(FVector(ColX[i], +365.0f, 240.0f), (i % 2 == 0) ? Cool : Warm, 14.0f, 460.0f, 14.0f);
+	}
+
+	// 2. 4x Alcove Pedestal Uplights (magenta & emerald)
+	SpawnPoint(FVector(240.0f, -265.0f, 48.0f), FLinearColor(1.0f, 0.35f, 0.75f), 11.0f, 360.0f, 10.0f);
+	SpawnPoint(FVector(340.0f, -265.0f, 48.0f), FLinearColor(0.30f, 1.0f, 0.65f), 11.0f, 360.0f, 10.0f);
+	SpawnPoint(FVector(240.0f, +265.0f, 48.0f), FLinearColor(0.30f, 1.0f, 0.65f), 11.0f, 360.0f, 10.0f);
+	SpawnPoint(FVector(340.0f, +265.0f, 48.0f), FLinearColor(1.0f, 0.35f, 0.75f), 11.0f, 360.0f, 10.0f);
+
+	// 3. 4x Orbiting Hero Ring PointLights
+	OrbitingMegaLights.Reset();
+	const FLinearColor RingColors[4] = {
+		FLinearColor(1.0f, 0.88f, 0.65f),
+		FLinearColor(0.55f, 0.85f, 1.0f),
+		FLinearColor(1.0f, 0.55f, 0.38f),
+		FLinearColor(0.75f, 0.65f, 1.0f)
+	};
+	for (int32 i = 0; i < 4; ++i)
+	{
+		const float AngleRad = (float(i) * 0.5f) * PI;
+		const FVector InitLoc(FMath::Cos(AngleRad) * 180.0f, FMath::Sin(AngleRad) * 180.0f, 175.0f);
+		OrbitingMegaLights.Add(SpawnPoint(InitLoc, RingColors[i], 18.0f, 480.0f, 12.0f));
+	}
+
+	// 4. 8x Movable SpotLights (6 skylight downlights + 2 raking lattice beams)
+	const float SpotX[2] = { 240.0f, 440.0f };
+	const float SpotY[3] = { -340.0f, 0.0f, 340.0f };
+	for (int32 ix = 0; ix < 2; ++ix)
+	{
+		for (int32 iy = 0; iy < 3; ++iy)
+		{
+			SpawnSpot(
+				FVector(SpotX[ix], SpotY[iy], 510.0f),
+				FVector(SpotX[ix] - 90.0f, SpotY[iy] * 0.65f, 60.0f),
+				((ix + iy) % 2 == 0) ? FLinearColor(1.0f, 0.92f, 0.78f) : FLinearColor(0.76f, 0.90f, 1.0f),
+				35.0f, 750.0f, 18.0f, 38.0f, 18.0f);
+		}
+	}
+	SpawnSpot(FVector(-260.0f, -260.0f, 220.0f), FVector(120.0f, -40.0f, 80.0f), FLinearColor(1.0f, 0.65f, 0.30f), 32.0f, 700.0f, 16.0f, 36.0f, 14.0f);
+	SpawnSpot(FVector(-260.0f, +260.0f, 220.0f), FVector(120.0f, +40.0f, 80.0f), FLinearColor(0.40f, 0.78f, 1.0f), 32.0f, 700.0f, 16.0f, 36.0f, 14.0f);
+
+	// 5. 4x Movable RectLights (2 ceiling cove strips + 2 floor wall washers)
+	SpawnRect(FVector(350.0f, -460.0f, 505.0f), FVector(160.0f, -120.0f, 60.0f), FLinearColor(1.0f, 0.76f, 0.56f), 20.0f, 680.0f, 260.0f, 30.0f);
+	SpawnRect(FVector(350.0f, +460.0f, 505.0f), FVector(160.0f, +120.0f, 60.0f), FLinearColor(0.62f, 0.84f, 1.0f), 20.0f, 680.0f, 260.0f, 30.0f);
+	SpawnRect(FVector(-210.0f, -240.0f, 45.0f), FVector(40.0f, -100.0f, 190.0f), FLinearColor(1.0f, 0.45f, 0.35f), 14.0f, 520.0f, 120.0f, 40.0f);
+	SpawnRect(FVector(-210.0f, +240.0f, 45.0f), FVector(40.0f, +100.0f, 190.0f), FLinearColor(0.35f, 0.65f, 1.0f), 14.0f, 520.0f, 120.0f, 40.0f);
+
+	UE_LOG(LogTemp, Warning, TEXT("UE_MOBILE_PARITY_MEGALIGHTS: Spawned %d dynamic shadow-casting local lights (16 Point, 8 Spot, 4 Rect)"), LightIdx);
+}
+
 void AMobileParityBenchActor::Tick(float DeltaTime)
 {
 	Super::Tick(DeltaTime);
@@ -208,6 +377,16 @@ void AMobileParityBenchActor::Tick(float DeltaTime)
 		const float SweepDeg = FMath::Sin(ElapsedTime * 0.35f) * 38.0f;
 		const float HeightWave = FMath::Sin(ElapsedTime * 0.55f) * 32.0f;
 		UpdateCameraPose(SweepDeg, HeightWave);
+
+		for (int32 i = 0; i < OrbitingMegaLights.Num(); ++i)
+		{
+			if (UPointLightComponent* PL = OrbitingMegaLights[i])
+			{
+				const float AngleRad = ElapsedTime * 0.45f + (float(i) * 0.5f) * PI;
+				const float ZWave = 175.0f + FMath::Sin(ElapsedTime * 0.9f + float(i)) * 35.0f;
+				PL->SetRelativeLocation(FVector(FMath::Cos(AngleRad) * 180.0f, FMath::Sin(AngleRad) * 180.0f, ZWave));
+			}
+		}
 	}
 
 	if (bAutoScreenshot)

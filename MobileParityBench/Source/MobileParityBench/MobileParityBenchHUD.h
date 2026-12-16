@@ -35,6 +35,9 @@ struct FMobileTierSpec
 	int32 SSRQuality = 0;
 	int32 DFAO = 0;
 	int32 DFShadow = 0;
+	int32 MegaLightsAllowed = 0;
+	int32 MegaLightsSamples = 2;
+	int32 MegaLightsAllowNoHWRT = 0;
 };
 
 struct FMobileTierResult
@@ -54,6 +57,7 @@ struct FMobileTierResult
 	int32 LumenGI = 0;
 	int32 LumenRefl = 0;
 	int32 VSM = 0;
+	int32 MegaLights = 0;
 	FString SummaryLine;
 };
 
@@ -89,8 +93,9 @@ private:
 	float WindowMaxMs = 0.0f;
 	int64 TotalFrames = 0;
 
-	// Round 2 in-app auto-cycling tier benchmark (enabled in Test builds or via -AutoCycleTiers)
+	// Round 2/3 in-app auto-cycling tier benchmark (enabled in Test builds or via -AutoCycleTiers / -MegaLightsBench)
 	bool bAutoCycleTiers = false;
+	bool bMegaLightsBench = false;
 	bool bTierCycleFinished = false;
 	TArray<FMobileTierSpec> TierLadder;
 	TArray<FMobileTierResult> TierResults;

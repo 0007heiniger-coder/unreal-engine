@@ -535,7 +535,7 @@ namespace MegaLights
 
 		if (MegaLights::UseWaveOps(ShaderPlatform))
 		{
-			// 64 wave size is preferred
+			// 64 wave size is preferred, then 32, then 16 (Mali/Immortalis)
 			if (GRHIMinimumWaveSize <= 64 && GRHIMaximumWaveSize >= 64)
 			{
 				WaveOpWaveSize = 64;
@@ -543,6 +543,10 @@ namespace MegaLights
 			else if (GRHIMinimumWaveSize <= 32 && GRHIMaximumWaveSize >= 32)
 			{
 				WaveOpWaveSize = 32;
+			}
+			else if (GRHIMinimumWaveSize <= 16 && GRHIMaximumWaveSize >= 16)
+			{
+				WaveOpWaveSize = 16;
 			}
 		}
 
@@ -626,11 +630,13 @@ class FCompactLightSampleTracesCS : public FGlobalShader
 
 	static uint32 GetThreadGroupSize(const uint32 RequestedSize)
 	{
-		if (RequestedSize <= 8)
+		const uint32 MaxDim = (GMaxWorkGroupInvocations > 0) ? (uint32)FMath::FloorToInt(FMath::Sqrt((float)GMaxWorkGroupInvocations)) : 32u;
+		const uint32 ClampedSize = FMath::Min(RequestedSize, MaxDim);
+		if (ClampedSize <= 8)
 		{
 			return 8;
 		}
-		else if (RequestedSize <= 16)
+		else if (ClampedSize <= 16)
 		{
 			return 16;
 		}
@@ -641,7 +647,7 @@ class FCompactLightSampleTracesCS : public FGlobalShader
 	}
 
 	class FThreadGroupSize : SHADER_PERMUTATION_SPARSE_INT("THREADGROUP_SIZE", 8, 16, 32);
-	class FWaveOpWaveSize : SHADER_PERMUTATION_SPARSE_INT("WAVE_OP_WAVE_SIZE", 0, 32, 64);
+	class FWaveOpWaveSize : SHADER_PERMUTATION_SPARSE_INT("WAVE_OP_WAVE_SIZE", 0, 16, 32, 64);
 	class FFastClear : SHADER_PERMUTATION_BOOL("FAST_CLEAR");
 	using FPermutationDomain = TShaderPermutationDomain<FThreadGroupSize, FWaveOpWaveSize, FFastClear>;
 
@@ -712,7 +718,7 @@ class FVolumeCompactLightSampleTracesCS : public FGlobalShader
 	}
 
 	class FThreadGroupSize : SHADER_PERMUTATION_SPARSE_INT("THREADGROUP_SIZE", 4, 8);
-	class FWaveOpWaveSize : SHADER_PERMUTATION_SPARSE_INT("WAVE_OP_WAVE_SIZE", 0, 32, 64);
+	class FWaveOpWaveSize : SHADER_PERMUTATION_SPARSE_INT("WAVE_OP_WAVE_SIZE", 0, 16, 32, 64);
 	using FPermutationDomain = TShaderPermutationDomain<FThreadGroupSize, FWaveOpWaveSize>;
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
@@ -879,6 +885,17 @@ class FHardwareRayTraceLightSamples : public FLumenHardwareRayTracingShaderBase
 		if ((ShaderDispatchType == Lumen::ERayTracingShaderDispatchType::Inline) == PermutationVector.Get<FEvaluateMaterials>())
 		{
 			return false;
+		}
+
+		// Vulkan Android SM5 supports inline RT only (no AHS/RetraceAHS raygen shaders, hair voxel traces, or far-field TLAS)
+		if (IsVulkanMobileSM5Platform(Parameters.Platform))
+		{
+			if (PermutationVector.Get<FSupportContinuation>()
+				|| PermutationVector.Get<FHairVoxelTraces>()
+				|| PermutationVector.Get<FEnableFarFieldTracing>())
+			{
+				return false;
+			}
 		}
 
 		return MegaLights::ShouldCompileShaders(Parameters.Platform)  
@@ -1533,6 +1550,7 @@ MegaLights::FTraceStats MegaLights::RayTraceVolumeLightSamples(
 	FTraceStats TraceStats;
 
 	if (UseWorldSpaceTraces(ViewFamily.EngineShowFlags)
+		&& UseHardwareRayTracing(ViewFamily)
 		&& CVarMegaLightsVolumeWorldSpaceTraces.GetValueOnRenderThread() != 0)
 	{
 		if (CompactedTraceParameters != nullptr)
@@ -1590,6 +1608,9 @@ MegaLights::FTraceStats MegaLights::RayTraceVolumeLightSamples(
 			PermutationVector.Set<FVolumeHardwareRayTraceLightSamples::FDebugMode>(bVolumeDebug);
 			PermutationVector = FVolumeHardwareRayTraceLightSamples::RemapPermutation(PermutationVector);
 
+			const MegaLights::ECompactedTraceIndirectArgs VolumeIndirectArgs = FLumenHardwareRayTracingShaderBase::UseThreadGroupSize64(View.GetShaderPlatform())
+				? MegaLights::ECompactedTraceIndirectArgs::NumTracesDiv64
+				: MegaLights::ECompactedTraceIndirectArgs::NumTracesDiv32;
 			FVolumeHardwareRayTraceLightSamplesCS::AddMegaLightRayTracingDispatchIndirect(
 				GraphBuilder,
 				RDG_EVENT_NAME("VolumeHardwareRayTraceLightSamples Inline"),
@@ -1597,7 +1618,7 @@ MegaLights::FTraceStats MegaLights::RayTraceVolumeLightSamples(
 				PermutationVector,
 				PassParameters,
 				CompactedTraceParameters->Volume.IndirectArgs,
-				(int32)MegaLights::ECompactedTraceIndirectArgs::NumTracesDiv32,
+				(int32)VolumeIndirectArgs,
 				ComputePassFlags);
 		}
 
@@ -1624,6 +1645,9 @@ MegaLights::FTraceStats MegaLights::RayTraceVolumeLightSamples(
 				PermutationVector.Set<FVolumeHardwareRayTraceLightSamples::FDebugMode>(bTranslucencyVolumeDebug);
 				PermutationVector = FVolumeHardwareRayTraceLightSamples::RemapPermutation(PermutationVector);
 
+				const MegaLights::ECompactedTraceIndirectArgs TLVIndirectArgs = FLumenHardwareRayTracingShaderBase::UseThreadGroupSize64(View.GetShaderPlatform())
+					? MegaLights::ECompactedTraceIndirectArgs::NumTracesDiv64
+					: MegaLights::ECompactedTraceIndirectArgs::NumTracesDiv32;
 				FVolumeHardwareRayTraceLightSamplesCS::AddMegaLightRayTracingDispatchIndirect(
 					GraphBuilder,
 					RDG_EVENT_NAME("TranslucencyVolumeHardwareRayTraceLightSamples Inline"),
@@ -1631,7 +1655,7 @@ MegaLights::FTraceStats MegaLights::RayTraceVolumeLightSamples(
 					PermutationVector,
 					PassParameters,
 					CompactedTraceParameters->TranslucencyVolume[CascadeIndex].IndirectArgs,
-					(int32)MegaLights::ECompactedTraceIndirectArgs::NumTracesDiv32,
+					(int32)TLVIndirectArgs,
 					ComputePassFlags);
 			}
 		}
@@ -1853,7 +1877,7 @@ void MegaLights::RayTraceLightSamples(
 		HairVoxelTraceParameters.VirtualVoxel = HairStrands::BindHairStrandsVoxelUniformParameters(View);
 	}
 
-	if (MegaLights::UseWorldSpaceTraces(View.Family->EngineShowFlags))
+	if (MegaLights::UseWorldSpaceTraces(View.Family->EngineShowFlags) && MegaLights::UseHardwareRayTracing(*View.Family))
 	{
 		FRDGBufferAccessArray BatchBarrierBuffers;
 
@@ -1925,6 +1949,9 @@ void MegaLights::RayTraceLightSamples(
 
 			if (!PermutationVector.Get<FHardwareRayTraceLightSamples::FEvaluateMaterials>())
 			{
+				const MegaLights::ECompactedTraceIndirectArgs InlineRTIndirectArgs = FLumenHardwareRayTracingShaderBase::UseThreadGroupSize64(View.GetShaderPlatform())
+					? MegaLights::ECompactedTraceIndirectArgs::NumTracesDiv64
+					: MegaLights::ECompactedTraceIndirectArgs::NumTracesDiv32;
 				FHardwareRayTraceLightSamplesCS::AddMegaLightRayTracingDispatchIndirect(
 					GraphBuilder,
 					RDG_EVENT_NAME("HardwareRayTraceLightSamples Inline FarField:%d HairVoxel:%d", bUseFarField ? 1 : 0, bHairVoxelTraces ? 1 : 0),
@@ -1932,7 +1959,7 @@ void MegaLights::RayTraceLightSamples(
 					PermutationVector,
 					PassParameters,
 					CompactedTraceParameters.IndirectArgs,
-					(int32)MegaLights::ECompactedTraceIndirectArgs::NumTracesDiv32,
+					(int32)InlineRTIndirectArgs,
 					ComputePassFlags);
 			}
 			else

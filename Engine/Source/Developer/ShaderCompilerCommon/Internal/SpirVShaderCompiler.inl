@@ -1412,16 +1412,23 @@ static bool CompileWithShaderConductor(
 	CrossCompiler::FShaderConductorOptions Options(Input.Environment.CompilerFlags);
 	Options.TargetEnvironment = InternalState.GetMinimumTargetEnvironment();
 
-	// VK_EXT_scalar_block_layout is required by raytracing and by Nanite (SM6/Vulkan_1_3 or TWOPASS32 mobile SM5 Nanite)
+	// VK_EXT_scalar_block_layout is required by raytracing (including SM5 inline ray query) and by Nanite (SM6/Vulkan_1_3 or TWOPASS32 mobile SM5 Nanite)
+	const bool bInlineRT = Input.Environment.CompilerFlags.Contains(CFLAG_InlineRayTracing);
 	bool bUseNaniteVisBufferAtomics32 = false;
 	Input.Environment.GetCompileArgument(TEXT("PLATFORM_NANITE_VISBUFFER_ATOMICS32"), bUseNaniteVisBufferAtomics32);
-	Options.bDisableScalarBlockLayout = !(InternalState.IsRayTracingShader() || InternalState.IsSM6() || bUseNaniteVisBufferAtomics32);
+	Options.bDisableScalarBlockLayout = !(InternalState.IsRayTracingShader() || bInlineRT || InternalState.IsSM6() || bUseNaniteVisBufferAtomics32);
 
 	if (InternalState.IsRayTracingShader() || InternalState.IsSM6())
 	{
 		// Use SM 6.6 as the baseline for Vulkan SM6 shaders
 		Options.ShaderModel.Major = 6;
 		Options.ShaderModel.Minor = 6;
+	}
+	else if (bInlineRT)
+	{
+		// RayQuery<...> (VK_KHR_ray_query inline ray tracing on VULKAN_SM5_ANDROID) requires Shader Model 6.5+
+		Options.ShaderModel.Major = 6;
+		Options.ShaderModel.Minor = 5;
 	}
 
 	if (Input.Environment.CompilerFlags.Contains(CFLAG_AllowRealTypes))

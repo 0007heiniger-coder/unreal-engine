@@ -3,10 +3,13 @@
 
 #include "MegaLights.h"
 #include "MegaLightsInternal.h"
+#include "PixelFormat.h"
 #include "Quantization.h"
 #include "../PostProcess/TemporalAA.h"
 #include "TextureFallbacksRDG.h"
 #include "../PostProcess/PostProcessSubsurface.h"
+#include "CommonRenderResources.h"
+#include "ScreenPass.h"
 
 static TAutoConsoleVariable<bool> CVarMegaLightsDenoiser(
 	TEXT("r.MegaLights.Denoiser"),
@@ -387,8 +390,9 @@ class FDenoiserSpatialCS : public FGlobalShader
 	class FInputType : SHADER_PERMUTATION_INT("INPUT_TYPE", int32(EMegaLightsInput::Count));
 	class FFastClear : SHADER_PERMUTATION_BOOL("FAST_CLEAR");
 	class FUseHistorySpatialVariance : SHADER_PERMUTATION_BOOL("USE_HISTORY_SPATIAL_VARIANCE");
+	class FAdditiveWriteToSceneColor : SHADER_PERMUTATION_BOOL("ADDITIVE_WRITE_TO_SCENE_COLOR");
 	class FDebugMode : SHADER_PERMUTATION_BOOL("DEBUG_MODE");
-	using FPermutationDomain = TShaderPermutationDomain<FSpatialFilter, FInputType, FFastClear, FUseHistorySpatialVariance, FDebugMode>;
+	using FPermutationDomain = TShaderPermutationDomain<FSpatialFilter, FInputType, FFastClear, FUseHistorySpatialVariance, FAdditiveWriteToSceneColor, FDebugMode>;
 
 	static FIntPoint GetGroupSize(EShaderPlatform ShaderPlatform)
 	{
@@ -416,6 +420,15 @@ class FDenoiserSpatialCS : public FGlobalShader
 			PermutationVector.Set<FUseHistorySpatialVariance>(false);
 		}
 
+		if (InputType == EMegaLightsInput::FrontLayerTranslucency)
+		{
+			PermutationVector.Set<FAdditiveWriteToSceneColor>(false);
+		}
+		else if (InputType == EMegaLightsInput::HairStrands)
+		{
+			PermutationVector.Set<FAdditiveWriteToSceneColor>(true);
+		}
+
 		return PermutationVector;
 	}
 
@@ -424,6 +437,14 @@ class FDenoiserSpatialCS : public FGlobalShader
 		FPermutationDomain PermutationVector(Parameters.PermutationId);
 		
 		if (RemapPermutation(PermutationVector) != PermutationVector)
+		{
+			return false;
+		}
+
+		// Non-additive write-only fallback is only needed on non-SM6 Vulkan Android platforms lacking TypedUAVLoad on SceneColor
+		if (!PermutationVector.Get<FAdditiveWriteToSceneColor>()
+			&& EMegaLightsInput(PermutationVector.Get<FInputType>()) != EMegaLightsInput::FrontLayerTranslucency
+			&& !IsVulkanMobileSM5Platform(Parameters.Platform))
 		{
 			return false;
 		}
@@ -438,6 +459,10 @@ class FDenoiserSpatialCS : public FGlobalShader
 		OutEnvironment.SetDefine(TEXT("THREADGROUP_SIZE_X"), GroupSize.X);
 		OutEnvironment.SetDefine(TEXT("THREADGROUP_SIZE_Y"), GroupSize.Y);
 		OutEnvironment.SetDefine(TEXT("SSS_SUPPORT_SEPARATED_SUBSURFACE_DIFFUSE"), PlatformSupportsSeparatedSubsurfaceDiffuse(Parameters.Platform) ? 1 : 0);
+		if (FDataDrivenShaderPlatformInfo::GetSupportsRealTypes(Parameters.Platform) == ERHIFeatureSupport::RuntimeGuaranteed)
+		{
+			OutEnvironment.CompilerFlags.Add(CFLAG_AllowRealTypes);
+		}
 	}
 
 	static EShaderPermutationPrecacheRequest ShouldPrecachePermutation(const FGlobalShaderPermutationParameters& Parameters)
@@ -603,10 +628,24 @@ void FMegaLightsViewContext::DenoiseLighting(FRDGTextureRef OutputColorTarget, E
 
 	// Spatial filter
 	{
+		const bool bCanTypedLoadSceneColor = (InputType == EMegaLightsInput::FrontLayerTranslucency)
+			|| (InputType == EMegaLightsInput::HairStrands)
+			|| !IsVulkanMobileSM5Platform(View.GetShaderPlatform())
+			|| UE::PixelFormat::HasCapabilities(OutputColorTarget->Desc.Format, EPixelFormatCapabilities::TypedUAVLoad);
+		const bool bNeedsAdditiveCompositePass = !bCanTypedLoadSceneColor && (InputType != EMegaLightsInput::FrontLayerTranslucency);
+
+		FRDGTextureRef SpatialOutputTexture = OutputColorTarget;
+		if (bNeedsAdditiveCompositePass)
+		{
+			SpatialOutputTexture = GraphBuilder.CreateTexture(
+				FRDGTextureDesc::Create2D(OutputColorTarget->Desc.Extent, LightingDataFormat, FClearValueBinding::Black, TexCreate_ShaderResource | TexCreate_UAV),
+				MEGALIGHTS_RESOURCE_NAME("SpatialDenoisedLighting"));
+		}
+
 		FDenoiserSpatialCS::FParameters* PassParameters = GraphBuilder.AllocParameters<FDenoiserSpatialCS::FParameters>();
 		PassParameters->MegaLightsParameters = MegaLightsParameters;
 		SetupSubsurfaceDiffuseWriteParameters(GraphBuilder, View, PassParameters->SubsurfaceDiffuseParameters);
-		PassParameters->RWSceneColor = GraphBuilder.CreateUAV(OutputColorTarget);
+		PassParameters->RWSceneColor = GraphBuilder.CreateUAV(SpatialOutputTexture);
 		PassParameters->RWVisualizeSpatialFilterTexture = VisualizeSpatialFilterTexture ? GraphBuilder.CreateUAV(VisualizeSpatialFilterTexture) : nullptr;
 		PassParameters->RWVisualizeSpatialFilterTexture2 = VisualizeSpatialFilterTexture2 ? GraphBuilder.CreateUAV(VisualizeSpatialFilterTexture2) : nullptr;
 		PassParameters->DiffuseLightingTexture = bTemporal ? DiffuseLighting : ResolvedDiffuseLighting;
@@ -632,7 +671,9 @@ void FMegaLightsViewContext::DenoiseLighting(FRDGTextureRef OutputColorTarget, E
 		PermutationVector.Set<FDenoiserSpatialCS::FInputType>(uint32(InputType));
 		PermutationVector.Set<FDenoiserSpatialCS::FUseHistorySpatialVariance>(bUseHistorySpatialVariance);
 		PermutationVector.Set<FDenoiserSpatialCS::FFastClear>(MegaLights::UseFastClear(InputType));
+		PermutationVector.Set<FDenoiserSpatialCS::FAdditiveWriteToSceneColor>(!bNeedsAdditiveCompositePass && InputType != EMegaLightsInput::FrontLayerTranslucency);
 		PermutationVector.Set<FDenoiserSpatialCS::FDebugMode>(bDebug || bVisualize);
+		PermutationVector = FDenoiserSpatialCS::RemapPermutation(PermutationVector);
 		auto ComputeShader = View.ShaderMap->GetShader<FDenoiserSpatialCS>(PermutationVector);
 
 		const FIntVector GroupCount = FComputeShaderUtils::GetGroupCount(View.ViewRect.Size(), FDenoiserSpatialCS::GetGroupSize(View.GetShaderPlatform()));
@@ -644,6 +685,28 @@ void FMegaLightsViewContext::DenoiseLighting(FRDGTextureRef OutputColorTarget, E
 			ComputeShader,
 			PassParameters,
 			GroupCount);
+
+		if (bNeedsAdditiveCompositePass)
+		{
+			const FScreenPassTextureViewport Viewport(OutputColorTarget->Desc.Extent, View.ViewRect);
+			TShaderMapRef<FScreenPassVS> VertexShader(View.ShaderMap);
+			TShaderMapRef<FCopyRectPS> PixelShader(View.ShaderMap);
+			FCopyRectPS::FParameters* CompositeParameters = GraphBuilder.AllocParameters<FCopyRectPS::FParameters>();
+			CompositeParameters->InputTexture = SpatialOutputTexture;
+			CompositeParameters->InputSampler = TStaticSamplerState<SF_Point, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
+			CompositeParameters->RenderTargets[0] = FRenderTargetBinding(OutputColorTarget, ERenderTargetLoadAction::ELoad);
+
+			AddDrawScreenPass(
+				GraphBuilder,
+				RDG_EVENT_NAME("MegaLights.CompositeAdditive"),
+				View,
+				Viewport,
+				Viewport,
+				VertexShader,
+				PixelShader,
+				TStaticBlendState<CW_RGBA, BO_Add, BF_One, BF_One>::GetRHI(),
+				CompositeParameters);
+		}
 	}
 
 	// Fill parameters for MegaLights visualization

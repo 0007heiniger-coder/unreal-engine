@@ -4,6 +4,7 @@
 #include "MegaLights.h"
 #include "MegaLightsInternal.h"
 #include "MegaLights/MegaLightsViewFamilyConfig.h"
+#include "PixelFormat.h"
 #include "PixelShaderUtils.h"
 #include "BasePassRendering.h"
 #include "VolumetricFogShared.h"
@@ -483,6 +484,13 @@ static TAutoConsoleVariable<int32> CVarMegaLightsAsyncComputeGenerateSamples(
 	TEXT("Whether to run light sample generation passes on async compute."),
 	ECVF_Scalability | ECVF_RenderThreadSafe);
 
+static TAutoConsoleVariable<int32> CVarMegaLightsAllowWithoutHardwareRayTracing(
+	TEXT("r.MegaLights.AllowWithoutHardwareRayTracing"),
+	0,
+	TEXT("Allow MegaLights on capable wave-op mobile/SM5+ GPUs without hardware ray tracing using ScreenTraces and/or VSM shadows."),
+	ECVF_Scalability | ECVF_RenderThreadSafe
+);
+
 extern int32 GUseTranslucencyLightingVolumes;
 extern int32 GMegaLightsVisualizeLightComplexityDump;
 
@@ -509,11 +517,20 @@ namespace MegaLights
 			&& ViewFamily.EngineShowFlags.MegaLights;
 	}
 
+	bool IsAllowWithoutHardwareRayTracing()
+	{
+		return CVarMegaLightsAllowWithoutHardwareRayTracing.GetValueOnRenderThread() != 0;
+	}
+
 	bool IsEnabled(const FSceneViewFamily& ViewFamily)
 	{
+		const bool bHasTracingBackend = IsHardwareRayTracingSupported(ViewFamily)
+			|| (IsAllowWithoutHardwareRayTracing()
+				&& GRHISupportsWaveOperations
+				&& (GMegaLightsDefaultShadowMethod == 1 || UseScreenTraces(ViewFamily.EngineShowFlags, EMegaLightsInput::GBuffer)));
 		return IsRequested(ViewFamily)
 			&& ShouldCompileShaders(ViewFamily.GetShaderPlatform())
-			&& IsHardwareRayTracingSupported(ViewFamily)
+			&& bHasTracingBackend
 			&& !LumenPT::IsEnabledForDirectLighting(ViewFamily);
 	}
 
@@ -536,7 +553,9 @@ namespace MegaLights
 		}
 		else
 		{
-			return PF_FloatR11G11B10;
+			return UE::PixelFormat::HasCapabilities(PF_FloatR11G11B10, EPixelFormatCapabilities::UAV)
+				? PF_FloatR11G11B10
+				: PF_FloatRGBA;
 		}
 	}
 
@@ -637,7 +656,7 @@ namespace MegaLights
 				return EStochasticLightingMode::EnabledVSM;
 			}
 			// Just check first view, assuming the ray tracing flag is the same for all views.  See comment in the ShouldRenderRayTracingEffect function that accepts a ViewFamily.
-			else if (ViewFamily.Views[0]->IsRayTracingAllowedForView())
+			else if (ViewFamily.Views[0]->IsRayTracingAllowedForView() || IsAllowWithoutHardwareRayTracing())
 			{
 				return EStochasticLightingMode::EnabledRT;
 			}
@@ -1766,7 +1785,8 @@ void FMegaLightsViewContext::SetupStageOne(
 	ReferenceShadingPassCount = MegaLights::GetReferenceShadingPassCount(View.GetShaderPlatform(), ReferenceShadingPassCountOverride);
 	bReferenceMode = ReferenceShadingPassCount > 1;
 	FirstPassStateFrameIndex = MegaLightsParameters.MegaLightsStateFrameIndex;
-	AccumulatedRGBLightingDataFormat = bReferenceMode ? PF_A32B32G32R32F : PF_FloatRGB;
+	const EPixelFormat SafeFloatRGBFormat = UE::PixelFormat::HasCapabilities(PF_FloatRGB, EPixelFormatCapabilities::UAV) ? PF_FloatRGB : PF_FloatRGBA;
+	AccumulatedRGBLightingDataFormat = bReferenceMode ? PF_A32B32G32R32F : SafeFloatRGBFormat;
 	AccumulatedRGBALightingDataFormat = bReferenceMode ? PF_A32B32G32R32F : PF_FloatRGBA;
 	AccumulatedConfidenceDataFormat = bReferenceMode ? PF_R32_FLOAT : PF_R8;
 
@@ -2571,7 +2591,9 @@ namespace MegaLights
 
 		if (bRequested && bSupported && !bEnabled)
 		{
-			if (!RHISupportsRayTracing(ShaderPlatform) || !IsFeatureLevelSupported(ShaderPlatform, ERHIFeatureLevel::SM6) || !RHISupportsWaveOperations(ShaderPlatform))
+			if ((!RHISupportsRayTracing(ShaderPlatform) && !IsVulkanMobileSM5Platform(ShaderPlatform))
+				|| (!IsFeatureLevelSupported(ShaderPlatform, ERHIFeatureLevel::SM6) && !IsVulkanMobileSM5Platform(ShaderPlatform))
+				|| !RHISupportsWaveOperations(ShaderPlatform))
 			{
 				if (Writer)
 				{

@@ -8,6 +8,7 @@
 #include "MobileParityBenchActor.generated.h"
 
 class UCameraComponent;
+class UPointLightComponent;
 class UStaticMesh;
 class UMaterialInterface;
 
@@ -24,6 +25,7 @@ public:
 private:
 	void UpdateCameraPose(float AzimuthOffsetDeg, float HeightOffset);
 	void SpawnFallbackScene();
+	void SetupMegaLightsBenchScene();
 
 	UPROPERTY(VisibleAnywhere, Category = "Bench")
 	TObjectPtr<USceneComponent> RootScene;
@@ -54,6 +56,10 @@ private:
 	bool bFreezeCamera = false;
 	float FixedCameraAngleDeg = 0.0f;
 	bool bHideHUD = false;
+	bool bMegaLightsBench = false;
+
+	UPROPERTY()
+	TArray<TObjectPtr<UPointLightComponent>> OrbitingMegaLights;
 
 	bool bAutoScreenshot = false;
 	FString AutoScreenshotPath;
