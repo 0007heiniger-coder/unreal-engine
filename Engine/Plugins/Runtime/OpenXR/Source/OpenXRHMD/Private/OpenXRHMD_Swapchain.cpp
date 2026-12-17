@@ -319,33 +319,57 @@ TArray<T> EnumerateImages(XrSwapchain InSwapchain, XrStructureType InType, void*
 
 void FOpenXRSwapchain::GetFragmentDensityMaps(TArray<FTextureRHIRef>& OutTextureChain, const bool bIsMobileMultiViewEnabled)
 {
+	OutTextureChain.Reset();
 #ifdef XR_USE_GRAPHICS_API_VULKAN
 	IVulkanDynamicRHI* VulkanRHI = GetIVulkanDynamicRHI();
-
-	XrSwapchainImageFoveationVulkanFB FoveationImage{ XR_TYPE_SWAPCHAIN_IMAGE_FOVEATION_VULKAN_FB };
-	FoveationImage.next = nullptr;
-	void* Next = &FoveationImage;
+	if (!VulkanRHI)
+	{
+		return;
+	}
 
 	XrSwapchain Swapchain = GetHandle();
-
-	TArray<XrSwapchainImageVulkanKHR> Images = EnumerateImages<XrSwapchainImageVulkanKHR>(Swapchain, XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR, Next);
-
-	if(!Images.IsEmpty())
+	uint32_t ChainCount = 0;
+	if (!XR_ENSURE(xrEnumerateSwapchainImages(Swapchain, 0, &ChainCount, nullptr)) || ChainCount == 0)
 	{
-		OutTextureChain.Reset(Images.Num());
+		return;
 	}
 
-	for (const XrSwapchainImageVulkanKHR& Image : Images)
+	// Allocate an individual XrSwapchainImageFoveationVulkanFB per swapchain slot so the runtime
+	// populates each slot's distinct fragment density map VkImage instead of aliasing one stack struct.
+	TArray<XrSwapchainImageVulkanKHR> Images;
+	Images.AddZeroed(ChainCount);
+	TArray<XrSwapchainImageFoveationVulkanFB> FoveationImages;
+	FoveationImages.AddZeroed(ChainCount);
+
+	for (uint32_t Index = 0; Index < ChainCount; ++Index)
 	{
-		const XrBaseOutStructure* NextHeader = reinterpret_cast<const XrBaseOutStructure*>(Image.next);
-		const XrSwapchainImageFoveationVulkanFB* FoveationImageVulkan = reinterpret_cast<const XrSwapchainImageFoveationVulkanFB*>(NextHeader);
+		FoveationImages[Index].type = XR_TYPE_SWAPCHAIN_IMAGE_FOVEATION_VULKAN_FB;
+		FoveationImages[Index].next = nullptr;
+		Images[Index].type = XR_TYPE_SWAPCHAIN_IMAGE_VULKAN_KHR;
+		Images[Index].next = &FoveationImages[Index];
+	}
+
+	if (!XR_ENSURE(xrEnumerateSwapchainImages(Swapchain, ChainCount, &ChainCount, reinterpret_cast<XrSwapchainImageBaseHeader*>(Images.GetData()))))
+	{
+		return;
+	}
+
+	OutTextureChain.Reserve(ChainCount);
+	for (uint32_t Index = 0; Index < ChainCount; ++Index)
+	{
+		const XrSwapchainImageFoveationVulkanFB& FoveationImageVulkan = FoveationImages[Index];
+		if (FoveationImageVulkan.image == VK_NULL_HANDLE || FoveationImageVulkan.width == 0 || FoveationImageVulkan.height == 0)
+		{
+			UE_LOGF(LogHMD, Warning, "GetFragmentDensityMaps: swapchain slot %u returned empty FDM image (%ux%u).",
+				Index, FoveationImageVulkan.width, FoveationImageVulkan.height);
+			OutTextureChain.Reset();
+			return;
+		}
 		OutTextureChain.Add(static_cast<FTextureRHIRef>(bIsMobileMultiViewEnabled ?
-			VulkanRHI->RHICreateTexture2DArrayFromResource(GPixelFormats[PF_R8G8].UnrealFormat, FoveationImageVulkan->width, FoveationImageVulkan->height, 2, 1, 1, FoveationImageVulkan->image, TexCreate_Foveation, FClearValueBinding::White) :
-			VulkanRHI->RHICreateTexture2DFromResource(GPixelFormats[PF_R8G8].UnrealFormat, FoveationImageVulkan->width, FoveationImageVulkan->height, 1, 1, FoveationImageVulkan->image, TexCreate_Foveation, FClearValueBinding::White)
+			VulkanRHI->RHICreateTexture2DArrayFromResource(GPixelFormats[PF_R8G8].UnrealFormat, FoveationImageVulkan.width, FoveationImageVulkan.height, 2, 1, 1, FoveationImageVulkan.image, TexCreate_Foveation, FClearValueBinding::White) :
+			VulkanRHI->RHICreateTexture2DFromResource(GPixelFormats[PF_R8G8].UnrealFormat, FoveationImageVulkan.width, FoveationImageVulkan.height, 1, 1, FoveationImageVulkan.image, TexCreate_Foveation, FClearValueBinding::White)
 			));
 	}
-#else
-	OutTextureChain.Empty();
 #endif
 }
 

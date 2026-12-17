@@ -106,40 +106,46 @@ FRDGTextureRef FFBFoveationImageGenerator::GetDebugImage(FRDGBuilder& GraphBuild
 
 void FFBFoveationImageGenerator::UpdateFoveationImages(bool bReallocatedSwapchain)
 {
-	if (!OpenXRHMD)
+	if (!OpenXRHMD || !bFoveationExtensionSupported)
 	{
 		return;
 	}
+	if (!xrCreateFoveationProfileFB || !xrUpdateSwapchainFB || !xrDestroyFoveationProfileFB)
+	{
+		return;
+	}
+
+	XrSession Session = OpenXRHMD->GetSession();
+	FOpenXRSwapchain* ColorSwapchain = OpenXRHMD->GetColorSwapchain_RenderThread();
+	if (Session == XR_NULL_HANDLE || ColorSwapchain == nullptr)
+	{
+		if (bReallocatedSwapchain)
+		{
+			FoveationImages.Reset();
+			LastSwapchainHandle = XR_NULL_HANDLE;
+		}
+		return;
+	}
+
+	const XrSwapchain CurrentSwapchainHandle = ColorSwapchain->GetHandle();
+	const bool bSwapchainChanged = bReallocatedSwapchain || (CurrentSwapchainHandle != LastSwapchainHandle);
+	if (bSwapchainChanged)
+	{
+		FoveationImages.Reset();
+	}
+
 	int32 SanitisedFoveationLevel = FMath::Clamp(CVarOpenXRFBFoveationLevel->GetInt(), XrFoveationLevelFB::XR_FOVEATION_LEVEL_NONE_FB, XrFoveationLevelFB::XR_FOVEATION_LEVEL_HIGH_FB);
 	bool bFoveationDynamic = CVarOpenXRFBFoveationDynamic->GetBool();
 	float SanitisedVerticalOffset = CVarOpenXRFBFoveationVerticalOffset->GetFloat();
 
-	//Starting foveation level value outside actual range to force image creation at first update.
-	static int32 LastSanitisedFoveationLevel = -1;
-	static bool bLastFoveationDynamic = false;
-	static float LastSanitisedVerticalOffset = 0.0f;
+	// Track attempted parameters and swapchain identity per instance so session restarts and
+	// runtime parameter changes apply cleanly without retrying every frame when a backend returns no FDM images.
+	bool bParamsChanged =
+		(LastAttemptedFoveationLevel != SanitisedFoveationLevel) ||
+		(bLastAttemptedFoveationDynamic != bFoveationDynamic) ||
+		(!FMath::IsNearlyEqual(LastAttemptedVerticalOffset, SanitisedVerticalOffset, 1e-4f));
 
-	bool bUpdateFoveationImages = false;
-	if (LastSanitisedFoveationLevel != SanitisedFoveationLevel)
-	{
-		LastSanitisedFoveationLevel = SanitisedFoveationLevel;
-		bUpdateFoveationImages = true;
-	}
-	if (bLastFoveationDynamic != bFoveationDynamic)
-	{
-		bLastFoveationDynamic = bFoveationDynamic;
-		bUpdateFoveationImages = true;
-	}
-	if (LastSanitisedVerticalOffset != SanitisedVerticalOffset)
-	{
-		LastSanitisedVerticalOffset = SanitisedVerticalOffset;
-		bUpdateFoveationImages = true;
-	}
-	
-	// If the swapchain has been reallocated we need to update the foveation images even if the foveation params haven't changed.
-	bUpdateFoveationImages |= bReallocatedSwapchain;
-
-	if (!bUpdateFoveationImages)
+	if (!bSwapchainChanged && !bParamsChanged)
 	{
 		return;
 	}
@@ -157,24 +163,28 @@ void FFBFoveationImageGenerator::UpdateFoveationImages(bool bReallocatedSwapchai
 	XrFoveationProfileCreateInfoFB FoveationCreateInfo{ XR_TYPE_FOVEATION_PROFILE_CREATE_INFO_FB };
 	FoveationCreateInfo.next = &FoveationLevelProfileInfo;
 
+	// Latch attempted state before calling OpenXR so persistent failures do not spam every frame.
+	LastAttemptedFoveationLevel = SanitisedFoveationLevel;
+	bLastAttemptedFoveationDynamic = bFoveationDynamic;
+	LastAttemptedVerticalOffset = SanitisedVerticalOffset;
+	LastSwapchainHandle = CurrentSwapchainHandle;
+
 	XrFoveationProfileFB FoveationProfile = XR_NULL_HANDLE;
-
-	XrSession Session = OpenXRHMD->GetSession();
-	FOpenXRSwapchain* ColorSwapchain = OpenXRHMD->GetColorSwapchain_RenderThread();
-
-	if (Session && ColorSwapchain != nullptr)
+	if (!XR_ENSURE(xrCreateFoveationProfileFB(Session, &FoveationCreateInfo, &FoveationProfile)) || FoveationProfile == XR_NULL_HANDLE)
 	{
-		XR_ENSURE(xrCreateFoveationProfileFB(Session, &FoveationCreateInfo, &FoveationProfile));
+		return;
+	}
 
-		XrSwapchainStateFoveationFB SwapchainFoveationState{ XR_TYPE_SWAPCHAIN_STATE_FOVEATION_FB };
-		SwapchainFoveationState.flags = 0; // As per OpenXR specification.
-		SwapchainFoveationState.next = nullptr;
-		SwapchainFoveationState.profile = FoveationProfile;
+	XrSwapchainStateFoveationFB SwapchainFoveationState{ XR_TYPE_SWAPCHAIN_STATE_FOVEATION_FB };
+	SwapchainFoveationState.flags = 0; // As per OpenXR specification.
+	SwapchainFoveationState.next = nullptr;
+	SwapchainFoveationState.profile = FoveationProfile;
 
-		XR_ENSURE(xrUpdateSwapchainFB(ColorSwapchain->GetHandle(), reinterpret_cast<const XrSwapchainStateBaseHeaderFB*>(&SwapchainFoveationState)));
+	const bool bUpdated = XR_ENSURE(xrUpdateSwapchainFB(CurrentSwapchainHandle, reinterpret_cast<const XrSwapchainStateBaseHeaderFB*>(&SwapchainFoveationState)));
+	XR_ENSURE(xrDestroyFoveationProfileFB(FoveationProfile));
 
-		XR_ENSURE(xrDestroyFoveationProfileFB(FoveationProfile));
-
+	if (bUpdated && (bSwapchainChanged || FoveationImages.IsEmpty()))
+	{
 		ColorSwapchain->GetFragmentDensityMaps(FoveationImages, bIsMobileMultiViewEnabled);
 	}
 }

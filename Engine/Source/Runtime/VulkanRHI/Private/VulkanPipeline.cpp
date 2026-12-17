@@ -1799,7 +1799,7 @@ bool FVulkanPipelineStateCacheManager::CreateGfxPipelineFromEntry(FVulkanGraphic
 	CBInfo.attachmentCount = GfxEntry->ColorAttachmentStates.Num();
 	VkPipelineColorBlendAttachmentState BlendStates[MaxSimultaneousRenderTargets];
 	FMemory::Memzero(BlendStates);
-	uint32 ColorWriteMask = 0xffffffff;
+	uint32 ColorWriteMask = 0;
 	if(Shaders[ShaderStage::Pixel])
 	{
 		ColorWriteMask = Shaders[ShaderStage::Pixel]->CodeHeader.InOutMask;

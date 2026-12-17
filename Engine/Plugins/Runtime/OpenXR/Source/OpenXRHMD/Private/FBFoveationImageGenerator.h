@@ -45,9 +45,13 @@ private:
 	XrFoveationLevelFB		FoveationLevel;
 	float					VerticalOffset;
 	XrFoveationDynamicFB	FoveationDynamic;
+	int32					LastAttemptedFoveationLevel = -1;
+	bool					bLastAttemptedFoveationDynamic = false;
+	float					LastAttemptedVerticalOffset = 0.0f;
+	XrSwapchain				LastSwapchainHandle = XR_NULL_HANDLE;
 	TArray<FTextureRHIRef>	FoveationImages;
-	PFN_xrCreateFoveationProfileFB	xrCreateFoveationProfileFB;
-	PFN_xrUpdateSwapchainFB			xrUpdateSwapchainFB;
-	PFN_xrDestroyFoveationProfileFB xrDestroyFoveationProfileFB;
+	PFN_xrCreateFoveationProfileFB	xrCreateFoveationProfileFB = nullptr;
+	PFN_xrUpdateSwapchainFB			xrUpdateSwapchainFB = nullptr;
+	PFN_xrDestroyFoveationProfileFB xrDestroyFoveationProfileFB = nullptr;
 };
 

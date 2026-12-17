@@ -216,6 +216,23 @@ public:
 	}
 };
 
+// OpenXR Android headset flavor (e.g. Meta Quest 3 / Horizon OS), using ASTC textures.
+class FAndroid_OpenXRTargetPlatformControls : public FAndroid_ASTCTargetPlatformControls
+{
+public:
+	FAndroid_OpenXRTargetPlatformControls(bool bIsClient, ITargetPlatformSettings* TargetPlatformSettings)
+		: FAndroid_ASTCTargetPlatformControls(bIsClient, TargetPlatformSettings, TEXT("OpenXR"))
+	{
+	}
+
+	virtual float GetVariantPriority() const override
+	{
+		// Keep below standard phone variants (ASTC/DXT/ETC2/Multi) so regular Android phones never
+		// auto-select Android_OpenXR during Quick Launch; chosen explicitly via -cookflavor=OpenXR.
+		return (IsClientOnly() ? 0.1f : 0.15f);
+	}
+};
+
 class FAndroid_ETC2TargetPlatformControls : public FAndroidTargetPlatformControls
 {
 public:

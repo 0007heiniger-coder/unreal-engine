@@ -380,7 +380,7 @@ namespace UnrealBuildTool
 
 			bool result = Ini.GetBool("/Script/AndroidRuntimeSettings.AndroidRuntimeSettings", "bPackageForMetaQuest", out bool bPackageForMetaQuest);
 
-			return (result && bPackageForMetaQuest) || CookFlavor == "_OpenXR";
+			return (result && bPackageForMetaQuest) || (!String.IsNullOrEmpty(CookFlavor) && CookFlavor.StartsWith("_OpenXR", StringComparison.Ordinal));
 		}
 
 		public bool DisableVerifyOBBOnStartUp(ConfigHierarchy? Ini = null)
@@ -2974,7 +2974,7 @@ LD_HWASAN=1 exec $cmd";
 			int StoreVersion = GetStoreVersion(UnrealArch);
 
 			string Arch = GetNDKArch(UnrealArch);
-			GetMinTargetSDKVersions(ToolChain, UPL!, Arch, bEnableBundle, out int MinSDKVersion, out int TargetSDKVersion, out _);
+			GetMinTargetSDKVersions(ToolChain, UPL!, Arch, bEnableBundle, out int MinSDKVersion, out int TargetSDKVersion, out _, CookFlavor);
 
 			// get project version from ini
 			ConfigHierarchy GameIni = GetConfigCacheIni(ConfigHierarchyType.Game);
@@ -3266,12 +3266,21 @@ LD_HWASAN=1 exec $cmd";
 				}
 				Text.AppendLine("\t\t          android:launchMode=\"singleTask\"");
 				Text.AppendLine(String.Format("\t\t          android:screenOrientation=\"{0}\"", Orientation));
+				bool bHasExcludeFromRecents = false;
 				if (ExtraActivityNodeTags != null)
 				{
 					foreach (string Line in ExtraActivityNodeTags)
 					{
+						if (Line.Contains("android:excludeFromRecents", StringComparison.Ordinal))
+						{
+							bHasExcludeFromRecents = true;
+						}
 						Text.AppendLine("\t\t          " + Line);
 					}
+				}
+				if (bPackageForMetaQuest && !bHasExcludeFromRecents)
+				{
+					Text.AppendLine("\t\t          android:excludeFromRecents=\"true\"");
 				}
 				Text.AppendLine(String.Format("\t\t          android:debuggable=\"{0}\">", bIsForDistribution ? "false" : "true"));
 				Text.AppendLine("\t\t\t<meta-data android:name=\"android.app.lib_name\" android:value=\"Unreal\"/>");
@@ -3370,6 +3379,8 @@ LD_HWASAN=1 exec $cmd";
 					Text.AppendLine("\t\t          android:configChanges=\"keyboard|keyboardHidden|orientation|screenLayout|uiMode|screenSize|smallestScreenSize\"/>");
 				}
 			}
+			bool bHasSupportedDevicesTag = (!String.IsNullOrEmpty(ExtraApplicationSettings) && ExtraApplicationSettings.Contains("com.oculus.supportedDevices", StringComparison.Ordinal))
+				|| (ExtraApplicationNodeTags != null && ExtraApplicationNodeTags.Any(Tag => Tag.Contains("com.oculus.supportedDevices", StringComparison.Ordinal)));
 			if (!String.IsNullOrEmpty(ExtraApplicationSettings))
 			{
 				ExtraApplicationSettings = ExtraApplicationSettings.Replace("\\n", "\n", StringComparison.Ordinal);
@@ -3383,8 +3394,16 @@ LD_HWASAN=1 exec $cmd";
 			{
 				foreach (string Line in File.ReadAllLines(ApplicationAdditionsFile))
 				{
+					if (Line.Contains("com.oculus.supportedDevices", StringComparison.Ordinal))
+					{
+						bHasSupportedDevicesTag = true;
+					}
 					Text.AppendLine("\t\t" + Line);
 				}
+			}
+			if (bPackageForMetaQuest && !bHasSupportedDevicesTag)
+			{
+				Text.AppendLine("\t\t<meta-data android:name=\"com.oculus.supportedDevices\" android:value=\"quest2|questpro|quest3|quest3s\" />");
 			}
 
 			// Declare the 8 OpenGL program compiling services.
@@ -3476,7 +3495,7 @@ LD_HWASAN=1 exec $cmd";
 				Text.AppendLine("\t<uses-feature android:glEsVersion=\"" + AndroidToolChain.GetGLESVersion(bBuildForES31) + "\" android:required=\"true\" />");
 				Text.AppendLine("\t<uses-permission android:name=\"android.permission.INTERNET\"/>");
 				Text.AppendLine("\t<uses-permission android:name=\"android.permission.ACCESS_NETWORK_STATE\"/>");
-				if (!bBuildAsLibrary)
+				if (!bBuildAsLibrary && !bPackageForMetaQuest)
 				{
 					Text.AppendLine("\t<uses-permission android:name=\"com.android.vending.CHECK_LICENSE\"/>");
 				}
@@ -3915,19 +3934,39 @@ LD_HWASAN=1 exec $cmd";
 			return true;
 		}
 
-		private void GetMinTargetSDKVersions(AndroidToolChain ToolChain, UnrealPluginLanguage UPL, string NDKArch, bool bEnableBundle, out int MinSDKVersion, out int TargetSDKVersion, out int NDKLevelInt)
+		private void GetMinTargetSDKVersions(AndroidToolChain ToolChain, UnrealPluginLanguage UPL, string NDKArch, bool bEnableBundle, out int MinSDKVersion, out int TargetSDKVersion, out int NDKLevelInt, string CookFlavor = "")
 		{
 			ConfigHierarchy Ini = GetConfigCacheIni(ConfigHierarchyType.Engine);
 			Ini.GetInt32("/Script/AndroidRuntimeSettings.AndroidRuntimeSettings", "MinSDKVersion", out MinSDKVersion);
 			Ini.GetInt32("/Script/AndroidRuntimeSettings.AndroidRuntimeSettings", "TargetSDKVersion", out TargetSDKVersion);
 
 			// Check for targetSDKOverride from UPL
+			bool bHasUPLTargetOverride = false;
 			string TargetOverride = UPL.ProcessPluginNode(NDKArch, "targetSDKOverride", "");
 			if (!String.IsNullOrEmpty(TargetOverride))
 			{
 				if (Int32.TryParse(TargetOverride, out int OverrideInt))
 				{
 					TargetSDKVersion = OverrideInt;
+					bHasUPLTargetOverride = true;
+				}
+			}
+
+			// Clamp targetSdkVersion to Android 14 (API 34) for Meta Horizon OS / Quest ARM64 packaging when inheriting UE 5.9's default API 36.
+			bool bPackageForMetaQuest = IsPackagingForMetaQuest(CookFlavor, Ini) && String.Equals(NDKArch, "arm64-v8a", StringComparison.Ordinal);
+			if (bPackageForMetaQuest)
+			{
+				const int MetaHorizonMaxTargetSDK = 34;
+				const int MetaHorizonMinSDK = 29;
+				if (!bHasUPLTargetOverride && TargetSDKVersion > MetaHorizonMaxTargetSDK)
+				{
+					Logger.LogInformation("Clamping targetSdkVersion from {OriginalTargetSDK} to {HorizonTargetSDK} for Meta Quest / Horizon OS packaging.", TargetSDKVersion, MetaHorizonMaxTargetSDK);
+					TargetSDKVersion = MetaHorizonMaxTargetSDK;
+				}
+				if (MinSDKVersion < MetaHorizonMinSDK)
+				{
+					Logger.LogInformation("Raising minSdkVersion from {OriginalMinSDK} to {HorizonMinSDK} for Meta Quest / Horizon OS packaging.", MinSDKVersion, MetaHorizonMinSDK);
+					MinSDKVersion = MetaHorizonMinSDK;
 				}
 			}
 
@@ -5771,7 +5810,7 @@ popd
 				int MinSDKVersion = 0;
 				int TargetSDKVersion = 0;
 				int NDKLevelInt = 0;
-				GetMinTargetSDKVersions(ToolChain, UPL, NDKArch, bEnableBundle, out MinSDKVersion, out TargetSDKVersion, out NDKLevelInt);
+				GetMinTargetSDKVersions(ToolChain, UPL, NDKArch, bEnableBundle, out MinSDKVersion, out TargetSDKVersion, out NDKLevelInt, CookFlavor);
 
 				// move JavaLibs into subprojects
 				string JavaLibsDir = Path.Combine(UnrealBuildPath, "JavaLibs");

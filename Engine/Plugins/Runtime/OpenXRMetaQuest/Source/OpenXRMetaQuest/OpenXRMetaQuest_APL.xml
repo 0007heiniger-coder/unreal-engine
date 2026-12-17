@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+	OpenXRMetaQuest APL additions for Meta Quest 3 / Horizon OS.
+	Injects Horizon OS USE_SCENE permissions for XR_META_environment_depth ONLY when packaging for Meta Quest (arm64-v8a)
+	and bEnableEnvironmentDepth is enabled in Project Settings.
+	(Note: optional com.oculus.feature.PASSTHROUGH is already emitted by UEDeployAndroid.cs for Meta Quest APKs.)
+-->
+<root xmlns:android="http://schemas.android.com/apk/res/android">
+
+	<init>
+		<log text="OpenXRMetaQuest APL init"/>
+		<setBoolFromProperty result="bPackageForMetaQuest" ini="Engine" section="/Script/AndroidRuntimeSettings.AndroidRuntimeSettings" property="bPackageForMetaQuest" default="false"/>
+		<setBoolIsEqual result="bCookFlavorOpenXR" arg1="$S(CookFlavor)" arg2="_OpenXR"/>
+		<setBoolIsEqual result="bCookFlavorOpenXRClient" arg1="$S(CookFlavor)" arg2="_OpenXRClient"/>
+		<setBoolOr result="bCookFlavorOpenXR" arg1="$B(bCookFlavorOpenXR)" arg2="$B(bCookFlavorOpenXRClient)"/>
+		<setBoolOr result="bPackageForMetaQuest" arg1="$B(bPackageForMetaQuest)" arg2="$B(bCookFlavorOpenXR)"/>
+
+		<setBool result="bIsArm64" value="false"/>
+		<isArch arch="arm64-v8a">
+			<setBool result="bIsArm64" value="true"/>
+		</isArch>
+		<setBoolAnd result="bMetaQuestTarget" arg1="$B(bPackageForMetaQuest)" arg2="$B(bIsArm64)"/>
+
+		<setBoolFromProperty result="bMetaQuestEnableEnvironmentDepth" ini="Engine" section="/Script/OpenXRMetaQuest.OpenXRMetaQuestSettings" property="bEnableEnvironmentDepth" default="false"/>
+		<setBoolAnd result="bMetaQuestAddScenePermissions" arg1="$B(bMetaQuestTarget)" arg2="$B(bMetaQuestEnableEnvironmentDepth)"/>
+	</init>
+
+	<androidManifestUpdates>
+		<if condition="bMetaQuestAddScenePermissions">
+			<true>
+				<log text="OpenXRMetaQuest APL: adding Horizon OS USE_SCENE permissions for XR_META_environment_depth"/>
+				<addPermission android:name="com.oculus.permission.USE_SCENE"/>
+				<addPermission android:name="horizonos.permission.USE_SCENE"/>
+			</true>
+		</if>
+	</androidManifestUpdates>
+
+</root>

@@ -574,7 +574,12 @@ bool FOpenXRHMDModule::GetOptionalExtensions(TArray<const ANSICHAR*>& OutExtensi
 
 	if (bSpaceWarpSupported && bFrameSynthesisSupported)
 	{
-		if (CVarPreferFBSpaceWarp.GetValueOnAnyThread())
+		bool bPreferFB = CVarPreferFBSpaceWarp.GetValueOnAnyThread();
+#if PLATFORM_ANDROID
+		// Quest device profiles match by HMDSystemName after xrCreateInstance; detect Meta Quest packaging early so XR_FB_space_warp is chosen at instance creation.
+		bPreferFB = bPreferFB || AndroidThunkCpp_IsOculusMobileApplication();
+#endif
+		if (bPreferFB)
 		{
 			OutExtensions.Add(XR_FB_SPACE_WARP_EXTENSION_NAME);
 		}

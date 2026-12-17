@@ -1502,7 +1502,24 @@ void FOpenXRHMD::PostRenderViewFamily_RenderThread(FRDGBuilder& GraphBuilder, FS
 {
 	check(IsInRenderingThread());
 
-	const float NearZ = GNearClippingPlane_RenderThread / GetWorldToMetersScale();
+	const float WorldToMeters = GetWorldToMetersScale();
+	const float NearZ = GNearClippingPlane_RenderThread / WorldToMeters;
+
+	// Compute the application tracking-space delta once per frame (reused for all eyes) in OpenXR meters.
+	XrPosef FrameSynthesisAppSpaceDeltaPose = ToXrPose(FTransform::Identity, WorldToMeters);
+	if (EnumHasAnyFlags(PipelinedLayerStateRendering.LayerStateFlags, EOpenXRLayerStateFlags::SubmitMotionVectorLayer))
+	{
+		const FTransform TrackingToWorld = GetTrackingToWorldTransform();
+		if (bHasFrameSynthesisHistory)
+		{
+			FTransform TrackingSpaceDeltaPose = TrackingToWorld * FrameSynthesisLastTrackingToWorld.Inverse();
+			const FTransform BaseTransform = FTransform(GetBaseOrientation(), GetBasePosition());
+			TrackingSpaceDeltaPose = BaseTransform.Inverse() * TrackingSpaceDeltaPose * BaseTransform;
+			FrameSynthesisAppSpaceDeltaPose = ToXrPose(TrackingSpaceDeltaPose, WorldToMeters);
+		}
+		FrameSynthesisLastTrackingToWorld = TrackingToWorld;
+		bHasFrameSynthesisHistory = true;
+	}
 
 	for (int32 ViewIndex = 0; ViewIndex < PipelinedLayerStateRendering.ColorImages.Num(); ViewIndex++)
 	{
@@ -1574,19 +1591,13 @@ void FOpenXRHMD::PostRenderViewFamily_RenderThread(FRDGBuilder& GraphBuilder, FS
 			{
 				XrFrameSynthesisInfoEXT& FrameSynthesisLayerInfo = PipelinedLayerStateRendering.FrameSynthesisLayers[ViewIndex];
 
-				FTransform TrackingToWorld = GetTrackingToWorldTransform();
-				FTransform TrackingSpaceDeltaPose = TrackingToWorld * FrameSynthesisLastTrackingToWorld.Inverse();
-				FrameSynthesisLastTrackingToWorld = TrackingToWorld;
-				FTransform BaseTransform = FTransform(GetBaseOrientation(), GetBasePosition());
-				TrackingSpaceDeltaPose = BaseTransform.Inverse() * TrackingSpaceDeltaPose * BaseTransform;
-
 				FrameSynthesisLayerInfo.type = XR_TYPE_FRAME_SYNTHESIS_INFO_EXT;
-				FrameSynthesisLayerInfo.next = nullptr;
+				FrameSynthesisLayerInfo.next = const_cast<void*>(Projection.next);
 				FrameSynthesisLayerInfo.layerFlags = XR_FRAME_SYNTHESIS_INFO_REQUEST_RELAXED_FRAME_INTERVAL_BIT_EXT;
 				FrameSynthesisLayerInfo.motionVectorSubImage = MotionVectorImage;
 				FrameSynthesisLayerInfo.motionVectorScale = { 1.0f, 1.0f, 1.0f, 0.0f };
 				FrameSynthesisLayerInfo.motionVectorOffset = {};
-				FrameSynthesisLayerInfo.appSpaceDeltaPose = ToXrPose(TrackingSpaceDeltaPose);
+				FrameSynthesisLayerInfo.appSpaceDeltaPose = FrameSynthesisAppSpaceDeltaPose;
 				FrameSynthesisLayerInfo.depthSubImage = MotionVectorDepthImage;
 				FrameSynthesisLayerInfo.minDepth = 0.0f;
 				FrameSynthesisLayerInfo.maxDepth = 1.0f;
@@ -1599,17 +1610,11 @@ void FOpenXRHMD::PostRenderViewFamily_RenderThread(FRDGBuilder& GraphBuilder, FS
 			{
 				XrCompositionLayerSpaceWarpInfoFB& SpaceWarpLayerInfo = PipelinedLayerStateRendering.SpaceWarpLayers[ViewIndex];
 
-				FTransform TrackingToWorld = GetTrackingToWorldTransform();
-				FTransform TrackingSpaceDeltaPose = TrackingToWorld * FrameSynthesisLastTrackingToWorld.Inverse();
-				FrameSynthesisLastTrackingToWorld = TrackingToWorld;
-				FTransform BaseTransform = FTransform(GetBaseOrientation(), GetBasePosition());
-				TrackingSpaceDeltaPose = BaseTransform.Inverse() * TrackingSpaceDeltaPose * BaseTransform;
-
 				SpaceWarpLayerInfo.type = XR_TYPE_COMPOSITION_LAYER_SPACE_WARP_INFO_FB;
-				SpaceWarpLayerInfo.next = nullptr;
+				SpaceWarpLayerInfo.next = const_cast<void*>(Projection.next);
 				SpaceWarpLayerInfo.layerFlags = 0;
 				SpaceWarpLayerInfo.motionVectorSubImage = MotionVectorImage;
-				SpaceWarpLayerInfo.appSpaceDeltaPose = ToXrPose(TrackingSpaceDeltaPose);
+				SpaceWarpLayerInfo.appSpaceDeltaPose = FrameSynthesisAppSpaceDeltaPose;
 				SpaceWarpLayerInfo.depthSubImage = MotionVectorDepthImage;
 				SpaceWarpLayerInfo.minDepth = 0.0f;
 				SpaceWarpLayerInfo.maxDepth = 1.0f;
@@ -1634,6 +1639,50 @@ void FOpenXRHMD::PostRenderViewFamily_RenderThread(FRDGBuilder& GraphBuilder, FS
 	GraphBuilder.RHICmdList.EnqueueLambda([this, LayerState = PipelinedLayerStateRendering](FRHICommandListImmediate&)
 	{
 		PipelinedLayerStateRHI = LayerState;
+
+		// Rebind internal projection view next-chain pointers so RHI submission references
+		// PipelinedLayerStateRHI's own copied arrays instead of render-thread storage.
+		const bool bHasDepth = EnumHasAnyFlags(PipelinedLayerStateRHI.LayerStateFlags, EOpenXRLayerStateFlags::SubmitDepthLayer);
+		const bool bHasMotionVectors = EnumHasAnyFlags(PipelinedLayerStateRHI.LayerStateFlags, EOpenXRLayerStateFlags::SubmitMotionVectorLayer);
+		const bool bUseExtSynthesis = bHasMotionVectors && IsExtensionEnabled(XR_EXT_FRAME_SYNTHESIS_EXTENSION_NAME);
+		const bool bUseFbSpaceWarp = bHasMotionVectors && !bUseExtSynthesis && IsExtensionEnabled(XR_FB_SPACE_WARP_EXTENSION_NAME);
+
+		for (int32 ViewIndex = 0; ViewIndex < PipelinedLayerStateRHI.ProjectionLayers.Num(); ++ViewIndex)
+		{
+			XrCompositionLayerProjectionView& ProjView = PipelinedLayerStateRHI.ProjectionLayers[ViewIndex];
+			const void* Head = ProjView.next;
+			if (bUseExtSynthesis && PipelinedLayerStateRHI.FrameSynthesisLayers.IsValidIndex(ViewIndex))
+			{
+				XrFrameSynthesisInfoEXT& SynthInfo = PipelinedLayerStateRHI.FrameSynthesisLayers[ViewIndex];
+				if (bHasDepth && PipelinedLayerStateRHI.DepthLayers.IsValidIndex(ViewIndex))
+				{
+					SynthInfo.next = &PipelinedLayerStateRHI.DepthLayers[ViewIndex];
+				}
+				if (Head == &PipelinedLayerStateRendering.FrameSynthesisLayers[ViewIndex])
+				{
+					ProjView.next = &SynthInfo;
+				}
+			}
+			else if (bUseFbSpaceWarp && PipelinedLayerStateRHI.SpaceWarpLayers.IsValidIndex(ViewIndex))
+			{
+				XrCompositionLayerSpaceWarpInfoFB& SwInfo = PipelinedLayerStateRHI.SpaceWarpLayers[ViewIndex];
+				if (bHasDepth && PipelinedLayerStateRHI.DepthLayers.IsValidIndex(ViewIndex))
+				{
+					SwInfo.next = &PipelinedLayerStateRHI.DepthLayers[ViewIndex];
+				}
+				if (Head == &PipelinedLayerStateRendering.SpaceWarpLayers[ViewIndex])
+				{
+					ProjView.next = &SwInfo;
+				}
+			}
+			else if (bHasDepth && PipelinedLayerStateRHI.DepthLayers.IsValidIndex(ViewIndex))
+			{
+				if (Head == &PipelinedLayerStateRendering.DepthLayers[ViewIndex])
+				{
+					ProjView.next = &PipelinedLayerStateRHI.DepthLayers[ViewIndex];
+				}
+			}
+		}
 	});
 }
 
@@ -1783,9 +1832,12 @@ FOpenXRHMD::FOpenXRHMD(const FAutoRegister& AutoRegister, XrInstance InInstance,
 	}
 
 	FrameSynthesisLastTrackingToWorld = FTransform::Identity;
+	bHasFrameSynthesisHistory = false;
 
 	const UOpenXRHMDSettings* Settings = GetDefault<UOpenXRHMDSettings>();
-	bRuntimeFoveationSupported = bFoveationExtensionSupported && (Settings != nullptr ? Settings->bIsFBFoveationEnabled : false);
+	static const auto CVarFBFoveationLevel = IConsoleManager::Get().FindConsoleVariable(TEXT("xr.OpenXRFBFoveationLevel"));
+	const bool bFBFoveationRequestedByCVar = (CVarFBFoveationLevel != nullptr) && (CVarFBFoveationLevel->GetInt() > 0);
+	bRuntimeFoveationSupported = bFoveationExtensionSupported && ((Settings != nullptr && Settings->bIsFBFoveationEnabled) || bFBFoveationRequestedByCVar);
 	if (bRuntimeFoveationSupported && !FBFoveationImageGenerator.IsValid())
 	{
 		FBFoveationImageGenerator = MakeUnique<FFBFoveationImageGenerator>(bRuntimeFoveationSupported, Instance, this, bIsMobileMultiViewEnabled);
@@ -2526,6 +2578,8 @@ void FOpenXRHMD::DestroySession()
 
 		PipelinedLayerStateRendering.ColorSwapchain.Reset();
 		PipelinedLayerStateRendering.DepthSwapchain.Reset();
+		PipelinedLayerStateRendering.MotionVectorSwapchain.Reset();
+		PipelinedLayerStateRendering.MotionVectorDepthSwapchain.Reset();
 		PipelinedLayerStateRendering.NativeLayerSwapchains.Reset();
 		PipelinedLayerStateRendering.EmulatedLayerState.EmulationSwapchain.Reset();
 
@@ -2534,8 +2588,13 @@ void FOpenXRHMD::DestroySession()
 		// `ensure` here to make sure these are released.
 		PipelinedLayerStateRHI.ColorSwapchain.Reset();
 		PipelinedLayerStateRHI.DepthSwapchain.Reset();
+		PipelinedLayerStateRHI.MotionVectorSwapchain.Reset();
+		PipelinedLayerStateRHI.MotionVectorDepthSwapchain.Reset();
 		PipelinedLayerStateRHI.NativeLayerSwapchains.Reset();
 		PipelinedLayerStateRHI.EmulatedLayerState.EmulationSwapchain.Reset();
+
+		FrameSynthesisLastTrackingToWorld = FTransform::Identity;
+		bHasFrameSynthesisHistory = false;
 
 		PipelinedFrameStateGame.TrackingSpace.Reset();
 		PipelinedFrameStateRendering.TrackingSpace.Reset();
@@ -3925,7 +3984,7 @@ void FOpenXRHMD::OnBeginRendering_RenderThread(FRDGBuilder& GraphBuilder, FScene
 		// This swapchain might not be present depending on the platform support for stereo layers.
 		FXRSwapChainPtr EmulationSwapchain = PipelinedLayerStateRendering.EmulatedLayerState.EmulationSwapchain;
 
-		if (bFoveationExtensionSupported && FBFoveationImageGenerator.IsValid())
+		if (bFoveationExtensionSupported && FBFoveationImageGenerator.IsValid() && ColorSwapchain.IsValid())
 		{
 			FBFoveationImageGenerator->UpdateFoveationImages();
 			FBFoveationImageGenerator->SetCurrentFrameSwapchainIndex(ColorSwapchain->GetSwapChainIndex_RHIThread());

@@ -643,6 +643,7 @@ private:
 	bool					bxrGetSystemPropertiesSuccessful;
 	
 	FTransform				FrameSynthesisLastTrackingToWorld;
+	bool					bHasFrameSynthesisHistory = false;
 	FIntPoint				RecommendedMotionVectorTextureSize;
 };
 

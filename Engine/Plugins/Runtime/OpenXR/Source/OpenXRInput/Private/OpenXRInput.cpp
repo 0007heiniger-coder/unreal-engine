@@ -406,7 +406,8 @@ bool FOpenXRInputPlugin::FOpenXRInput::BuildActions(XrSession Session)
 		AddProfile("ValveIndex", "/interaction_profiles/valve/index_controller", true);
 	}
 
-	// Query extension plugins for input key overrides
+	// Query extension plugins for input key overrides (reset first so repeated action rebuilds do not accumulate duplicates)
+	InputsKeysToPropertiesMap.Reset();
 	for (IOpenXRExtensionPlugin* Plugin : OpenXRHMD->GetExtensionPlugins())
 	{
 		TArray<FInputKeyOpenXRProperties> PluginInputOverrides;
@@ -774,7 +775,40 @@ bool FOpenXRInputPlugin::FOpenXRInput::SuggestBindingForKey(TMap<FString, FInter
 			{
 				continue;
 			}
-			Profile->Bindings.Add(XrActionSuggestedBinding{ Action.Handle, FOpenXRPath(InputProperties.OpenXRPath) });
+
+			// Extract top-level subaction path (e.g. "/user/hand/left") so Enhanced Input Triggers/Modifiers apply on override bindings too.
+			FString TopLevelPath;
+			int32 InputIdx = InputProperties.OpenXRPath.Find(TEXT("/input/"));
+			if (InputIdx == INDEX_NONE)
+			{
+				InputIdx = InputProperties.OpenXRPath.Find(TEXT("/output/"));
+			}
+			if (InputIdx > 0)
+			{
+				TopLevelPath = InputProperties.OpenXRPath.Left(InputIdx);
+				const XrPath TopLevel = FOpenXRPath(TopLevelPath);
+				const TPair<XrPath, XrPath> TriggerKey(Profile->Path, TopLevel);
+				for (UInputTrigger* Trigger : Triggers)
+				{
+					TObjectPtr<UInputTrigger> Ptr = Trigger;
+					Action.Triggers.AddUnique(TriggerKey, Ptr);
+				}
+				for (UInputModifier* Modifier : Modifiers)
+				{
+					TObjectPtr<UInputModifier> Ptr = Modifier;
+					Action.Modifiers.AddUnique(TriggerKey, Ptr);
+				}
+			}
+
+			const FOpenXRPath BindingPath(InputProperties.OpenXRPath);
+			const bool bAlreadyBound = Profile->Bindings.ContainsByPredicate([&Action, &BindingPath](const XrActionSuggestedBinding& Existing)
+			{
+				return Existing.action == Action.Handle && Existing.binding == static_cast<XrPath>(BindingPath);
+			});
+			if (!bAlreadyBound)
+			{
+				Profile->Bindings.Add(XrActionSuggestedBinding{ Action.Handle, BindingPath });
+			}
 		}
 		return true;
 	}
@@ -877,7 +911,29 @@ bool FOpenXRInputPlugin::FOpenXRInput::SuggestBindingForKey(TMap<FString, FInter
 	}
 
 	// Add the binding to the profile
-	Profile->Bindings.Add(XrActionSuggestedBinding{ Action.Handle, FOpenXRPath(Path) });
+	FOpenXRPath OpenXRBindingPath(Path);
+	Profile->Bindings.Add(XrActionSuggestedBinding{ Action.Handle, OpenXRBindingPath });
+
+	// Mirror OculusTouch bindings onto MetaTouchPlus (/interaction_profiles/meta/touch_controller_plus) when registered by an extension plugin.
+	// Skip "system" input paths as Touch Plus does not expose application-bindable system click on some runtimes.
+	if (Tokens[0] == TEXT("OculusTouch") && Identifier != TEXT("system"))
+	{
+		if (FInteractionProfile* TouchPlusProfile = Profiles.Find(TEXT("MetaTouchPlus")))
+		{
+			TPair<XrPath, XrPath> TouchPlusKey(TouchPlusProfile->Path, TopLevel);
+			for (UInputTrigger* Trigger : Triggers)
+			{
+				TObjectPtr<UInputTrigger> Ptr = Trigger;
+				Action.Triggers.AddUnique(TouchPlusKey, Ptr);
+			}
+			for (UInputModifier* Modifier : Modifiers)
+			{
+				TObjectPtr<UInputModifier> Ptr = Modifier;
+				Action.Modifiers.AddUnique(TouchPlusKey, Ptr);
+			}
+			TouchPlusProfile->Bindings.Add(XrActionSuggestedBinding{ Action.Handle, OpenXRBindingPath });
+		}
+	}
 	return true;
 }
 

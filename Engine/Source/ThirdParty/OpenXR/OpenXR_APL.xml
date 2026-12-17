@@ -5,6 +5,10 @@
 	<init>		
 		
 		<setBoolFromProperty result="bPackageForMetaQuest" ini="Engine" section="/Script/AndroidRuntimeSettings.AndroidRuntimeSettings" property="bPackageForMetaQuest" default="false"/>
+		<setBoolIsEqual result="bCookFlavorOpenXR" arg1="$S(CookFlavor)" arg2="_OpenXR"/>
+		<setBoolIsEqual result="bCookFlavorOpenXRClient" arg1="$S(CookFlavor)" arg2="_OpenXRClient"/>
+		<setBoolOr result="bCookFlavorOpenXR" arg1="$B(bCookFlavorOpenXR)" arg2="$B(bCookFlavorOpenXRClient)"/>
+		<setBoolOr result="bPackageForMetaQuest" arg1="$B(bPackageForMetaQuest)" arg2="$B(bCookFlavorOpenXR)"/>
 		<setBoolFromProperty result="bPackageForOpenXRImmersive" ini="Engine" section="/Script/AndroidRuntimeSettings.AndroidRuntimeSettings" property="bPackageForOpenXRImmersive" default="false"/>
 		<setBoolFromProperty result="bStartInVR" ini="Game" section="/Script/EngineSettings.GeneralProjectSettings" property="bStartInVR" default="false"/>
 		
@@ -32,18 +36,38 @@
 				<log text="OpenXR_APL Warning: bPackageForMetaQuest is true but arch is not arm64-v8a.  Disabling bPackageForMetaQuest"/>
 				<setBool result="bPackageForMetaQuest" value="false"/>
 			</false>
-		</if>	
+		</if>
+
+		<!-- Compute after architecture gating so non-arm64 APKs do not receive Quest OpenXR broker queries -->
+		<setBoolOr result="bNeedOpenXRBrokerQueries" arg1="$B(bPackageForMetaQuest)" arg2="$B(bPackageForOpenXRImmersive)"/>
 	</init>
 
 	
 	<!-- optional updates applied to AndroidManifest.xml -->
 	<androidManifestUpdates>
+		<if condition="bNeedOpenXRBrokerQueries">
+			<true>
+				<log text="OpenXR_APL androidManifestUpdates for Android 11+ OpenXR runtime broker visibility"/>
+				<!-- Required by Khronos Android OpenXR loader on Horizon OS (v62+) and Android XR -->
+				<addPermission android:name="org.khronos.openxr.permission.OPENXR"/>
+				<addPermission android:name="org.khronos.openxr.permission.OPENXR_SYSTEM"/>
+				<addElements tag="manifest">
+					<queries>
+						<provider android:authorities="org.khronos.openxr.runtime_broker;org.khronos.openxr.system_runtime_broker" />
+						<intent>
+							<action android:name="org.khronos.openxr.OpenXRRuntimeService" />
+						</intent>
+						<intent>
+							<action android:name="org.khronos.openxr.OpenXRApiLayerService" />
+						</intent>
+					</queries>
+				</addElements>
+			</true>
+		</if>
+
 		<if condition="bPackageForOpenXRImmersive">
 			<true>
 				<log text="OpenXR_APL androidManifestUpdates for bPackageForOpenXRImmersive"/>
-
-				<!-- Required by Android XR for system-level OpenXR access -->
-				<addPermission android:name="org.khronos.openxr.permission.OPENXR_SYSTEM"/>
 
 				<!-- Detect existence of intent-filter in GameActivity -->
 				<setString result="targetActivityName" value="com.epicgames.unreal.GameActivity"/>

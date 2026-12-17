@@ -1,0 +1,34 @@
+{
+	"FileVersion": 3,
+	"Version": 1,
+	"VersionName": "1.0",
+	"FriendlyName": "OpenXR Meta Quest",
+	"Description": "Native OpenXR extension support for Meta Quest 3 / Quest 3S / Horizon OS: display refresh rate, CPU/GPU performance levels, thermal query, color space, Touch Plus controller profile, Passthrough (XR_FB_passthrough), Environment Depth (XR_META_environment_depth), and adaptive dynamic resolution / foveation / SpaceWarp controls.",
+	"Category": "Virtual Reality",
+	"CreatedBy": "call-me-sensei-app",
+	"CreatedByURL": "https://github.com/call-me-sensei-app/unreal-engine",
+	"DocsURL": "",
+	"MarketplaceURL": "",
+	"SupportURL": "",
+	"EnabledByDefault": false,
+	"CanContainContent": false,
+	"IsBetaVersion": false,
+	"Installed": false,
+	"Modules": [
+		{
+			"Name": "OpenXRMetaQuest",
+			"Type": "Runtime",
+			"LoadingPhase": "PostConfigInit"
+		}
+	],
+	"Plugins": [
+		{
+			"Name": "XRBase",
+			"Enabled": true
+		},
+		{
+			"Name": "OpenXR",
+			"Enabled": true
+		}
+	]
+}

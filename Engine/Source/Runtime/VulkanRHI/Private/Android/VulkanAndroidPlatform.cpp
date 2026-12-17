@@ -139,6 +139,12 @@ static TAutoConsoleVariable<int32> CVarAndroidVulkanAllowNullPixelShader(
 	TEXT("Allow null pixel shaders on depth-only passes on modern Adreno 6xx+, Mali Valhall+, and Xclipse Android GPUs for 2x depth-only raster rate."),
 	ECVF_ReadOnly);
 
+static TAutoConsoleVariable<int32> CVarAndroidVulkanAllowNullPixelShaderOnES31(
+	TEXT("r.Vulkan.Android.AllowNullPixelShaderOnES31"),
+	0,
+	TEXT("Opt-in: allow null pixel shaders on depth-only passes for Mobile Vulkan ES3.1 on Adreno 6xx/7xx/8xx (e.g. Meta Quest 3 / XR2 Gen 2) for 2x shadow/depth rasterization rate."),
+	ECVF_ReadOnly);
+
 #define CHECK_VK_ENTRYPOINTS(Type,Func) if (VulkanDynamicAPI::Func == NULL) { bFoundAllEntryPoints = false; UE_LOGF(LogRHI, Warning, "Failed to find entry point for %ls", TEXT(#Func)); }
 
 
@@ -958,7 +964,10 @@ void FVulkanAndroidPlatform::SetupRequiresMergedDepthStencilLayoutWorkaround(con
 void FVulkanAndroidPlatform::SetupSupportsNullPixelShader(const FVulkanDevice& Device)
 {
 	bSupportsNullPixelShader = false;
-	if (CVarAndroidVulkanAllowNullPixelShader.GetValueOnAnyThread() == 0 || GMaxRHIFeatureLevel < ERHIFeatureLevel::SM5)
+	const bool bIsES31OptIn = (GMaxRHIFeatureLevel < ERHIFeatureLevel::SM5)
+		&& (CVarAndroidVulkanAllowNullPixelShaderOnES31.GetValueOnAnyThread() != 0);
+	if (CVarAndroidVulkanAllowNullPixelShader.GetValueOnAnyThread() == 0
+		|| (GMaxRHIFeatureLevel < ERHIFeatureLevel::SM5 && !bIsES31OptIn))
 	{
 		return;
 	}
@@ -967,7 +976,7 @@ void FVulkanAndroidPlatform::SetupSupportsNullPixelShader(const FVulkanDevice& D
 	const FString GPUFamily = FAndroidMisc::GetGPUFamily();
 	if (VendorId == EGpuVendorId::Qualcomm)
 	{
-		// Adreno 6xx/7xx/8xx handle depth-only pipelines with no fragment shader cleanly.
+		// Adreno 6xx/7xx/8xx handle depth-only pipelines with no fragment shader cleanly (both SM5 and opt-in Quest ES3.1).
 		if (GPUFamily.Contains(TEXT(" 6")) || GPUFamily.Contains(TEXT(" 7")) || GPUFamily.Contains(TEXT(" 8")))
 		{
 			bSupportsNullPixelShader = true;
@@ -979,15 +988,15 @@ void FVulkanAndroidPlatform::SetupSupportsNullPixelShader(const FVulkanDevice& D
 		// when depth-only pipelines omit a fragment stage. Keep null PS disabled on ARM Mali.
 		bSupportsNullPixelShader = false;
 	}
-	else if (VendorId == EGpuVendorId::SamsungAMD || VendorId == EGpuVendorId::Amd)
+	else if (!bIsES31OptIn && (VendorId == EGpuVendorId::SamsungAMD || VendorId == EGpuVendorId::Amd))
 	{
-		// Samsung Xclipse (RDNA-based) natively supports null fragment shaders.
+		// Samsung Xclipse (RDNA-based) natively supports null fragment shaders on SM5.
 		bSupportsNullPixelShader = true;
 	}
 
 	if (bSupportsNullPixelShader)
 	{
-		UE_LOGF(LogRHI, Display, "Enabling Vulkan null pixel shader optimization for depth-only passes (%ls).", *GPUFamily);
+		UE_LOGF(LogRHI, Display, "Enabling Vulkan null pixel shader optimization for depth-only passes (%ls, ES31OptIn=%d).", *GPUFamily, bIsES31OptIn ? 1 : 0);
 	}
 }
 

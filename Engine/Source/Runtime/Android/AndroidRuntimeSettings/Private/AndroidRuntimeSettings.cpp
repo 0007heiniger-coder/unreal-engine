@@ -214,6 +214,59 @@ void UAndroidRuntimeSettings::PostEditChangeProperty(struct FPropertyChangedEven
 	if (PropertyChangedEvent.Property != nullptr 
 		&& (PropertyChangedEvent.Property->GetName().StartsWith(TEXT("bPackageForMetaQuest")) || PropertyChangedEvent.Property->GetName().StartsWith(TEXT("bPackageForOpenXRImmersive"))))
 	{
+		if (PropertyChangedEvent.Property->GetFName() == GET_MEMBER_NAME_CHECKED(UAndroidRuntimeSettings, bPackageForMetaQuest) && bPackageForMetaQuest)
+		{
+			bool bGraphicsBackendChanged = false;
+			if (!bBuildForArm64)
+			{
+				bBuildForArm64 = true;
+				UpdateSinglePropertyInConfigFile(GetClass()->FindPropertyByName(GET_MEMBER_NAME_CHECKED(UAndroidRuntimeSettings, bBuildForArm64)), GetDefaultConfigFilename());
+			}
+			if (bBuildForX8664)
+			{
+				bBuildForX8664 = false;
+				UpdateSinglePropertyInConfigFile(GetClass()->FindPropertyByName(GET_MEMBER_NAME_CHECKED(UAndroidRuntimeSettings, bBuildForX8664)), GetDefaultConfigFilename());
+			}
+			if (!bSupportsVulkan)
+			{
+				bSupportsVulkan = true;
+				UpdateSinglePropertyInConfigFile(GetClass()->FindPropertyByName(GET_MEMBER_NAME_CHECKED(UAndroidRuntimeSettings, bSupportsVulkan)), GetDefaultConfigFilename());
+				bGraphicsBackendChanged = true;
+			}
+			if (bBuildForES31)
+			{
+				bBuildForES31 = false;
+				UpdateSinglePropertyInConfigFile(GetClass()->FindPropertyByName(GET_MEMBER_NAME_CHECKED(UAndroidRuntimeSettings, bBuildForES31)), GetDefaultConfigFilename());
+				bGraphicsBackendChanged = true;
+			}
+			if (bSupportsVulkanSM5)
+			{
+				bSupportsVulkanSM5 = false;
+				UpdateSinglePropertyInConfigFile(GetClass()->FindPropertyByName(GET_MEMBER_NAME_CHECKED(UAndroidRuntimeSettings, bSupportsVulkanSM5)), GetDefaultConfigFilename());
+				bGraphicsBackendChanged = true;
+			}
+			if (TargetSDKVersion > 34)
+			{
+				TargetSDKVersion = 34;
+				UpdateSinglePropertyInConfigFile(GetClass()->FindPropertyByName(GET_MEMBER_NAME_CHECKED(UAndroidRuntimeSettings, TargetSDKVersion)), GetDefaultConfigFilename());
+				UE_LOGF(LogAndroidRuntimeSettings, Warning, "Enabled Package for Meta Quest devices. TargetSDKVersion has been set to 34 (Horizon OS / Android 14).");
+			}
+			if (MinSDKVersion < 29)
+			{
+				MinSDKVersion = 29;
+				UpdateSinglePropertyInConfigFile(GetClass()->FindPropertyByName(GET_MEMBER_NAME_CHECKED(UAndroidRuntimeSettings, MinSDKVersion)), GetDefaultConfigFilename());
+			}
+			if (InstallLocation == EAndroidInstallLocation::InternalOnly)
+			{
+				InstallLocation = EAndroidInstallLocation::Auto;
+				UpdateSinglePropertyInConfigFile(GetClass()->FindPropertyByName(GET_MEMBER_NAME_CHECKED(UAndroidRuntimeSettings, InstallLocation)), GetDefaultConfigFilename());
+			}
+			if (bGraphicsBackendChanged)
+			{
+				InvalidateAllAndroidPlatforms();
+			}
+			OnPropertyChanged.Broadcast(PropertyChangedEvent);
+		}
 		HandleXRSupport();
 	}
 

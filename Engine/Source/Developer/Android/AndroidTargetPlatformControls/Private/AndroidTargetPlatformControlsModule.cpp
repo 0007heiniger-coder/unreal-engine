@@ -60,11 +60,17 @@ protected:
 
 				// these are used in NotifyMultiSelectedFormatsChanged, so track in another array
 				MultiPlatforms.Add(new FAndroid_MultiTargetPlatformControls(bIsClient, OutMulti));
+
+				if (OutXR != nullptr)
+				{
+					XRPlatforms.Add(new FAndroid_OpenXRTargetPlatformControls(bIsClient, OutXR));
+				}
 			}
 
-			// join the single and the multi into one
+			// join the single, multi, and XR platforms
 			TargetPlatforms.Append(SinglePlatforms);
 			TargetPlatforms.Append(MultiPlatforms);
+			TargetPlatforms.Append(XRPlatforms);
 
 			// set up the multi platforms now that we have all the other platforms ready to go
 			NotifyMultiSelectedFormatsChanged();
@@ -84,6 +90,7 @@ private:
 	/** Holds the specific types of target platforms for NotifyMultiSelectedFormatsChanged */
 	TArray<FAndroidTargetPlatformControls*> SinglePlatforms;
 	TArray<FAndroid_MultiTargetPlatformControls*> MultiPlatforms;
+	TArray<FAndroidTargetPlatformControls*> XRPlatforms;
 };
 
 

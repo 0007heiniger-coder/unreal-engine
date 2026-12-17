@@ -143,6 +143,9 @@ FOpenXRAssetManager::FOpenXRAssetManager(XrInstance Instance, FOpenXRHMD* InHMD)
 	: OpenXRHMD(InHMD)
 	, Quest1(TEXT("Oculus Quest"))
 	, Quest2(TEXT("Oculus Quest2"))
+	, QuestPro(TEXT("Meta Quest Pro"))
+	, Quest3(TEXT("Meta Quest 3"))
+	, Quest3S(TEXT("Meta Quest 3S"))
 {
 	IModularFeatures::Get().RegisterModularFeature(IXRSystemAssets::GetModularFeatureName(), this);
 
@@ -281,7 +284,7 @@ UPrimitiveComponent* FOpenXRAssetManager::CreateBuiltInRenderComponentInternal(c
 		{
 			DeviceMeshPtr = Quest1Meshes.Find(DevicePath);
 		}
-		else if (System == Quest2)
+		else if (System == Quest2 || System == QuestPro || System == Quest3 || System == Quest3S)
 		{
 			DeviceMeshPtr = Quest2Meshes.Find(DevicePath);
 		}
