@@ -57,6 +57,7 @@ public:
 		Owner, // FMetalBuffer owns releasing memory
 		BufferAllocator, // Owned by allocator
 		Temporary, // Temporary buffer that does not need a release
+		TransientHeap, // Placed inside an FMetalTransientHeap; release handle without purgeable state or device buffer stats
 	};	
 	
 	FMetalBuffer(MTL::Buffer* Handle, FreePolicy Allocation);
@@ -376,6 +377,7 @@ class FMetalRHIBuffer final : public FRHIBuffer, public FMetalViewableResource
 {
 public:
 	FMetalRHIBuffer(FRHICommandListBase& RHICmdList, FMetalDevice& MetalDevice, const FRHIBufferCreateDesc& CreateDesc, FResourceArrayUploadInterface* InResourceArray);
+	FMetalRHIBuffer(FMetalDevice& MetalDevice, const FRHIBufferCreateDesc& CreateDesc, FMetalBufferPtr InTransientBuffer);
 	virtual ~FMetalRHIBuffer();
 	
 	bool RequiresTransferBuffer();

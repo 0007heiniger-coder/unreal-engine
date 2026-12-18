@@ -1093,6 +1093,7 @@ FMetalDynamicRHI::FMetalDynamicRHI(ERHIFeatureLevel::Type RequestedFeatureLevel)
 		if(GRHISupportsAtomicUInt64)
 		{
 			AddTypedUAVSupport(PF_FloatR11G11B10);
+			AddTypedUAVSupport(PF_FloatRGB);
 		}
 		// Fall through
 

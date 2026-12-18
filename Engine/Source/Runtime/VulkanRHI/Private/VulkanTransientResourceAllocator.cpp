@@ -3,6 +3,7 @@
 
 #include "VulkanTransientResourceAllocator.h"
 
+#include "Hash/CityHash.h"
 #include "VulkanRHIPrivate.h"
 #include "VulkanCommandWrappers.h"
 #include "VulkanDevice.h"
@@ -52,6 +53,30 @@ FVulkanTransientHeap::FVulkanTransientHeap(const FInitializer& Initializer, FVul
 	: FRHITransientHeap(Initializer)
 	, Device(InDevice)
 {
+	const bool bAllowsBuffers = EnumHasAnyFlags(Initializer.Flags, ERHITransientHeapFlags::AllowBuffers);
+	if (!bAllowsBuffers)
+	{
+		// Texture-only transient heap: allocate raw DEVICE_LOCAL memory with no VkBuffer, no CPU mapping,
+		// no buffer-device-address reservation, and zero VkBuffer/VkImage UBWC/AFBC aliasing hazards.
+		const bool bImageAllocated = InDevice.GetMemoryManager().AllocateTransientHeapImageMemory(
+			InternalAllocation,
+			Initializer.Size,
+			InOptimalImageMemoryTypeBits,
+			Initializer.Alignment,
+			TEXT("VulkanTransientTextureHeap"));
+
+		if (bImageAllocated)
+		{
+			if (VulkanRHI::FVulkanSubresourceAllocator* SubAlloc = InternalAllocation.GetSubresourceAllocator(&Device))
+			{
+				MemoryTypeIndex = SubAlloc->GetMemoryTypeIndex();
+				UE_LOGF(LogVulkanRHI, Display, "Created VulkanTransientTextureHeap (%llu MB, MemType=%u, ImageTypeBits=0x%x)",
+					(uint64)(Initializer.Size / (1024 * 1024)), MemoryTypeIndex, InOptimalImageMemoryTypeBits);
+			}
+			return;
+		}
+	}
+
 	EBufferUsageFlags UEBufferUsageFlags = BUF_UniformBuffer | BUF_VertexBuffer | BUF_IndexBuffer | BUF_DrawIndirect
 		| BUF_UnorderedAccess | BUF_StructuredBuffer | BUF_ShaderResource | BUF_KeepCPUAccessible;
 
@@ -112,8 +137,11 @@ FVulkanTransientHeap::FVulkanTransientHeap(const FInitializer& Initializer, FVul
 FVulkanTransientHeap::~FVulkanTransientHeap()
 {
 	Device.GetMemoryManager().FreeVulkanAllocation(InternalAllocation);
-	Device.GetDeferredDeletionQueue().EnqueueResource(FVulkanDeferredDeletionQueue::EType::Buffer, VulkanBuffer);
-	VulkanBuffer = VK_NULL_HANDLE;
+	if (VulkanBuffer != VK_NULL_HANDLE)
+	{
+		Device.GetDeferredDeletionQueue().EnqueueResource(FVulkanDeferredDeletionQueue::EType::Buffer, VulkanBuffer);
+		VulkanBuffer = VK_NULL_HANDLE;
+	}
 	HandleID = 0;
 }
 
@@ -143,15 +171,19 @@ FVulkanTransientHeapCache* FVulkanTransientHeapCache::Create(FVulkanDevice& InDe
 	FRHITransientHeapCache::FInitializer Initializer = FRHITransientHeapCache::FInitializer::CreateDefault();
 
 #if PLATFORM_ANDROID
-	// Use 32 MB incremental transient heaps on Android (matches Metal mobile) to avoid 128 MB RSS commit spikes.
-	Initializer.MinimumHeapSize = FMath::Min<uint64>(Initializer.MinimumHeapSize, 32ull * 1024ull * 1024ull);
-#endif
-
+	// Use 16 MB incremental transient heaps on Android with aggressive 4-frame GC latency, and isolate
+	// texture-only heaps from buffer-only heaps so mobile GPUs avoid VkBuffer/VkImage UBWC/AFBC aliasing.
+	Initializer.MinimumHeapSize = FMath::Min<uint64>(Initializer.MinimumHeapSize, 16ull * 1024ull * 1024ull);
+	Initializer.GarbageCollectLatency = FMath::Min<uint32>(Initializer.GarbageCollectLatency, 4u);
+	Initializer.HeapAlignment = FMath::Max((uint32)InDevice.GetLimits().bufferImageGranularity, 256u);
+	Initializer.bSupportsAllHeapFlags = false;
+#else
 	// Respect a minimum alignment
 	Initializer.HeapAlignment = FMath::Max((uint32)InDevice.GetLimits().bufferImageGranularity, 256u);
 
 	// Mix resource types onto the same heap.
 	Initializer.bSupportsAllHeapFlags = true;
+#endif
 
 	const uint32 OptimalImageTypeBits = InDevice.HasUnifiedMemory() ? ProbeOptimalImageMemoryTypeBits(InDevice) : 0u;
 	return new FVulkanTransientHeapCache(Initializer, InDevice, OptimalImageTypeBits);
@@ -166,7 +198,15 @@ FVulkanTransientHeapCache::FVulkanTransientHeapCache(const FInitializer& Initial
 
 FRHITransientHeap* FVulkanTransientHeapCache::CreateHeap(const FRHITransientHeap::FInitializer& HeapInitializer)
 {
-	return new FVulkanTransientHeap(HeapInitializer, Device, OptimalImageMemoryTypeBits);
+	FRHITransientHeap::FInitializer AdjustedInit = HeapInitializer;
+	// Keep all texture types (render targets + UAV/sampled textures) unified in texture-only heaps
+	// when buffers are isolated into separate heaps, preventing extra heap fragmentation.
+	if (!EnumHasAnyFlags(AdjustedInit.Flags, ERHITransientHeapFlags::AllowBuffers)
+		&& EnumHasAnyFlags(AdjustedInit.Flags, ERHITransientHeapFlags::AllowTextures | ERHITransientHeapFlags::AllowRenderTargets))
+	{
+		AdjustedInit.Flags |= (ERHITransientHeapFlags::AllowTextures | ERHITransientHeapFlags::AllowRenderTargets);
+	}
+	return new FVulkanTransientHeap(AdjustedInit, Device, OptimalImageMemoryTypeBits);
 }
 
 
@@ -178,9 +218,47 @@ FVulkanTransientResourceAllocator::FVulkanTransientResourceAllocator(FVulkanTran
 
 FRHITransientTexture* FVulkanTransientResourceAllocator::CreateTexture(const FRHITextureCreateInfo& InCreateInfo, const TCHAR* InDebugName, const FRHITransientAllocationFences& Fences)
 {
-	FDynamicRHI::FRHICalcTextureSizeResult MemReq = FVulkanDynamicRHI::Get().CalcTransientTexturePlatformSize(InCreateInfo);
+	FTransientTextureSizeKey SizeKey;
+	SizeKey.Dimension = InCreateInfo.Dimension;
+	SizeKey.Format = InCreateInfo.Format;
+	SizeKey.UAVFormat = InCreateInfo.UAVFormat;
+	SizeKey.Extent = InCreateInfo.Extent;
+	SizeKey.Depth = InCreateInfo.Depth;
+	SizeKey.ArraySize = InCreateInfo.ArraySize;
+	SizeKey.NumMips = InCreateInfo.NumMips;
+	SizeKey.NumSamples = InCreateInfo.NumSamples;
+	SizeKey.Flags = InCreateInfo.Flags;
+	SizeKey.ExtData = InCreateInfo.ExtData;
+	SizeKey.AliasableFormats = InCreateInfo.AliasableFormats;
+
+	FDynamicRHI::FRHICalcTextureSizeResult MemReq;
+	bool bFoundCached = false;
+	{
+		FScopeLock Lock(&CachedTextureSizeReqsCS);
+		if (const FDynamicRHI::FRHICalcTextureSizeResult* Cached = CachedTextureSizeReqs.Find(SizeKey))
+		{
+			MemReq = *Cached;
+			bFoundCached = true;
+		}
+	}
+	if (!bFoundCached)
+	{
+		MemReq = FVulkanDynamicRHI::Get().CalcTransientTexturePlatformSize(InCreateInfo);
+		FScopeLock Lock(&CachedTextureSizeReqsCS);
+		if (CachedTextureSizeReqs.Num() >= 512)
+		{
+			CachedTextureSizeReqs.Reset();
+		}
+		CachedTextureSizeReqs.Add(MoveTemp(SizeKey), MemReq);
+	}
+
+#if PLATFORM_ANDROID
+	// Texture-only heaps on Android never mix linear buffers and optimal images, so bufferImageGranularity inflation is unnecessary.
+	const uint32 Granularity = 1u;
+#else
 	const uint32 Granularity = FMath::Max((uint32)Device.GetLimits().bufferImageGranularity, 1u);
-	const uint32 Alignment = FMath::Max(MemReq.Align, Granularity);
+#endif
+	const uint32 Alignment = FMath::Max<uint32>(FMath::Max<uint32>(MemReq.Align, Granularity), 1u);
 	const uint64 Size = Align(MemReq.Size, (uint64)Granularity);
 
 	return CreateTextureInternal(InCreateInfo, InDebugName, Fences, Size, Alignment,
@@ -203,7 +281,12 @@ FRHITransientBuffer* FVulkanTransientResourceAllocator::CreateBuffer(const FRHIB
 	checkf(!EnumHasAnyFlags(CreateDesc.Usage, BUF_Volatile), TEXT("The volatile flag is not supported for transient resources."));
 
 	const bool bZeroSize = (CreateDesc.Size == 0);
+#if PLATFORM_ANDROID
+	// Buffer-only heaps on Android never mix linear buffers and optimal images, so bufferImageGranularity inflation is unnecessary.
+	const uint32 Granularity = 1u;
+#else
 	const uint32 Granularity = FMath::Max((uint32)Device.GetLimits().bufferImageGranularity, 1u);
+#endif
 	const uint32 Alignment = FMath::Max(VulkanRHI::FMemoryManager::CalculateBufferAlignment(Device, CreateDesc.Usage, bZeroSize), Granularity);
 	uint64 Size = Align(CreateDesc.Size, (uint64)Alignment);
 

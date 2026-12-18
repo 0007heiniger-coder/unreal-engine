@@ -335,6 +335,9 @@ void FMetalStateCache::Reset()
 
 void FMetalStateCache::ResetBindings()
 {
+#if METAL_USE_METAL_SHADER_CONVERTER
+	ResetEncoderResidencyCache();
+#endif
 	if(GIsMetalInitialized)
 	{
 #if PLATFORM_SUPPORTS_BINDLESS_RENDERING
@@ -1946,9 +1949,25 @@ FMetalBufferPtr FMetalStateCache::IRSideUploadToBuffer(void const* Content, uint
 	return Buffer;
 }
 
+void FMetalStateCache::ResetEncoderResidencyCache()
+{
+	ResidencyEncoderSerial = 0;
+	for (uint32 Stage = 0; Stage < EMetalShaderStages::Num; ++Stage)
+	{
+		ResidentHeapsByStage[Stage].Reset();
+	}
+}
+
 template<EMetalShaderStages Frequency, MTL::FunctionType FunctionType>
 void FMetalStateCache::FlushUsedResources(FMetalCommandEncoder* Encoder)
 {
+	const uint64 CurEncoderSerial = Encoder->GetEncoderSerial();
+	if (ResidencyEncoderSerial != CurEncoderSerial || CurEncoderSerial == 0)
+	{
+		ResetEncoderResidencyCache();
+		ResidencyEncoderSerial = CurEncoderSerial;
+	}
+
 	MTL::RenderStages RenderStage = (MTL::RenderStages)0;
 	switch (FunctionType)
 	{
@@ -1972,21 +1991,51 @@ void FMetalStateCache::FlushUsedResources(FMetalCommandEncoder* Encoder)
 
 	if (!HeapsUsedByStage[Frequency].IsEmpty())
 	{
-		Encoder->UseHeaps(HeapsUsedByStage[Frequency].Array(), FunctionType);
+		ScratchHeapsToFlush.Reset();
+		TSet<MTL::Heap*>& ResidentHeaps = ResidentHeapsByStage[Frequency];
+		for (MTL::Heap* Heap : HeapsUsedByStage[Frequency])
+		{
+			bool bAlreadyResident = false;
+			ResidentHeaps.Add(Heap, &bAlreadyResident);
+			if (!bAlreadyResident)
+			{
+				ScratchHeapsToFlush.Add(Heap);
+			}
+		}
+		if (!ScratchHeapsToFlush.IsEmpty())
+		{
+			Encoder->UseHeaps(ScratchHeapsToFlush, FunctionType);
+		}
+		HeapsUsedByStage[Frequency].Reset();
 	}
 
+	// NOTE: Do NOT skip Encoder->UseResources() across dispatches/draws in the same encoder:
+	// Metal bindless relies on per-dispatch useResource(Read/Write) calls for HazardTrackingModeTracked
+	// synchronization across consecutive compute dispatches (e.g. Lumen GDF / Surface Cache / Radiosity).
+	// Reuse ScratchResourcesToFlush to eliminate per-draw TSet::Array() heap allocations.
 	if (!ROResourcesByStage[Frequency].IsEmpty())
 	{
-		Encoder->UseResources(ROResourcesByStage[Frequency].Array(), MTL::ResourceUsageRead, RenderStage);
+		ScratchResourcesToFlush.Reset();
+		ScratchResourcesToFlush.Reserve(ROResourcesByStage[Frequency].Num());
+		for (MTL::Resource* Resource : ROResourcesByStage[Frequency])
+		{
+			ScratchResourcesToFlush.Add(Resource);
+		}
+		Encoder->UseResources(ScratchResourcesToFlush, MTL::ResourceUsageRead, RenderStage);
+		ROResourcesByStage[Frequency].Reset();
 	}
 		
 	if (!RWResourcesByStage[Frequency].IsEmpty())
 	{
-		Encoder->UseResources(RWResourcesByStage[Frequency].Array(), MTL::ResourceUsage(MTL::ResourceUsageRead | MTL::ResourceUsageWrite), RenderStage);
+		ScratchResourcesToFlush.Reset();
+		ScratchResourcesToFlush.Reserve(RWResourcesByStage[Frequency].Num());
+		for (MTL::Resource* Resource : RWResourcesByStage[Frequency])
+		{
+			ScratchResourcesToFlush.Add(Resource);
+		}
+		Encoder->UseResources(ScratchResourcesToFlush, MTL::ResourceUsage(MTL::ResourceUsageRead | MTL::ResourceUsageWrite), RenderStage);
+		RWResourcesByStage[Frequency].Reset();
 	}
-	HeapsUsedByStage[Frequency].Reset();
-	ROResourcesByStage[Frequency].Reset();
-	RWResourcesByStage[Frequency].Reset();
 }
 
 template<class ShaderType, EMetalShaderStages Frequency, MTL::FunctionType FunctionType>

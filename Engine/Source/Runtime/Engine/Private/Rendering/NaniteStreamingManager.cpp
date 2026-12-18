@@ -598,8 +598,10 @@ void FStreamingManager::InitRHI(FRHICommandListBase& RHICmdList)
 	MaxPendingPages = GNaniteStreamingMaxPendingPages;
 	MaxPageInstallsPerUpdate = (uint32)FMath::Min(GNaniteStreamingMaxPageInstallsPerFrame, GNaniteStreamingMaxPendingPages);
 
-	PendingPageStagingMemory.SetNumUninitialized(MaxPendingPages * NANITE_ESTIMATED_MAX_PAGE_DISK_SIZE);
-	PendingPageStagingAllocator = MakePimpl<FRingBufferAllocator>(PendingPageStagingMemory.Num());
+	// Lazily allocate PendingPageStagingMemory on first streaming disk read so projects without streaming
+	// Nanite pages (or that fit in root pages) do not commit 6-24 MB of idle CPU staging memory at boot.
+	PendingPageStagingMemory.Empty();
+	PendingPageStagingAllocator.Reset();
 
 	ClusterScatterUpdates = MakePimpl<FOrderedScatterUpdater>(MaxPageInstallsPerUpdate * 128);
 	HierarchyScatterUpdates = MakePimpl<FOrderedScatterUpdater>(MaxPageInstallsPerUpdate * 64);
@@ -679,7 +681,10 @@ void FStreamingManager::ResetStreamingStateCPU()
 
 	// TODO: Need to do anything about ModifiedResources / InstalledPages / UninstalledPages here?
 
-	PendingPageStagingAllocator->Reset();
+	if (PendingPageStagingAllocator)
+	{
+		PendingPageStagingAllocator->Reset();
+	}
 }
 
 void FStreamingManager::UpdatePageConfiguration()
@@ -4051,6 +4056,12 @@ void FStreamingManager::AsyncUpdate()
 					else
 #endif
 					{
+						if (PendingPageStagingMemory.IsEmpty())
+						{
+							PendingPageStagingMemory.SetNumUninitialized(MaxPendingPages * NANITE_ESTIMATED_MAX_PAGE_DISK_SIZE);
+							PendingPageStagingAllocator = MakePimpl<FRingBufferAllocator>(PendingPageStagingMemory.Num());
+						}
+
 						uint32 AllocatedOffset;
 						if (!PendingPageStagingAllocator->TryAllocate(PageStreamingState.BulkSize, AllocatedOffset))
 						{

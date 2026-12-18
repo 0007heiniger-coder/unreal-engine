@@ -195,7 +195,7 @@ static VkPipelineStageFlags GetVkStageFlagsForLayout(VkImageLayout Layout)
 //
 // Get the Vulkan stage flags, access flags and image layout (if relevant) corresponding to an ERHIAccess value from the public API.
 //
-static void GetVkStageAndAccessFlags(ERHIAccess RHIAccess, FRHITransitionInfo::EType ResourceType, uint32 UsageFlags, bool bIsDepthStencil, bool bSupportsReadOnlyOptimal, VkPipelineStageFlags& StageFlags, VkAccessFlags& AccessFlags, VkImageLayout& Layout, bool bIsSourceState)
+static void GetVkStageAndAccessFlags(ERHIAccess RHIAccess, FRHITransitionInfo::EType ResourceType, uint32 UsageFlags, bool bIsDepthStencil, bool bSupportsReadOnlyOptimal, VkPipelineStageFlags& StageFlags, VkAccessFlags& AccessFlags, VkImageLayout& Layout, bool bIsSourceState, bool bStrictDiscardBarrier = true)
 {
 	// From Vulkan's point of view, when performing a multisample resolve via a render pass attachment, resolve targets are the same as render targets .
 	// The caller signals this situation by setting both the RTV and ResolveDst flags, and we simply remove ResolveDst in that case,
@@ -226,16 +226,25 @@ static void GetVkStageAndAccessFlags(ERHIAccess RHIAccess, FRHITransitionInfo::E
 		case ERHIAccess::Discard:
 			if (bIsSourceState)
 			{
-				// Preserves full aliasing memory visibility for prior reads and writes across transient reuse.
+				// Always preserve full source visibility across Discard transitions so prior frame/transient
+				// memory reuse on Adreno, Mali, and Xclipse completes before UNDEFINED layout transitions.
 				StageFlags = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
 				AccessFlags = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
 				Layout = VK_IMAGE_LAYOUT_UNDEFINED;
 			}
 			else
 			{
-				// Preserve full barrier visibility across layout transition on Discard dst (required for Mali CSF async command streams).
-				StageFlags = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-				AccessFlags = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+				if (bStrictDiscardBarrier)
+				{
+					// Preserve full barrier visibility across layout transition on Discard dst (required for Mali CSF async command streams).
+					StageFlags = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
+					AccessFlags = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+				}
+				else
+				{
+					StageFlags = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+					AccessFlags = 0;
+				}
 				Layout = SRVLayout;
 			}
 			return;
@@ -538,19 +547,19 @@ VkImageLayout FVulkanPipelineBarrier::GetDepthOrStencilLayout(ERHIAccess Access)
 	return Layout;
 }
 
-static void GetDepthOrStencilStageAndAccessFlags(ERHIAccess Access, VkPipelineStageFlags& StageFlags, VkAccessFlags& AccessFlags, bool bIsSourceState)
+static void GetDepthOrStencilStageAndAccessFlags(ERHIAccess Access, VkPipelineStageFlags& StageFlags, VkAccessFlags& AccessFlags, bool bIsSourceState, bool bStrictDiscardBarrier = true)
 {
 	if (Access == ERHIAccess::Discard)
 	{
-		if (bIsSourceState)
+		if (bIsSourceState || bStrictDiscardBarrier)
 		{
 			StageFlags = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
 			AccessFlags = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
 		}
 		else
 		{
-			StageFlags = VK_PIPELINE_STAGE_ALL_COMMANDS_BIT;
-			AccessFlags = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT;
+			StageFlags = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+			AccessFlags = 0;
 		}
 		return;
 	}
@@ -679,6 +688,7 @@ void FVulkanDynamicRHI::RHICreateTransition(FRHITransition* Transition, const FR
 	Data->TransitionInfos = CreateInfo.TransitionInfos;
 	Data->SrcPipelines = SrcPipelines;
 	Data->DstPipelines = DstPipelines;
+	Data->bHasAliasingInfo = !CreateInfo.AliasingInfos.IsEmpty();
 
 	// If queue ownership transfers are necessary, always use fences on cross queue to ensure they are submitted in order
 	if ((SrcPipelines != DstPipelines) && (Device->NeedsQueueFamilyOwnershipTransfers() || !EnumHasAnyFlags(CreateInfo.Flags, ERHITransitionCreateFlags::NoFence)))
@@ -877,22 +887,23 @@ void ConvertTransitionToBarriers(FVulkanCommandListContext& Context, const FVulk
 		VkImageLayout SrcLayout, DstLayout;
 
 		const bool bIsDepthStencil = Texture && Texture->IsDepthOrStencilAspect();
+		const bool bStrictDiscardBarrier = Data.bHasAliasingInfo || (Context.Device.GetVendorId() == EGpuVendorId::Arm);
 
 		if (bIsDepthStencil)
 		{
 			// if we use separate transitions, then just feed them in as they are
 			SrcLayout = FVulkanPipelineBarrier::GetDepthOrStencilLayout(ResourceState.AccessBefore);
 			DstLayout = FVulkanPipelineBarrier::GetDepthOrStencilLayout(ResourceState.AccessAfter);
-			GetDepthOrStencilStageAndAccessFlags(ResourceState.AccessBefore, SrcStageMask, SrcAccessFlags, true);
-			GetDepthOrStencilStageAndAccessFlags(ResourceState.AccessAfter, DstStageMask, DstAccessFlags, false);
+			GetDepthOrStencilStageAndAccessFlags(ResourceState.AccessBefore, SrcStageMask, SrcAccessFlags, true, bStrictDiscardBarrier);
+			GetDepthOrStencilStageAndAccessFlags(ResourceState.AccessAfter, DstStageMask, DstAccessFlags, false, bStrictDiscardBarrier);
 		}
 		else
 		{
 			
 			const bool bSupportsReadOnlyOptimal = (Texture == nullptr) || Texture->SupportsSampling();
 
-			GetVkStageAndAccessFlags(ResourceState.AccessBefore, UnderlyingType, UsageFlags, bIsDepthStencil, bSupportsReadOnlyOptimal, SrcStageMask, SrcAccessFlags, SrcLayout, true);
-			GetVkStageAndAccessFlags(ResourceState.AccessAfter, UnderlyingType, UsageFlags, bIsDepthStencil, bSupportsReadOnlyOptimal, DstStageMask, DstAccessFlags, DstLayout, false);
+			GetVkStageAndAccessFlags(ResourceState.AccessBefore, UnderlyingType, UsageFlags, bIsDepthStencil, bSupportsReadOnlyOptimal, SrcStageMask, SrcAccessFlags, SrcLayout, true, bStrictDiscardBarrier);
+			GetVkStageAndAccessFlags(ResourceState.AccessAfter, UnderlyingType, UsageFlags, bIsDepthStencil, bSupportsReadOnlyOptimal, DstStageMask, DstAccessFlags, DstLayout, false, bStrictDiscardBarrier);
 
 			// Keep this hack around until we know we can always be running with UseDedicatedNonPixelAccess
 			if (!GRHIGlobals.SupportsDedicatedSRVGraphicsNonPixelAccess)
@@ -907,63 +918,82 @@ void ConvertTransitionToBarriers(FVulkanCommandListContext& Context, const FVulk
 			}
 		}
 
-		// Mash them all together for legacy barriers, set them for each barrier in sync2
+		// If we're not transitioning across pipes and we don't need to perform layout transitions, we can express memory dependencies through a global memory barrier.
+		if ((Data.SrcPipelines == Data.DstPipelines) && (Texture == nullptr || (SrcLayout == DstLayout)) && (ReadbackTexture || GVulkanUseMemoryBarrierOpt))
+		{
+			const VkAccessFlags ReadMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT |
+				VK_ACCESS_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+				VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_MEMORY_READ_BIT;
+
+			const bool SrcAccessIsRead = ((SrcAccessFlags & (~ReadMask)) == 0);
+			const bool DstAccessIsRead = ((DstAccessFlags & (~ReadMask)) == 0);
+			// Only skip read->read barriers when no source stage is dropped (otherwise later write barriers
+			// chaining off DstStageMask would lose the execution dependency on earlier SrcStageMask reads).
+			const bool bIsNoOpReadToRead = SrcAccessIsRead && DstAccessIsRead && (SrcAccessFlags != 0) && (DstAccessFlags != 0) && ((SrcStageMask & ~DstStageMask) == 0);
+
+			if (!bIsNoOpReadToRead)
+			{
+				if constexpr (bIsLegacyBarrier)
+				{
+					OutBarriers.SrcStageMask |= SrcStageMask;
+					OutBarriers.DstStageMask |= DstStageMask;
+				}
+
+				if (OutBarriers.MemoryBarriers.Num() == 0)
+				{
+					MemoryBarrierType& NewBarrier = OutBarriers.MemoryBarriers.AddZeroed_GetRef();
+					NewBarrier.sType = bIsLegacyBarrier ? VK_STRUCTURE_TYPE_MEMORY_BARRIER : VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
+				}
+
+				// Mash everything into a single barrier
+				MemoryBarrierType& MemoryBarrier = OutBarriers.MemoryBarriers[0];
+
+				// We only need a memory barrier if the previous commands wrote to the buffer. In case of a transition from read, an execution barrier is enough.
+				if (!SrcAccessIsRead)
+				{
+					MemoryBarrier.srcAccessMask |= SrcAccessFlags;
+					MemoryBarrier.dstAccessMask |= DstAccessFlags;
+				}
+
+				if constexpr (!bIsLegacyBarrier)
+				{
+					MemoryBarrier.srcStageMask |= SrcStageMask;
+					MemoryBarrier.dstStageMask |= DstStageMask;
+				}
+			}
+
+			if constexpr (bIsLegacyBarrier)
+			{
+				if (Texture != nullptr && Texture->IsDepthOrStencilAspect())
+				{
+					const VkImageAspectFlags FullAspect = Texture->GetFullAspectMask();
+					if (Info.PlaneSlice == FRHISubresourceRange::kAllSubresources)
+					{
+						if (VKHasAnyFlags(FullAspect, VK_IMAGE_ASPECT_DEPTH_BIT))
+						{
+							Texture->AllPlanesTrackedAccess[0] = ResourceState.AccessAfter;
+						}
+						if (VKHasAnyFlags(FullAspect, VK_IMAGE_ASPECT_STENCIL_BIT))
+						{
+							Texture->AllPlanesTrackedAccess[1] = ResourceState.AccessAfter;
+						}
+					}
+					else if (Info.PlaneSlice < 2)
+					{
+						Texture->AllPlanesTrackedAccess[Info.PlaneSlice] = ResourceState.AccessAfter;
+					}
+				}
+			}
+			continue;
+		}
+
 		if constexpr (bIsLegacyBarrier)
 		{
 			OutBarriers.SrcStageMask |= SrcStageMask;
 			OutBarriers.DstStageMask |= DstStageMask;
 		}
 
-		// If we're not transitioning across pipes and we don't need to perform layout transitions, we can express memory dependencies through a global memory barrier.
-		if ((Data.SrcPipelines == Data.DstPipelines) && (Texture == nullptr || (SrcLayout == DstLayout)) && (ReadbackTexture || GVulkanUseMemoryBarrierOpt))
-		{
-			if (OutBarriers.MemoryBarriers.Num() == 0)
-			{
-				MemoryBarrierType& NewBarrier = OutBarriers.MemoryBarriers.AddZeroed_GetRef();
-				NewBarrier.sType = bIsLegacyBarrier ? VK_STRUCTURE_TYPE_MEMORY_BARRIER : VK_STRUCTURE_TYPE_MEMORY_BARRIER_2;
-			}
-
-			const VkAccessFlags ReadMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_INDEX_READ_BIT | VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT | VK_ACCESS_UNIFORM_READ_BIT |
-				VK_ACCESS_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
-				VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_MEMORY_READ_BIT;
-
-			// Mash everything into a single barrier
-			MemoryBarrierType& MemoryBarrier = OutBarriers.MemoryBarriers[0];
-
-			// We only need a memory barrier if the previous commands wrote to the buffer. In case of a transition from read, an execution barrier is enough.
-			const bool SrcAccessIsRead = ((SrcAccessFlags & (~ReadMask)) == 0);
-			if (!SrcAccessIsRead)
-			{
-				MemoryBarrier.srcAccessMask |= SrcAccessFlags;
-				MemoryBarrier.dstAccessMask |= DstAccessFlags;
-			}
-
-			if constexpr (!bIsLegacyBarrier)
-			{
-				MemoryBarrier.srcStageMask |= SrcStageMask;
-				MemoryBarrier.dstStageMask |= DstStageMask;
-			}
-			else if (Texture != nullptr && Texture->IsDepthOrStencilAspect())
-			{
-				const VkImageAspectFlags FullAspect = Texture->GetFullAspectMask();
-				if (Info.PlaneSlice == FRHISubresourceRange::kAllSubresources)
-				{
-					if (VKHasAnyFlags(FullAspect, VK_IMAGE_ASPECT_DEPTH_BIT))
-					{
-						Texture->AllPlanesTrackedAccess[0] = ResourceState.AccessAfter;
-					}
-					if (VKHasAnyFlags(FullAspect, VK_IMAGE_ASPECT_STENCIL_BIT))
-					{
-						Texture->AllPlanesTrackedAccess[1] = ResourceState.AccessAfter;
-					}
-				}
-				else if (Info.PlaneSlice < 2)
-				{
-					Texture->AllPlanesTrackedAccess[Info.PlaneSlice] = ResourceState.AccessAfter;
-				}
-			}
-		}
-		else if (Buffer != nullptr)
+		if (Buffer != nullptr)
 		{
 			BufferBarrierType& BufferBarrier = OutBarriers.BufferBarriers.AddZeroed_GetRef();
 			BufferBarrier.sType = bIsLegacyBarrier ? VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER : VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER_2;

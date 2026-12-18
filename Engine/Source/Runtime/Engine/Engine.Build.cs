@@ -192,18 +192,21 @@ public class Engine : ModuleRules
 		// Cross platform Audio Codecs: (we build here, but don't depend on them directly)
 		DynamicallyLoadedModuleNames.Add("BinkAudioDecoder");
 		DynamicallyLoadedModuleNames.Add("AdpcmAudioDecoder");
-		bool bUseLeanAndroidAudioDecoders = Target.Platform == UnrealTargetPlatform.Android
-			&& Target.GlobalDefinitions.Contains("UE_ANDROID_LEAN_AUDIO_DECODERS=1");
-		if (!bUseLeanAndroidAudioDecoders)
+		bool bIsMobilePlatform = Target.Platform == UnrealTargetPlatform.Android || Target.Platform == UnrealTargetPlatform.IOS;
+		bool bUseLeanMobileAudioDecoders = (Target.Platform == UnrealTargetPlatform.Android
+				&& Target.GlobalDefinitions.Contains("UE_ANDROID_LEAN_AUDIO_DECODERS=1"))
+			|| (bIsMobilePlatform && Target.GlobalDefinitions.Contains("UE_MOBILE_LEAN_AUDIO_DECODERS=1"));
+		if (!bUseLeanMobileAudioDecoders)
 		{
 			DynamicallyLoadedModuleNames.Add("RadAudioDecoder");
 			DynamicallyLoadedModuleNames.Add("VorbisAudioDecoder");
 			DynamicallyLoadedModuleNames.Add("OpusAudioDecoder");
 		}
 		
-		bool bUseLeanAndroidRuntime = Target.Platform == UnrealTargetPlatform.Android
-			&& Target.GlobalDefinitions.Contains("UE_ANDROID_LEAN_RUNTIME=1");
-		if (!bUseLeanAndroidRuntime)
+		bool bUseLeanMobileRuntime = (Target.Platform == UnrealTargetPlatform.Android
+				&& Target.GlobalDefinitions.Contains("UE_ANDROID_LEAN_RUNTIME=1"))
+			|| (bIsMobilePlatform && Target.GlobalDefinitions.Contains("UE_MOBILE_LEAN_RUNTIME=1"));
+		if (!bUseLeanMobileRuntime)
 		{
 			DynamicallyLoadedModuleNames.Add("EyeTracker");
 		}
@@ -289,7 +292,7 @@ public class Engine : ModuleRules
 				"StreamingPauseRendering",
 			}
 		);
-		if (!bUseLeanAndroidRuntime)
+		if (!bUseLeanMobileRuntime)
 		{
 			DynamicallyLoadedModuleNames.Add("MovieSceneCapture");
 		}
@@ -380,7 +383,7 @@ public class Engine : ModuleRules
 			}
 		}
 
-		if (!(Target.Platform == UnrealTargetPlatform.Android && Target.GlobalDefinitions.Contains("UE_ANDROID_LEAN_RUNTIME=1")))
+		if (!bUseLeanMobileRuntime)
 		{
 			DynamicallyLoadedModuleNames.AddRange(
 				new string[] {
@@ -415,7 +418,7 @@ public class Engine : ModuleRules
 
 		}
 
-		if (!bUseLeanAndroidRuntime)
+		if (!bUseLeanMobileRuntime)
 		{
 			DynamicallyLoadedModuleNames.Add("MassCore");
 			DynamicallyLoadedModuleNames.Add("MassEntity");

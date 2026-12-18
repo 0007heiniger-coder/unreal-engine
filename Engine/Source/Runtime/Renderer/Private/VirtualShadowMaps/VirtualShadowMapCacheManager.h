@@ -494,8 +494,11 @@ private:
 	TRefCountPtr<FRDGPooledBuffer> PhysicalPageMetaData;
 	uint32 MaxPhysicalPages = 0;
 	int32 DynamicMaxPhysicalPages = 0;
+	int32 DynamicInitialPhysicalPages = 0;
 	int32 RequestedMaxPhysicalPagesCap = 0;
+	uint32 LastPhysicalPagesX = 1;
 	uint32 LastDynamicPoolGrowthFrame = 0;
+	uint32 ConsecutiveLowUsageFrames = 0;
 
 	// Index the Cache entries by the light ID
 	FEntryMap CacheEntries;

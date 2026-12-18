@@ -13,7 +13,7 @@
 
 namespace
 {
-	constexpr uint32_t kAngeloSpirvOptVersion = 0x414E4702u; // angelo/main SPIRV-Tools 98d7916d (post-O safe Android Mode 2)
+	constexpr uint32_t kAngeloSpirvOptVersion = 0x414E4703u; // angelo/main SPIRV-Tools 98d7916d (post-O safe Android Mode 2 + IEEE-strict algebraic/size passes)
 
 	std::atomic<uint64_t> GOptimizedCount{0};
 	std::atomic<uint64_t> GOptFailCount{0};
@@ -127,15 +127,26 @@ extern "C"
 
 		if (Mode == 2)
 		{
-			// Safe intra-block mobile GPU passes designed to run AFTER Epic's battle-tested -O
+			// Safe intra-block mobile GPU + IEEE-strict size/algebraic passes designed to run AFTER Epic's -O
 			// (preserves Epic's RemoveDuplicates(true), EliminateDeadMembers, CFGCleanup, and avoids
 			// cross-block CFG/loop mutations that can crash mobile drivers like Adreno QGLC).
+			Optimizer.RegisterPass(spvtools::CreateStripDebugInfoPass());
+			Optimizer.RegisterPass(spvtools::CreateStripNonSemanticInfoPass());
 			Optimizer.RegisterPass(spvtools::CreateLocalImageRedundancyEliminationPass());
 			Optimizer.RegisterPassFromFlag("--late-shader");
+			Optimizer.RegisterPass(spvtools::CreateStrengthReductionPass());
+			Optimizer.RegisterPass(spvtools::CreateCombineAccessChainsPass());
+			Optimizer.RegisterPass(spvtools::CreateInsertExtractElimPass());
+			Optimizer.RegisterPass(spvtools::CreateDeadInsertElimPass());
+			Optimizer.RegisterPass(spvtools::CreateVectorDCEPass());
 			Optimizer.RegisterPass(spvtools::CreateRegisterPressureSchedulingPass());
 			Optimizer.RegisterPass(spvtools::CreateAggressiveDCEPass(bPreserveInterface != 0));
+			Optimizer.RegisterPass(spvtools::CreateEliminateDeadConstantPass());
+			Optimizer.RegisterPass(spvtools::CreateUnifyConstantPass());
 			Optimizer.RegisterPass(spvtools::CreateRemoveDuplicatesPass());
 			Optimizer.RegisterPass(spvtools::CreateCFGCleanupPass());
+			Optimizer.RegisterPass(spvtools::CreateTrimCapabilitiesPass());
+			Optimizer.RegisterPass(spvtools::CreateCompactIdsPass());
 		}
 		else if (Mode == 1)
 		{

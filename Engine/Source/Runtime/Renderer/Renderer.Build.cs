@@ -57,9 +57,11 @@ public class Renderer : ModuleRules
         PrivateIncludePathModuleNames.AddRange(new string[] { "HeadMountedDisplay" });
         DynamicallyLoadedModuleNames.AddRange(new string[] { "HeadMountedDisplay" });
 		PrivateIncludePathModuleNames.AddRange(new string[] { "EyeTracker" });
-		bool bUseLeanAndroidRuntime = Target.Platform == UnrealTargetPlatform.Android
-			&& Target.GlobalDefinitions.Contains("UE_ANDROID_LEAN_RUNTIME=1");
-		if (!bUseLeanAndroidRuntime)
+		bool bUseLeanMobileRuntime = (Target.Platform == UnrealTargetPlatform.Android
+				&& Target.GlobalDefinitions.Contains("UE_ANDROID_LEAN_RUNTIME=1"))
+			|| ((Target.Platform == UnrealTargetPlatform.Android || Target.Platform == UnrealTargetPlatform.IOS)
+				&& Target.GlobalDefinitions.Contains("UE_MOBILE_LEAN_RUNTIME=1"));
+		if (!bUseLeanMobileRuntime)
 		{
 			DynamicallyLoadedModuleNames.AddRange(new string[] { "EyeTracker" });
 		}

@@ -16,18 +16,27 @@
 
 namespace UE::CachedOSPageAllocator::Private
 {
-	// Pre-main safe atomic toggle; active by default on iOS so FMallocBinned2's up-to-64 MiB
-	// cached free OS pages are immediately marked MADV_FREE_REUSABLE for Jetsam footprint relief.
-	static int32 GAppleSiliconBinned2Reusable =
+	// Pre-main safe atomic toggle; active by default on iOS so FMallocBinned2/3's cached free OS pages
+	// are immediately marked MADV_FREE_REUSABLE for Jetsam footprint relief.
+	static std::atomic<int32> GAppleSiliconBinned2Reusable{
 #if PLATFORM_IOS
-		1;
+		1
 #else
-		0;
+		0
 #endif
-	static FAutoConsoleVariableRef CVarAppleSiliconBinned2Reusable(
+	};
+	static TAutoConsoleVariable<int32> CVarAppleSiliconBinned2Reusable(
 		TEXT("r.AppleSilicon.Binned2Reusable"),
-		GAppleSiliconBinned2Reusable,
-		TEXT("When non-zero on Apple Silicon (default 1 on iOS), marks FMallocBinned2 CachedOSPageAllocator free blocks with Darwin MADV_FREE_REUSABLE and pairs reuse with MADV_FREE_REUSE to reduce Jetsam physical footprint without munmap/page-fault churn."),
+#if PLATFORM_IOS
+		1,
+#else
+		0,
+#endif
+		TEXT("When non-zero on Apple Silicon (default 1 on iOS), marks CachedOSPageAllocator (Binned2/Binned3) free blocks with Darwin MADV_FREE_REUSABLE and pairs reuse with MADV_FREE_REUSE to reduce Jetsam physical footprint without munmap/page-fault churn."),
+		FConsoleVariableDelegate::CreateLambda([](IConsoleVariable* Var)
+		{
+			GAppleSiliconBinned2Reusable.store(Var->GetInt(), std::memory_order_relaxed);
+		}),
 		ECVF_Default);
 
 	static FORCEINLINE SIZE_T GetPageAlignedMadviseSize(void* Ptr, SIZE_T Size)
@@ -44,7 +53,7 @@ namespace UE::CachedOSPageAllocator::Private
 	static FORCEINLINE bool MarkBlockReusable(void* Ptr, SIZE_T Size)
 	{
 #if defined(MADV_FREE_REUSABLE)
-		if (__atomic_load_n(&GAppleSiliconBinned2Reusable, __ATOMIC_RELAXED) == 0)
+		if (GAppleSiliconBinned2Reusable.load(std::memory_order_relaxed) == 0)
 		{
 			return false;
 		}
@@ -82,7 +91,48 @@ namespace UE::CachedOSPageAllocator::Private
 #endif
 	}
 }
-#endif // PLATFORM_APPLE
+#elif PLATFORM_ANDROID
+#include <atomic>
+#include <errno.h>
+#include <sys/mman.h>
+
+namespace UE::CachedOSPageAllocator::Private
+{
+	static std::atomic<int32> GAndroidBinned2DontNeed{ 1 };
+	static TAutoConsoleVariable<int32> CVarAndroidBinned2DontNeed(
+		TEXT("r.Android.Binned2DontNeed"),
+		1,
+		TEXT("When non-zero on Android (default 1), marks CachedOSPageAllocator (Binned2/Binned3) free blocks with madvise(MADV_DONTNEED) to immediately release physical RSS pages back to the kernel without munmap VA churn."),
+		FConsoleVariableDelegate::CreateLambda([](IConsoleVariable* Var)
+		{
+			GAndroidBinned2DontNeed.store(Var->GetInt(), std::memory_order_relaxed);
+		}),
+		ECVF_Default);
+
+	static FORCEINLINE void DiscardBlockPagesAndroid(void* Ptr, SIZE_T Size)
+	{
+#if defined(MADV_DONTNEED)
+		if (GAndroidBinned2DontNeed.load(std::memory_order_relaxed) == 0)
+		{
+			return;
+		}
+		static const SIZE_T OSPageSize = FPlatformMemory::GetConstants().PageSize;
+		if (Ptr == nullptr || OSPageSize == 0 || (reinterpret_cast<UPTRINT>(Ptr) & (OSPageSize - 1)) != 0)
+		{
+			return;
+		}
+		const SIZE_T AlignedSize = Size & ~(OSPageSize - 1);
+		if (AlignedSize > 0)
+		{
+			madvise(Ptr, AlignedSize, MADV_DONTNEED);
+		}
+#else
+		(void)Ptr;
+		(void)Size;
+#endif
+	}
+}
+#endif // PLATFORM_APPLE / PLATFORM_ANDROID
 
 
 void* FCachedOSPageAllocator::AllocateImpl(SIZE_T Size, uint32 CachedByteLimit, FFreePageBlock* First, FFreePageBlock* Last, uint32& FreedPageBlocksNum, SIZE_T& CachedTotal, UE::FPlatformRecursiveMutex* Mutex)
@@ -212,6 +262,8 @@ void FCachedOSPageAllocator::FreeImpl(void* Ptr, SIZE_T Size, uint32 NumCacheBlo
 	First[FreedPageBlocksNum].ByteSize = Size;
 #if PLATFORM_APPLE
 	First[FreedPageBlocksNum].bMarkedReusable = UE::CachedOSPageAllocator::Private::MarkBlockReusable(Ptr, Size);
+#elif PLATFORM_ANDROID
+	UE::CachedOSPageAllocator::Private::DiscardBlockPagesAndroid(Ptr, Size);
 #endif
 
 	CachedTotal += Size;

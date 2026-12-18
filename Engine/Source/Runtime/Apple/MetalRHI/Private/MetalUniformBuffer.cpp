@@ -32,7 +32,6 @@ FMetalSuballocatedUniformBuffer::FMetalSuballocatedUniformBuffer(FMetalDevice& I
 																EUniformBufferUsage Usage, EUniformBufferValidation InValidation)
     : FRHIUniformBuffer(Layout)
     , LastFrameUpdated(0)
-    , Shadow(FMemory::Malloc(GetSize()))
 	, Device(InDevice)
 #if METAL_UNIFORM_BUFFER_VALIDATION
     , Validation(InValidation)
@@ -40,9 +39,8 @@ FMetalSuballocatedUniformBuffer::FMetalSuballocatedUniformBuffer(FMetalDevice& I
 {
 	if (Contents)
 	{
-        UE::RHICore::UpdateUniformBufferConstants(Shadow, Contents, GetLayout());
 		CopyResourceTable(Contents, ResourceTable);
-		PushToGPUBacking(Shadow);
+		PushToGPUBacking(Contents);
 	}
 
 #if PLATFORM_SUPPORTS_BINDLESS_RENDERING
@@ -74,8 +72,6 @@ FMetalSuballocatedUniformBuffer::~FMetalSuballocatedUniformBuffer()
 		FMetalDynamicRHI::Get().DeferredDelete(BindlessHandle);
 	}
 #endif
-	
-	FMemory::Free(Shadow);
 }
 
 #if PLATFORM_SUPPORTS_BINDLESS_RENDERING
@@ -87,9 +83,8 @@ FRHIDescriptorHandle FMetalSuballocatedUniformBuffer::GetBindlessHandle() const
 
 void FMetalSuballocatedUniformBuffer::Update(FRHICommandListBase& RHICmdList, const void* Contents)
 {
-    UE::RHICore::UpdateUniformBufferConstants(Shadow, Contents, GetLayout());
 	CopyResourceTable(Contents, ResourceTable);
-	PushToGPUBacking(Shadow);
+	PushToGPUBacking(Contents);
 
 #if PLATFORM_SUPPORTS_BINDLESS_RENDERING
 	if (BackingBuffer && BindlessHandle.IsValid())
@@ -104,8 +99,6 @@ void FMetalSuballocatedUniformBuffer::Update(FRHICommandListBase& RHICmdList, co
 // The amount of data read from Contents is given by the Layout
 void FMetalSuballocatedUniformBuffer::PushToGPUBacking(const void* Contents)
 {    
-	FMetalTempAllocator* Allocator = Device.GetUniformAllocator();
-	
 	if(BackingBuffer)
 	{
 		FMetalDynamicRHI::Get().DeferredDelete(BackingBuffer);
@@ -117,11 +110,13 @@ void FMetalSuballocatedUniformBuffer::PushToGPUBacking(const void* Contents)
 	
 	if(!BackingBuffer)
 	{
-		UE_LOGF(LogMetal, Fatal, "BackingBuffer returned from MetalTempAllocator::Allocate is nullptr");
+		UE_LOGF(LogMetal, Fatal, "BackingBuffer returned from CreatePooledBuffer is nullptr");
 	}
 	
-	uint8* ConstantSpace = reinterpret_cast<uint8*>(BackingBuffer->Contents());
-	FMemory::Memcpy(ConstantSpace, Contents, GetSize());
+	if (GetSize() > 0)
+	{
+		UE::RHICore::UpdateUniformBufferConstants(BackingBuffer->Contents(), Contents, GetLayout());
+	}
 	LastFrameUpdated = Device.GetFrameNumberRHIThread();
 }
 

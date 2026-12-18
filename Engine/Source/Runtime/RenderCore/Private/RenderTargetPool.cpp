@@ -29,6 +29,18 @@ UE_TRACE_EVENT_END()
 
 ///////////////////////////////////////////////////////////////////////////////
 
+static int32 GRenderTargetPoolMaxUnusedFrames =
+#if PLATFORM_IOS || PLATFORM_ANDROID
+	60;
+#else
+	0;
+#endif
+static FAutoConsoleVariableRef CVarRenderTargetPoolMaxUnusedFrames(
+	TEXT("r.RenderTargetPool.MaxUnusedFrames"),
+	GRenderTargetPoolMaxUnusedFrames,
+	TEXT("When > 0, release pooled render targets that have been unused for more than this many frames even if total pool size is below r.RenderTargetPoolMin. (Default: 60 on iOS/Android, 0 on desktop)"),
+	ECVF_RenderThreadSafe);
+
 static int32 GRenderTargetPoolLogCreationSizes = 0;
 static FAutoConsoleVariableRef CVarRenderTargetPoolLogCreationSizes(
 	TEXT("r.RenderTargetPool.LogCreationSizes"),
@@ -399,6 +411,22 @@ void FRenderTargetPool::TickPoolElements()
 	CSV_CUSTOM_STAT(RenderTargetPool, UnusedMB, UnusedAllocationLevelInKB / 1024.0f, ECsvCustomStatOp::Set);
 	CSV_CUSTOM_STAT(RenderTargetPool, PeakUsedMB, (TotalFrameUsageInKb - UnusedAllocationLevelInKB) / 1024.f, ECsvCustomStatOp::Set);
 	
+	if (GRenderTargetPoolMaxUnusedFrames > 0)
+	{
+		const uint32 MaxUnusedFrames = (uint32)GRenderTargetPoolMaxUnusedFrames;
+		for (uint32 i = 0, Num = (uint32)PooledRenderTargets.Num(); i < Num; ++i)
+		{
+			FPooledRenderTarget* Element = PooledRenderTargets[i];
+			if (Element && Element->UnusedForNFrames > MaxUnusedFrames)
+			{
+				AllocationLevelInKB -= ComputeSizeInKB(*Element);
+				TRACE_COUNTER_SUBTRACT(RenderTargetPoolCount, 1);
+				TRACE_COUNTER_SET(RenderTargetPoolSize, (int64)AllocationLevelInKB * 1024);
+				FreeElementAtIndex(i);
+			}
+		}
+	}
+
 	// we need to release something, take the oldest ones first
 	while (AllocationLevelInKB > MinimumPoolSizeInKB)
 	{

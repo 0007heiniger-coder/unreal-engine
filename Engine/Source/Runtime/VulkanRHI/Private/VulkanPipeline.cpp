@@ -3117,6 +3117,14 @@ FVulkanComputePipeline* FVulkanPipelineStateCacheManager::CreateComputePipeline(
 		UE_LOGF(LogVulkanRHI, Error, "Failed to create compute pipeline.\nShaders in pipeline: CS: %ls", *ComputeHash);
 		Pipeline->SetValid(false);
 	}
+#if PLATFORM_ANDROID
+	else if (GVulkanReleaseShaderModuleWhenEvictingPSO)
+	{
+		// Destroy the driver VkShaderModule copy immediately after compute pipeline creation;
+		// GetOrCreateShaderModule recreates it on demand from SpirvContainer if another specialization is ever needed.
+		Shader->PurgeShaderModules();
+	}
+#endif
 
 	INC_DWORD_STAT(STAT_VulkanNumPSOs);
 
@@ -3322,11 +3330,16 @@ void FVulkanPipelineStateCacheManager::LRUTrim(uint32 nSpaceNeeded)
 
 void FVulkanPipelineStateCacheManager::LRUDebugEvictAll()
 {
-	check(bUseLRU);
+	if (!bUseLRU)
+	{
+		return;
+	}
 	FScopeLock Lock(&LRUCS);
 	int Count = 0;
-	while(LRUEvictOne(true))
+	while (LRU.GetTail() && LRUEvictOne(true))
+	{
 		Count++;
+	}
 
 	LRUPRINT_DEBUG(TEXT("Evicted %d\n"), Count);
 }
@@ -3521,10 +3534,16 @@ void FVulkanPipelineStateCacheManager::LRURemove(FVulkanGraphicsPipelineState* P
 
 bool FVulkanPipelineStateCacheManager::LRUEvictOne(bool bOnlyOld)
 {
-	check(bUseLRU);
+	if (!bUseLRU)
+	{
+		return false;
+	}
 	uint32 tid = FPlatformTLS::GetCurrentThreadId();
 	FVulkanGraphicsPipelineStateLRUNode* Node = LRU.GetTail();
-	check(Node != 0);
+	if (Node == nullptr)
+	{
+		return false;
+	}
 	TRefCountPtr<FVulkanGraphicsPipelineState> PSO = Node->GetValue();
 
 	bool bImmediate = PSO->LRUFrame + 3 < GFrameNumberRenderThread;

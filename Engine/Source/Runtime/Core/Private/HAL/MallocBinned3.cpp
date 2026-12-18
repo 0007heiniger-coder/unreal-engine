@@ -1069,6 +1069,15 @@ void FMallocBinned3::Trim(bool bTrimThreadCaches)
 	{
 		// Trim memory and increase the Epoch.
 		FMallocBinnedCommonUtils::Trim(*this);
+
+		// Drain global recycled bundles back into SmallPoolTables so empty pages can be decommitted.
+		for (int32 PoolIndex = 0; PoolIndex < UE_MB3_SMALL_POOL_COUNT; ++PoolIndex)
+		{
+			while (FBundleNode* Node = Private::GGlobalRecycler.PopBundle(PoolIndex))
+			{
+				Private::FreeBundles(*this, Node, PoolIndex);
+			}
+		}
 	}
 
 #if UE_MB3_USE_CACHED_PAGE_ALLOCATOR_FOR_LARGE_ALLOCS

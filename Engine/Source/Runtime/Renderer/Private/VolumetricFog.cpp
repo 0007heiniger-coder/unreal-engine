@@ -1783,7 +1783,10 @@ void FSceneRenderer::ComputeVolumetricFog(FRDGBuilder& GraphBuilder,
 		FRDGTexture* LightFunctionTexture = GraphBuilder.RegisterExternalTexture(GSystemTextures.WhiteDummy);
 		FRDGTexture* BlackDummyTexture = GraphBuilder.RegisterExternalTexture(GSystemTextures.BlackDummy);
 		FRDGTexture* VolumetricBlackDummyTexture = GraphBuilder.RegisterExternalTexture(GSystemTextures.VolumetricBlackDummy);
-		const bool bUseEmissive = GVolumetricFogEmissive > 0;
+		const bool bHasLocalFogVolumesInVolumetricFog = ShouldRenderLocalFogVolumeInVolumetricFog(Scene, ViewFamily, ShouldRenderLocalFogVolume(Scene, ViewFamily));
+		const bool bHasGlobalFogEmissive = FogInfo.VolumetricFogEmissive.R > 0.0f || FogInfo.VolumetricFogEmissive.G > 0.0f || FogInfo.VolumetricFogEmissive.B > 0.0f;
+		const bool bUseEmissive = GVolumetricFogEmissive > 0
+			&& (bHasGlobalFogEmissive || View.VolumetricMeshBatches.Num() > 0 || bHasLocalFogVolumesInVolumetricFog);
 
 		// The potential light function for the main directional light is kept separate to be applied during the main VolumetricFogLightScattering pass (as an optimisation).
 		FRDGTexture* DirectionalLightFunctionTexture = GraphBuilder.RegisterExternalTexture(GSystemTextures.WhiteDummy);

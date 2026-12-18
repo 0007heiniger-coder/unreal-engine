@@ -255,6 +255,9 @@ public:
 	
 	/** @returns The number of encoded passes in the command buffer. */
 	uint32 NumEncodedPasses(void) const { return EncoderNum; }
+
+	/** @returns A globally monotonic serial identifying the current Metal command encoder (ABA-safe). */
+	uint64 GetEncoderSerial(void) const { return EncoderSerial; }
 	
 #pragma mark - Public Command Encoder Mutators -
 
@@ -630,6 +633,7 @@ public:
 	TSet<MTL::Resource*> TransitionedResources;
 	FMetalCommandEncoderFence CommandEncoderFence;
 	uint32 EncoderNum;
+	uint64 EncoderSerial;
 	uint32 CmdBufIndex;
 	bool bIsParallelEncoding = false;
 };

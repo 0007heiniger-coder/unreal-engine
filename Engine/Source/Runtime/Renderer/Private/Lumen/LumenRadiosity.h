@@ -25,6 +25,7 @@ namespace LumenRadiosity
 	};
 
 	bool IsEnabled(const FSceneViewFamily& ViewFamily);
+	bool IsGloballyEnabled();
 	void InitFrameTemporaries(FRDGBuilder& GraphBuilder, const FLumenSceneData& LumenSceneData, const FSceneViewFamily& ViewFamily, const TArray<FViewInfo>& Views, LumenRadiosity::FFrameTemporaries& RadiosityFrameTemporaries);
 	void ClearSurfaceCacheAtlas(FRDGBuilder& GraphBuilder, const FLumenSceneFrameTemporaries& FrameTemporaries, const FGlobalShaderMap* GlobalShaderMap);
 };

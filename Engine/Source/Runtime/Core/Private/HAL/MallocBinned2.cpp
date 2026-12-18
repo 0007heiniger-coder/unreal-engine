@@ -1027,6 +1027,15 @@ void FMallocBinned2::Trim(bool bTrimThreadCaches)
 	{
 		FMallocBinnedCommonUtils::Trim(*this);
 
+		// Drain global recycled bundles back into SmallPoolTables so freed slabs can return to the OS.
+		for (int32 PoolIndex = 0; PoolIndex < UE_ARRAY_COUNT(SmallPoolTables); ++PoolIndex)
+		{
+			while (FBundleNode* Node = Private::GGlobalRecycler.PopBundle(PoolIndex))
+			{
+				Private::FreeBundles(*this, Node, PoolIndex);
+			}
+		}
+
 #if !UE_USE_VERYLARGEPAGEALLOCATOR
 		UE::TUniqueLock Lock(ExternalAllocMutex);
 		// this cache is recycled anyway, if you need to trim it based on being OOM, it's already too late.

@@ -38,6 +38,15 @@ FAutoConsoleVariableRef CVarMetalForceIOSTexturesShared(
 														TEXT("If true, forces all textures to be Shared on iOS"),
 														ECVF_RenderThreadSafe);
 
+#if PLATFORM_IOS
+int32 GIOSMetalPrivateRenderTargets = !WITH_IOS_SIMULATOR;
+FAutoConsoleVariableRef CVarIOSMetalPrivateRenderTargets(
+	TEXT("r.IOS.MetalPrivateRenderTargets"),
+	GIOSMetalPrivateRenderTargets,
+	TEXT("When enabled (1) on iOS, allocate GPU-only render targets, depth/stencil targets, resolve targets, and non-CPU-accessible UAV textures with StorageModePrivate to unlock Apple Silicon lossless compression (DCC) and isolate them from Shared buffer slabs. Default: 1 on iOS devices."),
+	ECVF_RenderThreadSafe);
+#endif
+
 int32 GMetalDisableIOSMemoryless = 0;
 FAutoConsoleVariableRef CVarMetalDisableIOSMemoryless(
 													  TEXT("rhi.Metal.DisableIOSMemoryless"),
@@ -458,7 +467,8 @@ FMetalTextureCreateDesc::FMetalTextureCreateDesc(FMetalDevice& Device, FRHITextu
 			Desc->setStorageMode(MTL::StorageModePrivate);
 			Desc->setResourceOptions((MTL::ResourceOptions)(MTL::ResourceCPUCacheModeDefaultCache | MTL::ResourceStorageModePrivate));
 #else
-			if (GMetalForceIOSTexturesShared)
+			const bool bUsePrivateRT = (GIOSMetalPrivateRenderTargets != 0) && !EnumHasAnyFlags(InDesc.Flags, TexCreate_CPUWritable | TexCreate_Presentable);
+			if (GMetalForceIOSTexturesShared && !bUsePrivateRT)
 			{
 				Desc->setStorageMode(MTL::StorageModeShared);
 				Desc->setResourceOptions((MTL::ResourceOptions)(MTL::ResourceCPUCacheModeDefaultCache | MTL::ResourceStorageModeShared));
@@ -478,7 +488,11 @@ FMetalTextureCreateDesc::FMetalTextureCreateDesc(FMetalDevice& Device, FRHITextu
 			Desc->setStorageMode(MTL::StorageModePrivate);
 			Desc->setResourceOptions((MTL::ResourceOptions)(MTL::ResourceCPUCacheModeDefaultCache | MTL::ResourceStorageModePrivate));
 #else
-			if (GMetalForceIOSTexturesShared)
+			const bool bUsePrivateUAV = (GIOSMetalPrivateRenderTargets != 0)
+				&& EnumHasAnyFlags(InDesc.Flags, TexCreate_UAV)
+				&& !EnumHasAnyFlags(InDesc.Flags, TexCreate_CPUWritable)
+				&& !IsPixelFormatPVRTCCompressed(InDesc.Format);
+			if (GMetalForceIOSTexturesShared && !bUsePrivateUAV)
 			{
 				Desc->setStorageMode(MTL::StorageModeShared);
 				Desc->setResourceOptions((MTL::ResourceOptions)(MTL::ResourceCPUCacheModeDefaultCache | MTL::ResourceStorageModeShared));
@@ -576,16 +590,22 @@ FMetalSurface::FMetalSurface(FMetalDevice& MetalDevice, FMetalTextureCreateDesc 
         if(ShouldUseMemoryless(CreateDesc.Flags) && bIsMSAARequired && CreateDesc.Format != PF_DepthStencil && CreateDesc.Format != PF_R32_FLOAT)
         {
             NewCreateDesc.Flags &= ~TexCreate_Memoryless;
-            
-            if (GMetalForceIOSTexturesShared)
+            const NS::UInteger HazardMask = (NS::UInteger)NewCreateDesc.Desc->resourceOptions() & MTL::ResourceHazardTrackingModeMask;
+            const bool bUsePrivateMSAA =
+#if PLATFORM_IOS
+                (GIOSMetalPrivateRenderTargets != 0) || !GMetalForceIOSTexturesShared;
+#else
+                !GMetalForceIOSTexturesShared;
+#endif
+            if (!bUsePrivateMSAA)
             {
                 NewCreateDesc.Desc->setStorageMode(MTL::StorageModeShared);
-                NewCreateDesc.Desc->setResourceOptions((MTL::ResourceOptions)(MTL::ResourceCPUCacheModeDefaultCache | MTL::ResourceStorageModeShared));
+                NewCreateDesc.Desc->setResourceOptions((MTL::ResourceOptions)(MTL::ResourceCPUCacheModeDefaultCache | MTL::ResourceStorageModeShared | HazardMask));
             }
             else
             {
                 NewCreateDesc.Desc->setStorageMode(MTL::StorageModePrivate);
-                NewCreateDesc.Desc->setResourceOptions((MTL::ResourceOptions)(MTL::ResourceCPUCacheModeDefaultCache | MTL::ResourceStorageModePrivate));
+                NewCreateDesc.Desc->setResourceOptions((MTL::ResourceOptions)(MTL::ResourceCPUCacheModeDefaultCache | MTL::ResourceStorageModePrivate | HazardMask));
             }
         }
 
@@ -1523,7 +1543,7 @@ static UE::RHICore::FDefaultLayoutTextureInitializer CreateWritableTextureInitia
 										Region,
 										MipIndex,
 										FullArrayIndex,
-										SourceBuffer->Contents(),
+										static_cast<const uint8*>(SourceBuffer->Contents()) + Offset,
 										UsedStride,
 										UsedSize
 									);

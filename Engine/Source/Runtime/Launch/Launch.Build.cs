@@ -102,9 +102,11 @@ public class Launch : ModuleRules
 				});
 			}
 
-			bool bUseLeanAndroidRuntime = Target.Platform == UnrealTargetPlatform.Android
-				&& Target.GlobalDefinitions.Contains("UE_ANDROID_LEAN_RUNTIME=1");
-			if (!bUseLeanAndroidRuntime)
+			bool bUseLeanMobileRuntime = (Target.Platform == UnrealTargetPlatform.Android
+					&& Target.GlobalDefinitions.Contains("UE_ANDROID_LEAN_RUNTIME=1"))
+				|| ((Target.Platform == UnrealTargetPlatform.Android || Target.Platform == UnrealTargetPlatform.IOS)
+					&& Target.GlobalDefinitions.Contains("UE_MOBILE_LEAN_RUNTIME=1"));
+			if (!bUseLeanMobileRuntime)
 			{
 				DynamicallyLoadedModuleNames.AddRange(new string[] {
 					"AudioMixerPlatformAudioLink",
@@ -185,9 +187,11 @@ public class Launch : ModuleRules
 				"MediaAssets",
 			});
 
-			bool bUseLeanAndroidRuntimeCloth = Target.Platform == UnrealTargetPlatform.Android
-				&& Target.GlobalDefinitions.Contains("UE_ANDROID_LEAN_RUNTIME=1");
-			if (!bUseLeanAndroidRuntimeCloth)
+			bool bUseLeanMobileRuntimeCloth = (Target.Platform == UnrealTargetPlatform.Android
+					&& Target.GlobalDefinitions.Contains("UE_ANDROID_LEAN_RUNTIME=1"))
+				|| ((Target.Platform == UnrealTargetPlatform.Android || Target.Platform == UnrealTargetPlatform.IOS)
+					&& Target.GlobalDefinitions.Contains("UE_MOBILE_LEAN_RUNTIME=1"));
+			if (!bUseLeanMobileRuntimeCloth)
 			{
 				PrivateDependencyModuleNames.Add("ClothingSystemRuntimeNv");
 			}

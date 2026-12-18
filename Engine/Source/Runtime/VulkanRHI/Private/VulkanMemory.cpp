@@ -854,21 +854,23 @@ namespace VulkanRHI
 	}
 	}
 
-	FDeviceMemoryAllocation* FDeviceMemoryManager::Alloc(bool bCanFail, VkDeviceSize AllocationSize, uint32 MemoryTypeBits, VkMemoryPropertyFlags MemoryPropertyFlags, void* DedicatedAllocateInfo, float Priority, bool bExternal, const char* File, uint32 Line)
+	FDeviceMemoryAllocation* FDeviceMemoryManager::Alloc(bool bCanFail, VkDeviceSize AllocationSize, uint32 MemoryTypeBits, VkMemoryPropertyFlags MemoryPropertyFlags, void* DedicatedAllocateInfo, float Priority, bool bExternal, const char* File, uint32 Line, bool bAllowDeviceAddress)
 	{
 		uint32 MemoryTypeIndex = ~0;
 		VERIFYVULKANRESULT(this->GetMemoryTypeFromProperties(MemoryTypeBits, MemoryPropertyFlags, &MemoryTypeIndex));
-		return Alloc(bCanFail, AllocationSize, MemoryTypeIndex, DedicatedAllocateInfo, Priority, bExternal, File, Line);
+		return Alloc(bCanFail, AllocationSize, MemoryTypeIndex, DedicatedAllocateInfo, Priority, bExternal, File, Line, bAllowDeviceAddress);
 	}
 
-	FDeviceMemoryAllocation* FDeviceMemoryManager::Alloc(bool bCanFail, VkDeviceSize AllocationSize, uint32 MemoryTypeIndex, void* DedicatedAllocateInfo, float Priority, bool bExternal, const char* File, uint32 Line)
+	FDeviceMemoryAllocation* FDeviceMemoryManager::Alloc(bool bCanFail, VkDeviceSize AllocationSize, uint32 MemoryTypeIndex, void* DedicatedAllocateInfo, float Priority, bool bExternal, const char* File, uint32 Line, bool bAllowDeviceAddress)
 	{
 		SCOPED_NAMED_EVENT(FDeviceMemoryManager_Alloc, FColor::Cyan);
 		FScopeLock Lock(&DeviceMemLock);
 
+		const bool bUsesDeviceAddress = Device->GetOptionalExtensions().HasBufferDeviceAddress && bAllowDeviceAddress;
+
 		if(!DedicatedAllocateInfo)
 		{
-			FDeviceMemoryBlockKey Key = {MemoryTypeIndex, AllocationSize};
+			FDeviceMemoryBlockKey Key = {MemoryTypeIndex, AllocationSize, bUsesDeviceAddress};
 			FDeviceMemoryBlock& Block = Allocations.FindOrAdd(Key);
 			if(Block.Allocations.Num() > 0)
 			{
@@ -962,7 +964,13 @@ namespace VulkanRHI
 		}
 
 		VkMemoryAllocateFlagsInfo MemoryAllocateFlagsInfo;
-		if (Device->GetOptionalExtensions().HasBufferDeviceAddress)
+		const bool bIsLazilyAllocated = VKHasAnyFlags(MemoryProperties.memoryTypes[MemoryTypeIndex].propertyFlags, VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT);
+#if VULKAN_SUPPORTS_DEDICATED_ALLOCATION
+		const bool bIsDedicatedImage = (DedicatedAllocateInfo != nullptr) && (static_cast<const VkMemoryDedicatedAllocateInfoKHR*>(DedicatedAllocateInfo)->image != VK_NULL_HANDLE);
+#else
+		const bool bIsDedicatedImage = false;
+#endif
+		if (bAllowDeviceAddress && !bIsLazilyAllocated && !bIsDedicatedImage && Device->GetOptionalExtensions().HasBufferDeviceAddress)
 		{
 			ZeroVulkanStruct(MemoryAllocateFlagsInfo, VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO);
 			MemoryAllocateFlagsInfo.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT_KHR;
@@ -1023,6 +1031,7 @@ namespace VulkanRHI
 #else
 		NewAllocation->bDedicatedMemory = 0;
 #endif
+		NewAllocation->bAllowDeviceAddress = bUsesDeviceAddress ? 1 : 0;
 		VULKAN_FILL_TRACK_INFO(NewAllocation->Track, File, Line);
 		++NumAllocations;
 		PeakNumAllocations = FMath::Max(NumAllocations, PeakNumAllocations);
@@ -1085,10 +1094,10 @@ namespace VulkanRHI
 		case 5:  DEC_DWORD_STAT_BY(STAT_VulkanMemory5, Allocation->Size); break;
 		default: DEC_DWORD_STAT_BY(STAT_VulkanMemoryX, Allocation->Size); break;
 		}
-		if(!Allocation->bDedicatedMemory)
+		if(!Allocation->bDedicatedMemory && !Allocation->bDontCache)
 		{
 			VkDeviceSize AllocationSize = Allocation->Size;
-			FDeviceMemoryBlockKey Key = { Allocation->MemoryTypeIndex, AllocationSize };
+			FDeviceMemoryBlockKey Key = { Allocation->MemoryTypeIndex, AllocationSize, Allocation->bAllowDeviceAddress != 0 };
 			FDeviceMemoryBlock& Block = Allocations.FindOrAdd(Key);
 			FDeviceMemoryBlock::FFreeBlock FreeBlock = {Allocation, GFrameNumberRenderThread};
 			Block.Allocations.Add(FreeBlock);
@@ -2071,11 +2080,12 @@ namespace VulkanRHI
 			AllocationSize = Size;
 		}
 
-		FDeviceMemoryAllocation* DeviceMemoryAllocation = DeviceMemoryManager.Alloc(true, AllocationSize, MemoryTypeIndex, nullptr, VULKAN_MEMORY_HIGHEST_PRIORITY, bExternal, File, Line);
+		const bool bAllowDeviceAddress = (Type != EType::Image);
+		FDeviceMemoryAllocation* DeviceMemoryAllocation = DeviceMemoryManager.Alloc(true, AllocationSize, MemoryTypeIndex, nullptr, VULKAN_MEMORY_HIGHEST_PRIORITY, bExternal, File, Line, bAllowDeviceAddress);
 		if (!DeviceMemoryAllocation && Size != AllocationSize)
 		{
 			// Retry with a smaller size
-			DeviceMemoryAllocation = DeviceMemoryManager.Alloc(true, Size, MemoryTypeIndex, nullptr, VULKAN_MEMORY_HIGHEST_PRIORITY, bExternal, File, Line);
+			DeviceMemoryAllocation = DeviceMemoryManager.Alloc(true, Size, MemoryTypeIndex, nullptr, VULKAN_MEMORY_HIGHEST_PRIORITY, bExternal, File, Line, bAllowDeviceAddress);
 			if(!DeviceMemoryAllocation)
 			{
 				return false;
@@ -2190,11 +2200,14 @@ namespace VulkanRHI
 
 			auto& PageSizeBuckets = ResourceTypeHeaps[TypeIndex]->PageSizeBuckets;
 #if PLATFORM_ANDROID
-			// Unified-memory Android SoCs share TypeIndex 0 for both staging and device-local images/buffers
-			FVulkanPageSizeBucket BucketImage = { UINT64_MAX, (uint32)ANDROID_MAX_HEAP_IMAGE_PAGE_SIZE, FVulkanPageSizeBucket::BUCKET_MASK_IMAGE };
-			FVulkanPageSizeBucket BucketBuffer = { UINT64_MAX, (uint32)ANDROID_MAX_HEAP_BUFFER_PAGE_SIZE, FVulkanPageSizeBucket::BUCKET_MASK_BUFFER };
-			PageSizeBuckets.Add(BucketImage);
-			PageSizeBuckets.Add(BucketBuffer);
+			// Unified-memory Android SoCs share TypeIndex 0 for both staging and device-local images/buffers.
+			// Use tiered small/large slabs plus a zero-PageSize remainder bucket so bForceSeparateAllocation
+			// and oversized resources never misroute into pooled buffer slabs.
+			PageSizeBuckets.Add({ 1u << 20,  4u << 20,  FVulkanPageSizeBucket::BUCKET_MASK_IMAGE });
+			PageSizeBuckets.Add({ 8u << 20,  (uint32)ANDROID_MAX_HEAP_IMAGE_PAGE_SIZE, FVulkanPageSizeBucket::BUCKET_MASK_IMAGE });
+			PageSizeBuckets.Add({ 512u << 10, 2u << 20, FVulkanPageSizeBucket::BUCKET_MASK_BUFFER });
+			PageSizeBuckets.Add({ 2u << 20,  (uint32)ANDROID_MAX_HEAP_BUFFER_PAGE_SIZE, FVulkanPageSizeBucket::BUCKET_MASK_BUFFER });
+			PageSizeBuckets.Add({ UINT64_MAX, 0, FVulkanPageSizeBucket::BUCKET_MASK_BUFFER | FVulkanPageSizeBucket::BUCKET_MASK_IMAGE });
 #else
 			FVulkanPageSizeBucket Bucket0 = {STAGING_HEAP_PAGE_SIZE, STAGING_HEAP_PAGE_SIZE, FVulkanPageSizeBucket::BUCKET_MASK_IMAGE | FVulkanPageSizeBucket::BUCKET_MASK_BUFFER};
 			FVulkanPageSizeBucket Bucket1 = { UINT64_MAX, 0, FVulkanPageSizeBucket::BUCKET_MASK_IMAGE | FVulkanPageSizeBucket::BUCKET_MASK_BUFFER};
@@ -2237,10 +2250,11 @@ namespace VulkanRHI
 
 				auto& PageSizeBuckets = ResourceTypeHeaps[TypeIndex]->PageSizeBuckets;
 #if PLATFORM_ANDROID
-				FVulkanPageSizeBucket BucketImage = { UINT64_MAX, (uint32)ANDROID_MAX_HEAP_IMAGE_PAGE_SIZE, FVulkanPageSizeBucket::BUCKET_MASK_IMAGE };
-				FVulkanPageSizeBucket BucketBuffer = { UINT64_MAX, (uint32)ANDROID_MAX_HEAP_BUFFER_PAGE_SIZE, FVulkanPageSizeBucket::BUCKET_MASK_BUFFER };
-				PageSizeBuckets.Add(BucketImage);
-				PageSizeBuckets.Add(BucketBuffer);
+				PageSizeBuckets.Add({ 1u << 20,  4u << 20,  FVulkanPageSizeBucket::BUCKET_MASK_IMAGE });
+				PageSizeBuckets.Add({ 8u << 20,  (uint32)ANDROID_MAX_HEAP_IMAGE_PAGE_SIZE, FVulkanPageSizeBucket::BUCKET_MASK_IMAGE });
+				PageSizeBuckets.Add({ 512u << 10, 2u << 20, FVulkanPageSizeBucket::BUCKET_MASK_BUFFER });
+				PageSizeBuckets.Add({ 2u << 20,  (uint32)ANDROID_MAX_HEAP_BUFFER_PAGE_SIZE, FVulkanPageSizeBucket::BUCKET_MASK_BUFFER });
+				PageSizeBuckets.Add({ UINT64_MAX, 0, FVulkanPageSizeBucket::BUCKET_MASK_BUFFER | FVulkanPageSizeBucket::BUCKET_MASK_IMAGE });
 #else
 				FVulkanPageSizeBucket Bucket0 = { STAGING_HEAP_PAGE_SIZE, STAGING_HEAP_PAGE_SIZE, FVulkanPageSizeBucket::BUCKET_MASK_IMAGE | FVulkanPageSizeBucket::BUCKET_MASK_BUFFER };
 				FVulkanPageSizeBucket Bucket1 = { UINT64_MAX, 0, FVulkanPageSizeBucket::BUCKET_MASK_IMAGE | FVulkanPageSizeBucket::BUCKET_MASK_BUFFER };
@@ -2268,10 +2282,11 @@ namespace VulkanRHI
 					auto& PageSizeBuckets = ResourceTypeHeaps[Index]->PageSizeBuckets;
 
 #if PLATFORM_ANDROID
-					FVulkanPageSizeBucket BucketImage= { UINT64_MAX, (uint32)ANDROID_MAX_HEAP_IMAGE_PAGE_SIZE, FVulkanPageSizeBucket::BUCKET_MASK_IMAGE };
-					FVulkanPageSizeBucket BucketBuffer = { UINT64_MAX, (uint32)ANDROID_MAX_HEAP_BUFFER_PAGE_SIZE, FVulkanPageSizeBucket::BUCKET_MASK_BUFFER };
-					PageSizeBuckets.Add(BucketImage);
-					PageSizeBuckets.Add(BucketBuffer);
+					PageSizeBuckets.Add({ 1u << 20,  4u << 20,  FVulkanPageSizeBucket::BUCKET_MASK_IMAGE });
+					PageSizeBuckets.Add({ 8u << 20,  (uint32)ANDROID_MAX_HEAP_IMAGE_PAGE_SIZE, FVulkanPageSizeBucket::BUCKET_MASK_IMAGE });
+					PageSizeBuckets.Add({ 512u << 10, 2u << 20, FVulkanPageSizeBucket::BUCKET_MASK_BUFFER });
+					PageSizeBuckets.Add({ 2u << 20,  (uint32)ANDROID_MAX_HEAP_BUFFER_PAGE_SIZE, FVulkanPageSizeBucket::BUCKET_MASK_BUFFER });
+					PageSizeBuckets.Add({ UINT64_MAX, 0, FVulkanPageSizeBucket::BUCKET_MASK_BUFFER | FVulkanPageSizeBucket::BUCKET_MASK_IMAGE });
 #else
 					uint32 SmallAllocationThreshold = 2 << 20;
 					uint32 LargeAllocationThreshold = UE_VK_MEMORY_MAX_SUB_ALLOCATION;
@@ -2352,7 +2367,7 @@ namespace VulkanRHI
 			FScopeLock ScopeLock(&UsedFreeBufferAllocationsLock);
 			for (auto& FreeAllocations : FreeBufferAllocations)
 			{
-				for (int32 Index = 0; Index < FreeAllocations.Num(); ++Index)
+				for (int32 Index = FreeAllocations.Num() - 1; Index >= 0; --Index)
 				{
 					FVulkanSubresourceAllocator* BufferAllocation = FreeAllocations[Index];
 					if (bImmediately || BufferAllocation->FrameFreed + GVulkanNumFramesToWaitForResourceDelete < GFrameNumberRenderThread)
@@ -2907,9 +2922,30 @@ namespace VulkanRHI
 			}
 		}
 
-		// New Buffer
+		// New Buffer: promote standard pooled buffer usage flags to a canonical superset so buffers with different
+		// common usage combinations (VB/IB/UB/Storage/Indirect/Transfer) share one slab instead of spawning per-mask slabs.
+		VkBufferUsageFlags PoolBufferUsageFlags = BufferUsageFlags;
+		constexpr VkBufferUsageFlags CommonPoolableBufferUsageMask =
+			VK_BUFFER_USAGE_TRANSFER_SRC_BIT
+			| VK_BUFFER_USAGE_TRANSFER_DST_BIT
+			| VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT
+			| VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT
+			| VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT
+			| VK_BUFFER_USAGE_STORAGE_BUFFER_BIT
+			| VK_BUFFER_USAGE_INDEX_BUFFER_BIT
+			| VK_BUFFER_USAGE_VERTEX_BUFFER_BIT
+			| VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT;
+		if ((BufferUsageFlags & ~(CommonPoolableBufferUsageMask | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT)) == 0)
+		{
+			PoolBufferUsageFlags |= CommonPoolableBufferUsageMask;
+			if (Device.GetOptionalExtensions().HasBufferDeviceAddress)
+			{
+				PoolBufferUsageFlags |= VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT;
+			}
+		}
+
 		const uint32 BufferSize = FMath::Max(Size, BufferSizes[PoolSize]);
-		VkBuffer Buffer = Device.CreateBuffer(BufferSize, BufferUsageFlags);
+		VkBuffer Buffer = Device.CreateBuffer(BufferSize, PoolBufferUsageFlags);
 
 		VkMemoryRequirements MemReqs;
 		VulkanRHI::vkGetBufferMemoryRequirements(Device.GetHandle(), Buffer, &MemReqs);
@@ -2951,7 +2987,7 @@ namespace VulkanRHI
 			BufferId = ++GVulkanBufferHandleIdCounter;
 		}
 		FVulkanSubresourceAllocator* SubresourceAllocator = new FVulkanSubresourceAllocator(EVulkanAllocationPooledBuffer, this, AllocationFlags, DeviceMemoryAllocation, MemoryTypeIndex,
-			MemoryPropertyFlags, MemReqs.alignment, Buffer, BufferSize, BufferId, BufferUsageFlags, PoolSize);
+			MemoryPropertyFlags, MemReqs.alignment, Buffer, BufferSize, BufferId, PoolBufferUsageFlags, PoolSize);
 
 		RegisterSubresourceAllocator(SubresourceAllocator);
 		UsedBufferAllocations[PoolSize].Add(SubresourceAllocator);
@@ -3242,6 +3278,14 @@ namespace VulkanRHI
 		AllocateBufferMemory(OutAllocation, nullptr, MemoryReqs, InMemoryPropertyFlags, EVulkanAllocationMetaBufferOther, /*bExternal=*/false, /*bForceSeparateAllocation=*/true, __FILE__, __LINE__);
 		if (OutAllocation.IsValid())
 		{
+			if (FVulkanSubresourceAllocator* SubAlloc = OutAllocation.GetSubresourceAllocator(&Device))
+			{
+				if (FDeviceMemoryAllocation* DevAlloc = SubAlloc->GetMemoryAllocation())
+				{
+					DevAlloc->SetDontCache(true);
+				}
+			}
+
 			VkBindBufferMemoryInfo BindBufferMemoryInfo;
 			ZeroVulkanStruct(BindBufferMemoryInfo, VK_STRUCTURE_TYPE_BIND_BUFFER_MEMORY_INFO);
 			BindBufferMemoryInfo.buffer = InBuffer;
@@ -3256,6 +3300,53 @@ namespace VulkanRHI
 		}
 
 		return OutAllocation.IsValid();
+	}
+
+	bool FMemoryManager::AllocateTransientHeapImageMemory(FVulkanAllocation& OutAllocation, uint64 InSize, uint32 InAllowedTypeBits, uint32 InForceMinAlignment, const TCHAR* InDebugName)
+	{
+		SCOPED_NAMED_EVENT(FMemoryManager_AllocateTransientHeapImageMemory, FColor::Cyan);
+
+		uint32 TypeIndex = 0;
+		const uint32 SearchBits = (InAllowedTypeBits != 0) ? InAllowedTypeBits : UINT32_MAX;
+		if (DeviceMemoryManager->GetMemoryTypeFromProperties(SearchBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &TypeIndex) != VK_SUCCESS)
+		{
+			if (DeviceMemoryManager->GetMemoryTypeFromProperties(UINT32_MAX, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, &TypeIndex) != VK_SUCCESS)
+			{
+				return false;
+			}
+		}
+
+		if (!ResourceTypeHeaps.IsValidIndex(TypeIndex) || !ResourceTypeHeaps[TypeIndex])
+		{
+			return false;
+		}
+
+		const uint32 AlignedSize = static_cast<uint32>(Align(InSize, FMath::Max<uint32>(InForceMinAlignment, 65536u)));
+		const bool bOk = ResourceTypeHeaps[TypeIndex]->AllocateResource(
+			OutAllocation,
+			nullptr,
+			EType::Image,
+			AlignedSize,
+			FMath::Max<uint32>(InForceMinAlignment, 65536u),
+			/*bMapAllocation=*/false,
+			/*bForceSeparateAllocation=*/true,
+			EVulkanAllocationMetaImageRenderTarget,
+			/*bExternal=*/false,
+			__FILE__,
+			__LINE__);
+
+		if (bOk && OutAllocation.IsValid())
+		{
+			if (FVulkanSubresourceAllocator* SubAlloc = OutAllocation.GetSubresourceAllocator(&Device))
+			{
+				if (FDeviceMemoryAllocation* DevAlloc = SubAlloc->GetMemoryAllocation())
+				{
+					DevAlloc->SetDontCache(true);
+				}
+			}
+		}
+
+		return bOk && OutAllocation.IsValid();
 	}
 
 	bool FMemoryManager::AllocateDedicatedImageMemory(FVulkanAllocation& OutAllocation, FVulkanEvictable* AllocationOwner, VkImage Image, VkMemoryPropertyFlags MemoryPropertyFlags, EVulkanAllocationMetaType MetaType, bool bExternal, bool bForceDedicatedAllocation, const char* File, uint32 Line)
@@ -5171,8 +5262,26 @@ namespace VulkanRHI {
 			{
 				Block->SyncPoints.Empty();
 				Block->CurrentOffset = 0;
+				Block->LastUsedFrame = GFrameNumberRenderThread;
 				BusyBlocks.RemoveAtSwap(Index, EAllowShrinking::No);
 				AvailableBlocks.Add(Block);
+			}
+		}
+
+		// Periodically release idle surplus temp blocks so transient upload bursts do not remain resident indefinitely.
+		constexpr int32 MaxIdleBlocksToKeep = 2;
+		constexpr uint32 IdleFrameThreshold = 120;
+		for (int32 Index = AvailableBlocks.Num() - 1; Index >= 0 && AvailableBlocks.Num() > MaxIdleBlocksToKeep; --Index)
+		{
+			FTempMemoryBlock* Block = AvailableBlocks[Index];
+			if ((GFrameNumberRenderThread - Block->LastUsedFrame) > IdleFrameThreshold)
+			{
+				AvailableBlocks.RemoveAtSwap(Index, EAllowShrinking::No);
+				DEC_DWORD_STAT_BY(STAT_VulkanAllocation_TempBlocks, Block->Allocation.Size);
+				INC_DWORD_STAT_BY(STAT_VulkanAllocation_BufferOther, Block->Allocation.Size);
+				VulkanRHI::vkDestroyBuffer(Device.GetHandle(), Block->Buffer, VULKAN_CPU_ALLOCATOR);
+				Device.GetMemoryManager().FreeVulkanAllocation(Block->Allocation, VulkanRHI::EVulkanFreeFlag_DontDefer);
+				delete Block;
 			}
 		}
 	}

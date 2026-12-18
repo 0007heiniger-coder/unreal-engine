@@ -2751,6 +2751,11 @@ void FDeferredShadingSceneRenderer::UpdateLumenScene(FRDGBuilder& GraphBuilder, 
 				LumenRadiosity::ClearSurfaceCacheAtlas(GraphBuilder, FrameTemporaries, Views[0].ShaderMap);
 			}
 		}
+		else if (!LumenRadiosity::IsGloballyEnabled())
+		{
+			LumenSceneData.IndirectLightingAtlas = nullptr;
+			LumenSceneData.RadiosityNumFramesAccumulatedAtlas = nullptr;
+		}
 
 		LumenSceneData.FillFrameTemporaries(GraphBuilder, FrameTemporaries);
 

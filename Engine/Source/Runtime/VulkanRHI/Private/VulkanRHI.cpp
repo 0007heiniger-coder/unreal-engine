@@ -1241,6 +1241,7 @@ void FVulkanDynamicRHI::RHIEndFrame_RenderThread(FRHICommandListImmediate& RHICm
 		{
 			Context.Device.GetTempBlockAllocator().TrimAvailableBlocks(0);
 			Context.Device.GetDeviceMemoryManager().TrimCachedBlocks();
+			Context.Device.GetPipelineStateCache()->LRUDebugEvictAll();
 		}
 	});
 

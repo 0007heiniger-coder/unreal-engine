@@ -24,10 +24,6 @@ public:
     uint32 LastFrameUpdated;
 	
     FMetalBufferPtr BackingBuffer;
-    
-	// CPU side shadow memory to hold updates for single-draw or multi-frame buffers.
-    // This allows you to upload on a frame but actually use this UB later on
-    void* Shadow;
 
 #if PLATFORM_SUPPORTS_BINDLESS_RENDERING
 	FRHIDescriptorHandle BindlessHandle;

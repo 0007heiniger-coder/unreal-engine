@@ -310,11 +310,11 @@ bool FMetalDynamicRHI::RHIReadViewportDataDirect(uint32& OutWidth, uint32& OutHe
 		return false;
 	}
 
-	if (Texture->framebufferOnly())
+	if (Texture->framebufferOnly() || Texture->storageMode() == MTL::StorageModePrivate)
 	{
 		OutData.Empty();
 
-		UE_LOGF(LogRHI, Warning, "Skipping RHIReadViewportDataDirect because the backbuffer texture is framebufferOnly.");
+		UE_LOGF(LogRHI, Warning, "Skipping RHIReadViewportDataDirect because the backbuffer texture is framebufferOnly or StorageModePrivate.");
 		return false;
 	}
 

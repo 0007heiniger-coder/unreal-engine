@@ -554,9 +554,7 @@ void FVulkanRayTracingGeometry::CompactAccelerationStructure(FVulkanCommandBuffe
 	DeviceAddressInfo.accelerationStructure = Handle;
 	Address = VulkanDynamicAPI::vkGetAccelerationStructureDeviceAddressKHR(NativeDevice, &DeviceAddressInfo);
 
-	// Add a barrier to make sure acceleration structure are synchronized correctly for the copy command.
-	AddAccelerationStructureBuildBarrier(CmdBuffer.GetHandle());
-
+	// Caller emits a single hoisted AddAccelerationStructureBuildBarrier before the compaction batch.
 	VkCopyAccelerationStructureInfoKHR CopyInfo;
 	ZeroVulkanStruct(CopyInfo, VK_STRUCTURE_TYPE_COPY_ACCELERATION_STRUCTURE_INFO_KHR);
 	CopyInfo.src = OldHandle;
@@ -572,6 +570,11 @@ void FVulkanRayTracingGeometry::CompactAccelerationStructure(FVulkanCommandBuffe
 
 void FVulkanRayTracingGeometry::SetupHitGroupSystemParameters()
 {
+	if (!GRHISupportsRayTracingShaders)
+	{
+		return;
+	}
+
 	const bool bIsTriangles = (Initializer.GeometryType == RTGT_Triangles);
 
 	FVulkanBindlessDescriptorManager* BindlessDescriptorManager = Device->GetBindlessDescriptorManager();
@@ -1868,11 +1871,17 @@ void FVulkanRayTracingCompactionRequestHandler::Update(FVulkanCommandListContext
 		{
 			FVulkanCommandBuffer& CmdBuffer = InCommandContext.GetCommandBuffer();
 
-			// Compact
+			// Emit a single AS build barrier once for the whole compaction batch instead of once per BLAS.
+			bool bEmittedCompactionBarrier = false;
 			for (int32 BLASIndex = 0; BLASIndex < ActiveBLASes.Num(); ++BLASIndex)
 			{
 				if (ActiveRequests[BLASIndex] != nullptr)
 				{
+					if (!bEmittedCompactionBarrier)
+					{
+						AddAccelerationStructureBuildBarrier(CmdBuffer.GetHandle());
+						bEmittedCompactionBarrier = true;
+					}
 					ActiveRequests[BLASIndex]->CompactAccelerationStructure(CmdBuffer, QueryPool->QueryOutput[BLASIndex]);
 				}
 			}

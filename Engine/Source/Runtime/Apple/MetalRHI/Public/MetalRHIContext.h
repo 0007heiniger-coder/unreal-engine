@@ -178,7 +178,7 @@ public:
 	void CopyAndCompactAccelerationStructure(MTLAccelerationStructurePtr AccelerationStructureSrc, MTLAccelerationStructurePtr AccelerationStructureDest);
 	
 	void BuildAccelerationStructure(FMetalBufferPtr CurInstanceBuffer, uint32_t InstanceBufferOffset, FMetalBufferPtr ScratchBuffer, 
-									uint32_t ScratchBufferOffset, FMetalBufferPtr HitGroupContributionsBuffer, uint32_t HitGroupContributionsBufferOffset, uint32_t MaxNumInstances, FMetalAccelerationStructure* AS);
+									uint32_t ScratchBufferOffset, FMetalBufferPtr HitGroupContributionsBuffer, uint32_t HitGroupContributionsBufferOffset, uint32_t MaxNumInstances, FMetalAccelerationStructure* AS, ERayTracingAccelerationStructureFlags BuildFlags = ERayTracingAccelerationStructureFlags::None);
 	void BuildAccelerationStructure(MTLAccelerationStructurePtr AS, MTL::AccelerationStructureDescriptor* Descriptor,
 									FMetalBufferPtr ScratchBuffer, uint32_t ScratchBufferOffset);
 	
@@ -207,7 +207,7 @@ public:
 #endif
 	
 	void PushDescriptorUpdates();
-	void InsertComputeMemoryBarrier();
+	void InsertComputeMemoryBarrier(MTL::BarrierScope Scope = MTL::BarrierScope(MTL::BarrierScopeBuffers | MTL::BarrierScopeTextures));
 	
 	enum class EPhase
 	{

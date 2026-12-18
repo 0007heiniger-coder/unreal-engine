@@ -132,7 +132,7 @@ typedef FAndroidTypes FPlatformTypes;
 
 // Enable to set thread nice values when setting runnable thread priorities
 #ifndef ANDROID_USE_NICE_VALUE_THREADPRIORITY
-	#define ANDROID_USE_NICE_VALUE_THREADPRIORITY 0
+	#define ANDROID_USE_NICE_VALUE_THREADPRIORITY 1
 #endif
 
 // Function type macros.

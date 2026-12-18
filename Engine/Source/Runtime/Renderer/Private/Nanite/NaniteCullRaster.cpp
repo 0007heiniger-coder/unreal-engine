@@ -869,6 +869,11 @@ class FInstanceCull_CS : public FNaniteGlobalShader
 			return false;
 		}
 
+		if (PermutationVector.Get<FMaterialCacheDim>() && !IsMaterialCacheEnabled(Parameters.Platform))
+		{
+			return false;
+		}
+
 		// Skip permutations targeting other culling passes, as they are covered in the specialized VSM instance cull, disable when FUseGroupWorkBufferDim, since that needs all choices 
 		if (PermutationVector.Get<FVirtualTextureTargetDim>() 
 			&& PermutationVector.Get<FCullingPassDim>() != CULLING_PASS_OCCLUSION_POST 
@@ -1031,6 +1036,11 @@ class FNodeAndClusterCull_CS : public FNaniteGlobalShader
 		}
 
 		if (PermutationVector.Get<FCullSimpleDim>() && (PermutationVector.Get<FSplineDeformDim>() || PermutationVector.Get<FMaterialCacheDim>()))
+		{
+			return false;
+		}
+
+		if (PermutationVector.Get<FMaterialCacheDim>() && !IsMaterialCacheEnabled(Parameters.Platform))
 		{
 			return false;
 		}
@@ -1199,6 +1209,11 @@ class FRasterBinBuild_CS : public FNaniteGlobalShader
 
 		// VSM is always multi-view
 		if (PermutationVector.Get<FVirtualTextureTargetDim>() && !PermutationVector.Get<FMultiViewDim>())
+		{
+			return false;
+		}
+
+		if (PermutationVector.Get<FMaterialCacheDim>() && !IsMaterialCacheEnabled(Parameters.Platform))
 		{
 			return false;
 		}
@@ -1373,6 +1388,11 @@ class FPatchSplitCS : public FNaniteGlobalShader
 		}
 
 		if (PermutationVector.Get<FSkinningDim>() && !NaniteSkinnedMeshesSupported())
+		{
+			return false;
+		}
+
+		if (PermutationVector.Get<FMaterialCacheDim>() && !IsMaterialCacheEnabled(Parameters.Platform))
 		{
 			return false;
 		}
@@ -1557,6 +1577,11 @@ class FMicropolyRasterizeCS : public FNaniteMaterialShader
 		
 		// Only some platforms support native 64-bit atomics or 32-bit two-pass VisBuffer raster.
 		if (!NaniteSupportsVisBufferRaster(Parameters.Platform))
+		{
+			return false;
+		}
+
+		if (PermutationVector.Get<FMaterialCacheDim>() && !IsMaterialCacheEnabled(Parameters.Platform))
 		{
 			return false;
 		}
@@ -1855,6 +1880,11 @@ class FHWRasterizeVS : public FNaniteMaterialShader
 			return false;
 		}
 
+		if (PermutationVector.Get<FMaterialCacheDim>() && !IsMaterialCacheEnabled(Parameters.Platform))
+		{
+			return false;
+		}
+
 		if (PermutationVector.Get<FPrimShaderDim>() && !FDataDrivenShaderPlatformInfo::GetSupportsPrimitiveShaders(Parameters.Platform))
 		{
 			// Only some platforms support primitive shaders.
@@ -2007,6 +2037,11 @@ class FHWRasterizeMS : public FNaniteMaterialShader
 
 		// Only some platforms support native 64-bit atomics or 32-bit two-pass VisBuffer raster.
 		if (!NaniteSupportsVisBufferRaster(Parameters.Platform))
+		{
+			return false;
+		}
+
+		if (PermutationVector.Get<FMaterialCacheDim>() && !IsMaterialCacheEnabled(Parameters.Platform))
 		{
 			return false;
 		}
@@ -2182,6 +2217,11 @@ public:
 
 		// Only some platforms support native 64-bit atomics or 32-bit two-pass VisBuffer raster.
 		if (!NaniteSupportsVisBufferRaster(Parameters.Platform))
+		{
+			return false;
+		}
+
+		if (PermutationVector.Get<FMaterialCacheDim>() && !IsMaterialCacheEnabled(Parameters.Platform))
 		{
 			return false;
 		}
@@ -7193,7 +7233,7 @@ void FRenderer::DrawGeometry(
 	{
 		const uint32 MaxNodes					= FGlobalResources::GetMaxNodes();
 		const uint32 MainCandidateNodeSize 		= FGlobalResources::GetCandidateNodeSize(false);
-		const uint32 PostCandidateNodeSize 		= FGlobalResources::GetCandidateNodeSize(true);
+		const uint32 PostCandidateNodeSize 		= Configuration.bTwoPassOcclusion ? FGlobalResources::GetCandidateNodeSize(true) : 0u;
 		const FRDGBufferDesc CandidateNodesDesc = FRDGBufferDesc::CreateByteAddressDesc( MaxNodes * ( MainCandidateNodeSize + PostCandidateNodeSize ) );
 
 		CandidateNodesBuffer = GraphBuilder.CreateBuffer( CandidateNodesDesc, TEXT("Nanite.CandidatesNodesBuffer") );

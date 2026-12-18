@@ -66,6 +66,7 @@ namespace MegaLights
 	bool UseHardwareRayTracing(const FSceneViewFamily& ViewFamily);
 	bool ShouldCompileShaders(EShaderPlatform ShaderPlatform);
 	bool ShouldCompileShadersForReferenceMode(EShaderPlatform ShaderPlatform, bool HasEditorOnlyData);
+	bool ShouldCompileShadersForDebugMode(EShaderPlatform ShaderPlatform, bool HasEditorOnlyData);
 
 	bool UseHairVoxelTraces(const FViewInfo& View);
 	bool UseFarField(const FSceneViewFamily& ViewFamily);

@@ -13,6 +13,11 @@ public class MobileParityBenchTarget : TargetRules
 		IncludeOrderVersion = EngineIncludeOrderVersion.Unreal5_9;
 		ExtraModuleNames.Add("MobileParityBench");
 
+		if (Target.Platform == UnrealTargetPlatform.Android || Target.Platform == UnrealTargetPlatform.IOS)
+		{
+			ApplyTrimProfile("MobileHighEnd");
+		}
+
 		if (Target.Configuration == UnrealTargetConfiguration.Test || Target.Configuration == UnrealTargetConfiguration.Shipping)
 		{
 			bAllowLTCG = true;

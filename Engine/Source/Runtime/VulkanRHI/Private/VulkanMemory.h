@@ -182,6 +182,7 @@ namespace VulkanRHI
 			, bIsCached(0)
 			, bFreedBySystem(false)
 			, bDedicatedMemory(0)
+			, bDontCache(0)
 		{
 		}
 
@@ -227,6 +228,11 @@ namespace VulkanRHI
 			return MemoryTypeIndex;
 		}
 
+		inline void SetDontCache(bool bInDontCache)
+		{
+			bDontCache = bInDontCache ? 1 : 0;
+		}
+
 	protected:
 		VkDeviceSize Size;
 		VkDevice DeviceHandle;
@@ -238,6 +244,8 @@ namespace VulkanRHI
 		uint32 bIsCached : 1;
 		uint32 bFreedBySystem : 1;
 		uint32 bDedicatedMemory : 1;
+		uint32 bDontCache : 1;
+		uint32 bAllowDeviceAddress : 1;
 		uint32 : 0;
 
 
@@ -253,16 +261,20 @@ namespace VulkanRHI
 	{
 		uint32 MemoryTypeIndex;
 		VkDeviceSize BlockSize;
+		bool bAllowDeviceAddress;
 
 		bool operator==(const FDeviceMemoryBlockKey& Other) const
 		{
-			return MemoryTypeIndex == Other.MemoryTypeIndex &&  BlockSize == Other.BlockSize;
+			return MemoryTypeIndex == Other.MemoryTypeIndex
+				&& BlockSize == Other.BlockSize
+				&& bAllowDeviceAddress == Other.bAllowDeviceAddress;
 		}
 	};
 
 	FORCEINLINE uint32 GetTypeHash(const FDeviceMemoryBlockKey& BlockKey)
 	{
-		return HashCombine(FCrc::TypeCrc32(BlockKey.MemoryTypeIndex), FCrc::TypeCrc32(BlockKey.BlockSize));
+		uint32 Hash = HashCombine(FCrc::TypeCrc32(BlockKey.MemoryTypeIndex), FCrc::TypeCrc32(BlockKey.BlockSize));
+		return HashCombine(Hash, FCrc::TypeCrc32(BlockKey.bAllowDeviceAddress));
 	}
 
 	struct FDeviceMemoryBlock
@@ -318,8 +330,8 @@ namespace VulkanRHI
 
 
 		// bCanFail means an allocation failing is not a fatal error, just returns nullptr
-		FDeviceMemoryAllocation* Alloc(bool bCanFail, VkDeviceSize AllocationSize, uint32 MemoryTypeIndex, void* DedicatedAllocateInfo, float Priority, bool bExternal, const char* File, uint32 Line);
-		FDeviceMemoryAllocation* Alloc(bool bCanFail, VkDeviceSize AllocationSize, uint32 MemoryTypeBits, VkMemoryPropertyFlags MemoryPropertyFlags, void* DedicatedAllocateInfo, float Priority, bool bExternal, const char* File, uint32 Line);
+		FDeviceMemoryAllocation* Alloc(bool bCanFail, VkDeviceSize AllocationSize, uint32 MemoryTypeIndex, void* DedicatedAllocateInfo, float Priority, bool bExternal, const char* File, uint32 Line, bool bAllowDeviceAddress = true);
+		FDeviceMemoryAllocation* Alloc(bool bCanFail, VkDeviceSize AllocationSize, uint32 MemoryTypeBits, VkMemoryPropertyFlags MemoryPropertyFlags, void* DedicatedAllocateInfo, float Priority, bool bExternal, const char* File, uint32 Line, bool bAllowDeviceAddress = true);
 
 		// Sets the Allocation to nullptr
 		void Free(FDeviceMemoryAllocation*& Allocation);
@@ -759,6 +771,7 @@ namespace VulkanRHI
 	public:
 		bool AllocateBufferMemory(FVulkanAllocation& OutAllocation, VkBuffer InBuffer, EVulkanAllocationFlags InAllocFlags, const TCHAR* InDebugName, uint32 InForceMinAlignment = 1);
 		bool AllocateTransientHeapMemory(FVulkanAllocation& OutAllocation, VkBuffer InBuffer, uint32 InAllowedTypeBits, VkMemoryPropertyFlags InMemoryPropertyFlags, uint32 InForceMinAlignment, const TCHAR* InDebugName);
+		bool AllocateTransientHeapImageMemory(FVulkanAllocation& OutAllocation, uint64 InSize, uint32 InAllowedTypeBits, uint32 InForceMinAlignment, const TCHAR* InDebugName);
 
 		void RegisterSubresourceAllocator(FVulkanSubresourceAllocator* SubresourceAllocator);
 		void UnregisterSubresourceAllocator(FVulkanSubresourceAllocator* SubresourceAllocator);
@@ -817,6 +830,16 @@ namespace VulkanRHI
 
 		constexpr static uint32 BufferSizes[(int32)EPoolSizes::SizesCount + 1] =
 		{
+#if PLATFORM_ANDROID
+			64 * 1024,
+			64 * 1024,
+			128 * 1024,
+			128 * 1024,
+			256 * 1024,
+			256 * 1024,
+			512 * 1024,
+			512 * 1024,
+#else
 // 			64 * 1024,
 // 			64 * 1024,
 			128 * 1024,
@@ -827,6 +850,7 @@ namespace VulkanRHI
 			512 * 1024,
 			1024 * 1024,
 			1 * 1024 * 1024,
+#endif
 		};
 
 		EPoolSizes GetPoolTypeForAlloc(uint32 Size, uint32 Alignment)
@@ -976,6 +1000,7 @@ namespace VulkanRHI
 			TArray<FVulkanSyncPointRef> SyncPoints;
 			std::atomic<uint32> References = 0;
 			std::atomic<uint32> CurrentOffset = 0;
+			uint32 LastUsedFrame = 0;
 		};
 
 		struct FInternalAlloc

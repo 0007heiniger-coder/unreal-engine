@@ -1202,9 +1202,26 @@ FLightGrid LightGridInjection(
 	FRDGBufferSRVRef ParentCulledLightDataGridSRV,
 	uint32 ParentGridSizeFactor)
 {
-	const uint32 NumCulledLightEntries = MaxNumCells * GMaxCulledLightsPerCell;
+	// Only shrink the culled light data allocation when single-pass stereo is inactive (stereo offsets the
+	// secondary view by MaxNumCells * GMaxCulledLightsPerCell) and when the resolved shader permutation
+	// actually uses linked-list compaction instead of fixed-stride per-cell slots.
+	const bool bResolvedUseLinkedList = [&View]() -> bool
+	{
+		if (UseSpecializationConstants(View.GetShaderPlatform()))
+		{
+			return GLightLinkedListCulling != 0;
+		}
+		const bool bIsWebReduced = IsWebReducedGlobalShaderPlatform(View.GetShaderPlatform());
+		const bool bIsWebGpuReduced = bIsWebReduced && IsWebGPUShaderPlatform(View.GetShaderPlatform());
+		const bool bIsMobileReducedNoLinkedList = bIsWebReduced && !bIsWebGpuReduced;
+		return bIsMobileReducedNoLinkedList ? false : (GLightLinkedListCulling != 0 || bIsWebGpuReduced);
+	}();
+	const uint32 EffectiveMaxLightsPerCell = (bResolvedUseLinkedList && !View.bIsSinglePassStereo)
+		? FMath::Min<uint32>(GMaxCulledLightsPerCell, FMath::Max<uint32>(1u, NumLocalLights + NumReflectionCaptures))
+		: (uint32)GMaxCulledLightsPerCell;
+	const uint32 NumCulledLightEntries = MaxNumCells * EffectiveMaxLightsPerCell;
 
-	uint32 NumCulledLightLinks = MaxNumCells * GMaxCulledLightsPerCell;
+	uint32 NumCulledLightLinks = MaxNumCells * EffectiveMaxLightsPerCell;
 	
 	if (bThreadGroupPerCell)
 	{

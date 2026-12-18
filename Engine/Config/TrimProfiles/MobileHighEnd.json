@@ -1,0 +1,149 @@
+{
+	"Description": "UE 5.9 trim profile for high-end SM5/SM6 mobile games (Android Vulkan SM5 & iOS Metal SM5/SM6 with Nanite, Lumen, VSM, and MegaLights). Preserves 100% rendering parity and keeps hot Renderer/RHI/Core/Nanite/Lumen/VSM modules at -O3 while optimizing cold modules for size (-Oz/-Os), stripping 100+ unused default Engine plugins and unused audio/replay/VR/Mass/Chaos-destruction runtime modules, packing FUObjectItem, and tightening allocator OS caches. Opt in from Target.cs: ApplyTrimProfile(\"MobileHighEnd\"); any game needing extra plugins (e.g. Niagara, ControlRig) enables them in its .uproject or Target.cs.",
+	"bAllowEnginePluginsEnabledByDefault": false,
+	"// EnablePlugins": "Universal minimal runtime plugin set for high-end mobile games; platform selectors and media players are added per platform below.",
+	"EnablePlugins": [
+		"EnhancedInput",
+		"ACLPlugin"
+	],
+	"bDisabledPluginsOverrideDependencies": true,
+	"bExcludeEngineTestModules": true,
+	"bCompileCEF3": false,
+	"bWithServerCode": false,
+	"bCompileNavmeshSegmentLinks": false,
+	"bCompileNavmeshClusterLinks": false,
+	"bCompileChaosVisualDebuggerSupport": false,
+	"bCompileRewindDebuggerSupport": false,
+	"bWithPerfCounters": false,
+	"bCompileAsioSSLSupport": false,
+	"bCompileIoStoreOnDemand": false,
+	"bEnableTraceSecureConnection": false,
+	"bCompileWithAccessibilitySupport": false,
+	"OptimizationLevel": "Speed",
+	"bIdenticalCodeFolding": true,
+	"bWithGCBarrier": false,
+	"OptimizeForSizeModules": [
+		"Json",
+		"JsonUtilities",
+		"XmlParser",
+		"HTTP",
+		"SSL",
+		"Sockets",
+		"Networking",
+		"NetCore",
+		"Messaging",
+		"IrisCore",
+		"TypedElementFramework",
+		"TypedElementRuntime",
+		"NNE",
+		"ChaosVDRuntime",
+		"GameplayTags",
+		"ImageCore",
+		"TimeManagement",
+		"Constraints",
+		"LevelSequence",
+		"CookOnTheFly",
+		"Analytics",
+		"AnalyticsET",
+		"AssetRegistry",
+		"PakFile",
+		"SandboxFile",
+		"InstallBundleManager",
+		"Projects",
+		"Serialization",
+		"DeveloperSettings",
+		"EngineSettings",
+		"MoviePlayer",
+		"MoviePlayerProxy",
+		"Overlay",
+		"PreLoadScreen",
+		"BuildSettings",
+		"ImageWrapper",
+		"ClothingSystemRuntimeInterface",
+		"CinematicCamera",
+		"Media",
+		"MediaAssets",
+		"MediaUtils",
+		"AudioExtensions",
+		"Icmp",
+		"SessionServices",
+		"HeadMountedDisplay",
+		"MRMesh",
+		"SynthBenchmark"
+	],
+	"OptimizeForSizeAndSpeedModules": [
+		"Slate",
+		"SlateRHIRenderer",
+		"UMG",
+		"MovieScene",
+		"MovieSceneTracks",
+		"NavigationSystem",
+		"AIModule",
+		"Landscape",
+		"Foliage",
+		"GeometryCore",
+		"MeshDescription",
+		"StaticMeshDescription",
+		"SkeletalMeshDescription",
+		"EnhancedInput"
+	],
+	"GlobalDefinitions": [
+		"AGGRESSIVE_MEMORY_SAVING=1",
+		"UE_PACK_FUOBJECT_ITEM=1",
+		"UE_MOBILE_LEAN_AUDIO_DECODERS=1",
+		"UE_MOBILE_LEAN_RUNTIME=1",
+		"LIBSAMPLERATE_WITHOUT_SINC=1",
+		"UE_MB3_MAX_CACHED_OS_FREES_BYTE_LIMIT=8388608"
+	],
+	"Platforms": {
+		"Android": {
+			"EnablePlugins": [
+				"AndroidDeviceProfileSelector",
+				"AndroidPermission",
+				"AndroidMedia",
+				"AndroidMoviePlayer"
+			],
+			"OptimizeForSizeModules": [
+				"AndroidLocalNotification",
+				"AndroidRuntimeSettings",
+				"AndroidDeviceProfileSelector",
+				"AndroidDeviceProfileSelectorRuntime",
+				"AndroidPermission",
+				"AndroidMedia",
+				"AndroidMoviePlayer"
+			],
+			"Shipping": {
+				"bAllowLTCG": true,
+				"bPreferThinLTO": true,
+				"GlobalDefinitions": [
+					"UE_ANDROID_NO_UNWIND_TABLES=1"
+				]
+			}
+		},
+		"IOS": {
+			"EnablePlugins": [
+				"IOSDeviceProfileSelector",
+				"AvfMedia",
+				"AppleMoviePlayer"
+			],
+			"OptimizeForSizeModules": [
+				"IOSRuntimeSettings",
+				"IOSDeviceProfileSelector",
+				"IOSLocalNotification",
+				"AvfMedia",
+				"AppleMoviePlayer"
+			],
+			"Shipping": {
+				"bAllowLTCG": true,
+				"bPreferThinLTO": true
+			}
+		}
+	},
+	"Shipping": {
+		"bUseAdaptiveUnityBuild": false,
+		"bUseGameplayDebugger": false,
+		"GlobalDefinitions": [
+			"UE_WITH_CVAR_HELP_TEXT=0"
+		]
+	}
+}

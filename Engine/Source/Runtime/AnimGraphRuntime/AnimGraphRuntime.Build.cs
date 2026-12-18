@@ -31,9 +31,11 @@ public class AnimGraphRuntime : ModuleRules
                 "Eigen"
                 );
 
-		bool bUseLeanAndroidRuntime = Target.Platform == UnrealTargetPlatform.Android
-			&& Target.GlobalDefinitions.Contains("UE_ANDROID_LEAN_RUNTIME=1");
-		if (!bUseLeanAndroidRuntime)
+		bool bUseLeanMobileRuntime = (Target.Platform == UnrealTargetPlatform.Android
+				&& Target.GlobalDefinitions.Contains("UE_ANDROID_LEAN_RUNTIME=1"))
+			|| ((Target.Platform == UnrealTargetPlatform.Android || Target.Platform == UnrealTargetPlatform.IOS)
+				&& Target.GlobalDefinitions.Contains("UE_MOBILE_LEAN_RUNTIME=1"));
+		if (!bUseLeanMobileRuntime)
 		{
 			PublicDependencyModuleNames.AddRange(
 				new string[] {

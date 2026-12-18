@@ -74,11 +74,11 @@ FMetalCommandEncoder::FMetalCommandEncoder(FMetalDevice& MetalDevice, FMetalComm
 	, RenderPassDesc(nullptr)
 	, EncoderFence(nullptr)
 	, EncoderNum(0)
+	, EncoderSerial(0)
 	, CmdBufIndex(0)
 {
 	for (uint32 Frequency = 0; Frequency < uint32(MTL::FunctionTypeObject)+1; Frequency++)
 	{
-		FMemory::Memzero(ShaderBuffers[Frequency].ReferencedResources);
 		FMemory::Memzero(ShaderBuffers[Frequency].Bytes);
 		FMemory::Memzero(ShaderBuffers[Frequency].Offsets);
 		FMemory::Memzero(ShaderBuffers[Frequency].Lengths);
@@ -120,9 +120,9 @@ void FMetalCommandEncoder::Release(void)
 		for (uint32 i = 0; i < ML_MaxBuffers; i++)
 		{
 			ShaderBuffers[Frequency].Buffers[i] = nullptr;
+			ShaderBuffers[Frequency].ReferencedResources[i].Empty();
 		}
 		FMemory::Memzero(ShaderBuffers[Frequency].Bytes);
-		FMemory::Memzero(ShaderBuffers[Frequency].ReferencedResources);
 		FMemory::Memzero(ShaderBuffers[Frequency].Offsets);
 		FMemory::Memzero(ShaderBuffers[Frequency].Lengths);
 		FMemory::Memzero(ShaderBuffers[Frequency].Usage);
@@ -159,6 +159,7 @@ void FMetalCommandEncoder::Reset(void)
 		for (uint32 i = 0; i < ML_MaxBuffers; i++)
 		{
 			ShaderBuffers[Frequency].Buffers[i] = nullptr;
+			ShaderBuffers[Frequency].ReferencedResources[i].Reset();
 		}
 #if METAL_RHI_RAYTRACING
 		for (uint32 i = 0; i < ML_MaxBuffers; i++)
@@ -167,7 +168,6 @@ void FMetalCommandEncoder::Reset(void)
 		}
 #endif // METAL_RHI_RAYTRACING
     	FMemory::Memzero(ShaderBuffers[Frequency].Bytes);
-		FMemory::Memzero(ShaderBuffers[Frequency].ReferencedResources);
 		FMemory::Memzero(ShaderBuffers[Frequency].Offsets);
 		FMemory::Memzero(ShaderBuffers[Frequency].Lengths);
 		FMemory::Memzero(ShaderBuffers[Frequency].Usage);
@@ -188,8 +188,8 @@ void FMetalCommandEncoder::ResetLive(void)
 		for (uint32 i = 0; i < ML_MaxBuffers; i++)
 		{
 			ShaderBuffers[Frequency].Buffers[i] = nullptr;
+			ShaderBuffers[Frequency].ReferencedResources[i].Reset();
 		}
-		FMemory::Memzero(ShaderBuffers[Frequency].ReferencedResources);
 		FMemory::Memzero(ShaderBuffers[Frequency].Bytes);
 		FMemory::Memzero(ShaderBuffers[Frequency].Offsets);
 		FMemory::Memzero(ShaderBuffers[Frequency].Lengths);
@@ -386,6 +386,8 @@ void FMetalCommandEncoder::BeginRenderCommandEncoding(FMetalCounterSampler* Samp
 	
     RenderCommandEncoder = NS::RetainPtr(CommandBuffer->GetMTLCmdBuffer()->renderCommandEncoder(RenderPassDesc));
 	EncoderNum++;
+	static TAtomic<uint64> GMetalEncoderSerial(0);
+	EncoderSerial = ++GMetalEncoderSerial;
 
 	check(!EncoderFence);
     NS::String* Label = nullptr;
@@ -413,6 +415,8 @@ void FMetalCommandEncoder::BeginRenderCommandEncoding(MTL::RenderPassDescriptor*
 	bIsParallelEncoding = true;
 	
 	EncoderNum++;
+	static TAtomic<uint64> GMetalParallelRenderEncoderSerial(0);
+	EncoderSerial = (1ull << 62) | (++GMetalParallelRenderEncoderSerial);
 
 	check(!EncoderFence);
 	NS::String* Label = nullptr;
@@ -472,6 +476,8 @@ MTLParallelRenderCommandEncoderPtr FMetalCommandEncoder::BeginParallelRenderComm
 	
 	ParallelRenderCommandEncoder = NS::RetainPtr(CommandBuffer->GetMTLCmdBuffer()->parallelRenderCommandEncoder(RenderPassDesc));
 	EncoderNum++;
+	static TAtomic<uint64> GMetalParallelParentEncoderSerial(0);
+	EncoderSerial = (2ull << 62) | (++GMetalParallelParentEncoderSerial);
 
 	check(!EncoderFence);
 	NS::String* Label = nullptr;
@@ -520,6 +526,8 @@ void FMetalCommandEncoder::BeginComputeCommandEncoding(MTL::DispatchType Dispatc
 	ComputePassDesc->release();
 	
 	EncoderNum++;
+	static TAtomic<uint64> GMetalComputeEncoderSerial(0);
+	EncoderSerial = (3ull << 62) | (++GMetalComputeEncoderSerial);
 	
 	check(!EncoderFence);
 	NS::String* Label = nullptr;
@@ -563,6 +571,8 @@ void FMetalCommandEncoder::BeginBlitCommandEncoding(FMetalCounterSampler* Sample
 	BlitPassDesc->release();
 	
 	EncoderNum++;
+	static TAtomic<uint64> GMetalBlitEncoderSerial(0);
+	EncoderSerial = (1ull << 61) | (++GMetalBlitEncoderSerial);
 	
 	check(!EncoderFence);
 	NS::String* Label = nullptr;
@@ -594,6 +604,8 @@ void FMetalCommandEncoder::BeginAccelerationStructureCommandEncoding(void)
 	}
 
 	EncoderNum++;
+	static TAtomic<uint64> GMetalASEncoderSerial(0);
+	EncoderSerial = (1ull << 60) | (++GMetalASEncoderSerial);
 
 	check(!EncoderFence);
 	NS::String* Label = nullptr;
@@ -1628,11 +1640,11 @@ void FMetalCommandEncoder::SetShaderBufferInternal(MTL::FunctionType Function, u
 	
 	bool bBufferHasBytes = Binding.Bytes[Index] != nullptr;
 	
-	TArray<TTuple<MTL::Resource*, MTL::ResourceUsage>> ReferencedResources = ShaderBuffers[uint32(Function)].ReferencedResources[Index];
+	const TArray<TTuple<MTL::Resource*, MTL::ResourceUsage>>& ReferencedResources = ShaderBuffers[uint32(Function)].ReferencedResources[Index];
 	switch (Function)
 	{
 	case MTL::FunctionTypeKernel:
-		for (TTuple<MTL::Resource*, MTL::ResourceUsage>& ReferencedResource : ReferencedResources)
+		for (const TTuple<MTL::Resource*, MTL::ResourceUsage>& ReferencedResource : ReferencedResources)
 		{
 			ComputeCommandEncoder->useResource(
 				ReferencedResource.Key,
@@ -1641,7 +1653,7 @@ void FMetalCommandEncoder::SetShaderBufferInternal(MTL::FunctionType Function, u
 		}
 		break;
 	case MTL::FunctionTypeVertex:
-		for (TTuple<MTL::Resource*, MTL::ResourceUsage>& ReferencedResource : ReferencedResources)
+		for (const TTuple<MTL::Resource*, MTL::ResourceUsage>& ReferencedResource : ReferencedResources)
 		{
 			RenderCommandEncoder->useResource(
 				ReferencedResource.Key,
@@ -1651,7 +1663,7 @@ void FMetalCommandEncoder::SetShaderBufferInternal(MTL::FunctionType Function, u
 		}
 		break;
 	case MTL::FunctionTypeFragment:
-		for (TTuple<MTL::Resource*, MTL::ResourceUsage>& ReferencedResource : ReferencedResources)
+		for (const TTuple<MTL::Resource*, MTL::ResourceUsage>& ReferencedResource : ReferencedResources)
 		{
 			RenderCommandEncoder->useResource(
 				ReferencedResource.Key,
@@ -1662,7 +1674,7 @@ void FMetalCommandEncoder::SetShaderBufferInternal(MTL::FunctionType Function, u
 		break;
 #if PLATFORM_SUPPORTS_MESH_SHADERS
     case MTL::FunctionTypeObject:
-        for (TTuple<MTL::Resource*, MTL::ResourceUsage>& ReferencedResource : ReferencedResources)
+        for (const TTuple<MTL::Resource*, MTL::ResourceUsage>& ReferencedResource : ReferencedResources)
 		{
 			RenderCommandEncoder->useResource(
 				ReferencedResource.Key,
@@ -1672,7 +1684,7 @@ void FMetalCommandEncoder::SetShaderBufferInternal(MTL::FunctionType Function, u
 		}
         break;
     case MTL::FunctionTypeMesh:
-       for (TTuple<MTL::Resource*, MTL::ResourceUsage>& ReferencedResource : ReferencedResources)
+       for (const TTuple<MTL::Resource*, MTL::ResourceUsage>& ReferencedResource : ReferencedResources)
 		{
 			RenderCommandEncoder->useResource(
 				ReferencedResource.Key,

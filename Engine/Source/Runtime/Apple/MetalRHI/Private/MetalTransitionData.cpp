@@ -38,13 +38,39 @@ void FMetalTransitionData::BeginResourceTransitions() const
 {
 }
 
-void FMetalTransitionData::EndResourceTransitions(FMetalCommandEncoder& CurrentEncoder, bool& UAVBarrier) const
+static FORCEINLINE MTL::BarrierScope GetComputeBarrierScopeForInfo(const FRHITransitionInfo& Info)
+{
+	switch (Info.Type)
+	{
+	case FRHITransitionInfo::EType::UAV:
+	{
+		FMetalUnorderedAccessView* UAV = ResourceCast(Info.UAV);
+		if (UAV && UAV->IsTexture())
+		{
+			return MTL::BarrierScopeTextures;
+		}
+		// Buffer UAVs may be bound as typed texture-buffer views (EMetalType::TextureBufferBacked),
+		// so include BarrierScopeTextures alongside BarrierScopeBuffers for strict ordering.
+		return MTL::BarrierScope(MTL::BarrierScopeBuffers | MTL::BarrierScopeTextures);
+	}
+	case FRHITransitionInfo::EType::Texture:
+		return MTL::BarrierScopeTextures;
+	case FRHITransitionInfo::EType::Buffer:
+		// Typed buffer SRVs/UAVs in Metal use buffer-backed MTL::Texture views.
+		return MTL::BarrierScope(MTL::BarrierScopeBuffers | MTL::BarrierScopeTextures);
+	case FRHITransitionInfo::EType::BVH:
+	default:
+		return MTL::BarrierScopeBuffers;
+	}
+}
+
+void FMetalTransitionData::EndResourceTransitions(FMetalCommandEncoder& CurrentEncoder, MTL::BarrierScope& OutBarrierScope) const
 {
 	check(SrcPipelines == DstPipelines);
 
 	if (bHasAliasingInfo)
 	{
-		UAVBarrier = true;
+		OutBarrierScope = MTL::BarrierScope(OutBarrierScope | MTL::BarrierScopeBuffers | MTL::BarrierScopeTextures);
 	}
 
 	for (const auto& Info : Infos)
@@ -56,18 +82,24 @@ void FMetalTransitionData::EndResourceTransitions(FMetalCommandEncoder& CurrentE
 
 		if (Info.AccessAfter == ERHIAccess::Discard)
 		{
-			UAVBarrier = UAVBarrier || bHasAliasingInfo || EnumHasAnyFlags(Info.AccessBefore, ERHIAccess::UAVMask);
+			if (EnumHasAnyFlags(Info.AccessBefore, ERHIAccess::UAVMask))
+			{
+				OutBarrierScope = MTL::BarrierScope(OutBarrierScope | GetComputeBarrierScopeForInfo(Info));
+			}
 			continue;
-		}
-
-		if (bHasAliasingInfo && Info.AccessBefore == ERHIAccess::Discard)
-		{
-			UAVBarrier = true;
 		}
 
 		checkf(Info.AccessAfter != ERHIAccess::Unknown, TEXT("Transitioning a resource to an unknown state is not allowed."));
 
-		UAVBarrier = UAVBarrier || EnumHasAnyFlags(Info.AccessBefore, ERHIAccess::UAVMask) || EnumHasAnyFlags(Info.AccessAfter, ERHIAccess::UAVMask);
+		// Skip UAV barrier only for non-aliased Discard -> UAV transitions (no prior producer/consumer dependency).
+		// Preserve barriers for Unknown -> UAV in case a persistent resource had untracked prior writes.
+		const bool bBeforeIsUAV = EnumHasAnyFlags(Info.AccessBefore, ERHIAccess::UAVMask);
+		const bool bAfterIsUAV = EnumHasAnyFlags(Info.AccessAfter, ERHIAccess::UAVMask);
+		const bool bNeedsUAVBarrier = bBeforeIsUAV || (bAfterIsUAV && (bHasAliasingInfo || Info.AccessBefore != ERHIAccess::Discard));
+		if (bNeedsUAVBarrier)
+		{
+			OutBarrierScope = MTL::BarrierScope(OutBarrierScope | GetComputeBarrierScopeForInfo(Info));
+		}
 		
 		switch (Info.Type)
 		{
@@ -142,23 +174,23 @@ void FMetalRHICommandContext::RHIBeginTransitions(TArrayView<const FRHITransitio
 
 void FMetalRHICommandContext::RHIEndTransitions(TArrayView<const FRHITransition*> Transitions)
 {
-	bool UAVBarrier = false;
+	MTL::BarrierScope BarrierScope = MTL::BarrierScope(0);
 	
 	for (auto Transition : Transitions)
 	{
-		Transition->GetPrivateData<FMetalTransitionData>()->EndResourceTransitions(CurrentEncoder, UAVBarrier);
+		Transition->GetPrivateData<FMetalTransitionData>()->EndResourceTransitions(CurrentEncoder, BarrierScope);
 	}
 	
-	if (UAVBarrier)
+	if (BarrierScope != MTL::BarrierScope(0))
 	{
-		InsertComputeMemoryBarrier();
+		InsertComputeMemoryBarrier(BarrierScope);
 	}
 }
 
-void FMetalRHICommandContext::InsertComputeMemoryBarrier()
+void FMetalRHICommandContext::InsertComputeMemoryBarrier(MTL::BarrierScope Scope)
 {
-	if (CurrentEncoder.IsComputeCommandEncoderActive())
+	if (CurrentEncoder.IsComputeCommandEncoderActive() && Scope != MTL::BarrierScope(0))
 	{
-		CurrentEncoder.GetComputeCommandEncoder()->memoryBarrier(MTL::BarrierScopeBuffers | MTL::BarrierScopeTextures);
+		CurrentEncoder.GetComputeCommandEncoder()->memoryBarrier(Scope);
 	}
 }

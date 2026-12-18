@@ -133,6 +133,11 @@ class FGenerateLightSamplesCS : public FGlobalShader
 			return false;
 		}
 
+		if (PermutationVector.Get<FDebugMode>() && !MegaLights::ShouldCompileShadersForDebugMode(Parameters.Platform, EnumHasAllFlags(Parameters.Flags, EShaderPermutationFlags::HasEditorOnlyData)))
+		{
+			return false;
+		}
+
 		if (PermutationVector.Get<FReferenceMode>() && !MegaLights::ShouldCompileShadersForReferenceMode(Parameters.Platform, EnumHasAllFlags(Parameters.Flags, EShaderPermutationFlags::HasEditorOnlyData)))
 		{
 			return false;
@@ -240,6 +245,15 @@ class FVolumeGenerateLightSamplesCS : public FGlobalShader
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
+		FPermutationDomain PermutationVector(Parameters.PermutationId);
+		if (PermutationVector.Get<FDebugMode>() && !MegaLights::ShouldCompileShadersForDebugMode(Parameters.Platform, EnumHasAllFlags(Parameters.Flags, EShaderPermutationFlags::HasEditorOnlyData)))
+		{
+			return false;
+		}
+		if (PermutationVector.Get<FReferenceMode>() && !MegaLights::ShouldCompileShadersForReferenceMode(Parameters.Platform, EnumHasAllFlags(Parameters.Flags, EShaderPermutationFlags::HasEditorOnlyData)))
+		{
+			return false;
+		}
 		return MegaLights::ShouldCompileShaders(Parameters.Platform);
 	}
 
@@ -307,6 +321,11 @@ class FClearLightSamplesCS : public FGlobalShader
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
+		FPermutationDomain PermutationVector(Parameters.PermutationId);
+		if (PermutationVector.Get<FDebugMode>() && !MegaLights::ShouldCompileShadersForDebugMode(Parameters.Platform, EnumHasAllFlags(Parameters.Flags, EShaderPermutationFlags::HasEditorOnlyData)))
+		{
+			return false;
+		}
 		return MegaLights::ShouldCompileShaders(Parameters.Platform);
 	}
 

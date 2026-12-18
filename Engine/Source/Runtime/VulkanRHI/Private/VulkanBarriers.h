@@ -42,5 +42,6 @@ struct FVulkanTransitionData
 	ERHIPipeline SrcPipelines, DstPipelines;
 	TRefCountPtr<FVulkanSemaphore> Semaphore;  // used for cross queue
 	VkEvent EventHandle = VK_NULL_HANDLE;  // used for split barriers
+	bool bHasAliasingInfo = false;
 	TArray<FRHITransitionInfo> TransitionInfos;
 };

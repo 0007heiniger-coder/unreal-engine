@@ -324,6 +324,11 @@ class FDenoiserTemporalCS : public FGlobalShader
 			return false;
 		}
 
+		if (PermutationVector.Get<FDebugMode>() && !MegaLights::ShouldCompileShadersForDebugMode(Parameters.Platform, EnumHasAllFlags(Parameters.Flags, EShaderPermutationFlags::HasEditorOnlyData)))
+		{
+			return false;
+		}
+
 		return MegaLights::ShouldCompileShaders(Parameters.Platform);
 	}
 
@@ -441,6 +446,11 @@ class FDenoiserSpatialCS : public FGlobalShader
 			return false;
 		}
 
+		if (PermutationVector.Get<FDebugMode>() && !MegaLights::ShouldCompileShadersForDebugMode(Parameters.Platform, EnumHasAllFlags(Parameters.Flags, EShaderPermutationFlags::HasEditorOnlyData)))
+		{
+			return false;
+		}
+
 		// Non-additive write-only fallback is only needed on non-SM6 Vulkan Android platforms lacking TypedUAVLoad on SceneColor
 		if (!PermutationVector.Get<FAdditiveWriteToSceneColor>()
 			&& EMegaLightsInput(PermutationVector.Get<FInputType>()) != EMegaLightsInput::FrontLayerTranslucency
@@ -495,7 +505,8 @@ void FMegaLightsViewContext::DenoiseLighting(FRDGTextureRef OutputColorTarget, E
 	FRDGTextureRef SceneColorBeforeDenoising = nullptr;
 
 	const bool bUseHistorySpatialVariance = MegaLights::UseHistorySpatialVariance(InputType);
-	const bool bVisualize = MegaLights::ShouldAddVisualizePostProcessingPass(View);
+	const bool bVisualize = MegaLights::ShouldCompileShadersForDebugMode(View.GetShaderPlatform(), WITH_EDITORONLY_DATA)
+		&& MegaLights::ShouldAddVisualizePostProcessingPass(View);
 
 	if (bTemporal)
 	{

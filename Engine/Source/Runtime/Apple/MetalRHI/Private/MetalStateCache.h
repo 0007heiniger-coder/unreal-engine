@@ -322,6 +322,14 @@ private:
 	TStaticArray<TSet<MTL::Heap*>, EMetalShaderStages::Num> HeapsUsedByStage;
 	TStaticArray<TSet<MTL::Resource*>, EMetalShaderStages::Num> RWResourcesByStage;
 	TStaticArray<TSet<MTL::Resource*>, EMetalShaderStages::Num> ROResourcesByStage;
+
+	// Per-encoder heap residency tracking and reusable scratch arrays so repeated draws/dispatches
+	// within the same Metal command encoder skip redundant useHeaps calls and TSet::Array() allocations.
+	TStaticArray<TSet<MTL::Heap*>, EMetalShaderStages::Num> ResidentHeapsByStage;
+	TArray<MTL::Heap*> ScratchHeapsToFlush;
+	TArray<MTL::Resource*> ScratchResourcesToFlush;
+	uint64 ResidencyEncoderSerial = 0;
+	void ResetEncoderResidencyCache();
 #endif
 
 	FMetalQueryBufferRef VisibilityResults;

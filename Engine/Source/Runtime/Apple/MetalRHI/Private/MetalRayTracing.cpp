@@ -1772,8 +1772,11 @@ void FMetalRayTracingCompactionRequestHandler::Update(FMetalRHICommandContext& C
 			}
 		}
 		
-		CompactionQuerySyncPoint = Context.GetContextSyncPoint();
-		CompactionQuerySyncPoint->AddRef();
+		if (!ActiveRequests.IsEmpty())
+		{
+			CompactionQuerySyncPoint = Context.GetContextSyncPoint();
+			CompactionQuerySyncPoint->AddRef();
+		}
 	}
 }
 
@@ -1928,12 +1931,27 @@ FRayTracingAccelerationStructureSize FMetalDynamicRHI::RHICalcRayTracingGeometry
 	return Ret;
 }
 
+static uint32 GetMetalTLASUsageFlags(ERayTracingAccelerationStructureFlags BuildFlags)
+{
+	uint32 Usage = MTL::AccelerationStructureUsageNone;
+	if (EnumHasAnyFlags(BuildFlags, ERayTracingAccelerationStructureFlags::AllowUpdate))
+	{
+		Usage |= MTL::AccelerationStructureUsageRefit;
+	}
+	if (EnumHasAnyFlags(BuildFlags, ERayTracingAccelerationStructureFlags::FastBuild))
+	{
+		Usage |= MTL::AccelerationStructureUsagePreferFastBuild;
+	}
+	return Usage;
+}
+
 FRayTracingAccelerationStructureSize FMetalDynamicRHI::RHICalcRayTracingSceneSize(const FRayTracingSceneInitializer& Initializer)
 {
     MTL_SCOPED_AUTORELEASE_POOL;
     
     MTL::InstanceAccelerationStructureDescriptor* InstanceDescriptor = MTL::InstanceAccelerationStructureDescriptor::descriptor();
     InstanceDescriptor->setInstanceCount(Initializer.MaxNumInstances);
+    InstanceDescriptor->setUsage(GetMetalTLASUsageFlags(Initializer.BuildFlags));
 
     return CalcRayTracingGeometrySize(*Device, InstanceDescriptor);
 }
@@ -2373,6 +2391,7 @@ FMetalRayTracingScene::FMetalRayTracingScene(FMetalDevice& InDevice, FRayTracing
 {
 	MTL::InstanceAccelerationStructureDescriptor* InstanceDescriptor = MTL::InstanceAccelerationStructureDescriptor::alloc()->init();
 	InstanceDescriptor->setInstanceCount(Initializer.MaxNumInstances);
+	InstanceDescriptor->setUsage(GetMetalTLASUsageFlags(Initializer.BuildFlags));
 
 	SizeInfo = CalcRayTracingGeometrySize(Device, InstanceDescriptor);
 	
@@ -2408,7 +2427,7 @@ uint64 FMetalRayTracingGeometry::GetGPUAddress() const
 void FMetalRHICommandContext::BuildAccelerationStructure(FMetalBufferPtr CurInstanceBuffer, uint32 InstanceBufferOffset, 
 														 FMetalBufferPtr ScratchBuffer, uint32 ScratchBufferOffset,
 														 FMetalBufferPtr HitGroupContributionsBuffer, uint32 HitGroupContributionsBufferOffset, 
-														 uint32 MaxNumInstances, FMetalAccelerationStructure* AS)
+														 uint32 MaxNumInstances, FMetalAccelerationStructure* AS, ERayTracingAccelerationStructureFlags BuildFlags)
 {
 	if (!CurrentEncoder.GetCommandBuffer())
 	{
@@ -2432,6 +2451,7 @@ void FMetalRHICommandContext::BuildAccelerationStructure(FMetalBufferPtr CurInst
 	
 	MTL::InstanceAccelerationStructureDescriptor* InstanceDescriptor = MTL::InstanceAccelerationStructureDescriptor::descriptor();
 	InstanceDescriptor->setInstanceCount(MaxNumInstances);
+	InstanceDescriptor->setUsage(GetMetalTLASUsageFlags(BuildFlags));
 	InstanceDescriptor->setInstanceDescriptorBuffer(CurInstanceBuffer->GetMTLBuffer());
 	InstanceDescriptor->setInstanceDescriptorBufferOffset(InstanceBufferOffset);
 	InstanceDescriptor->setInstanceDescriptorStride(GRHIRayTracingInstanceDescriptorSize);
@@ -2548,7 +2568,7 @@ void FMetalRayTracingScene::BuildAccelerationStructure(FMetalRHICommandContext& 
 	check(CurScratchBuffer);
 
 	CommandContext.BuildAccelerationStructure(CurInstanceBuffer, InstanceBufferOffset, CurScratchBuffer, CurScratchBuffer->GetOffset() + ScratchOffset,
-											  CurHitGroupContributionsBuffer, HitGroupContributionOffset, NumInstances, GetAccelerationStructure());
+											  CurHitGroupContributionsBuffer, HitGroupContributionOffset, NumInstances, GetAccelerationStructure(), Initializer.BuildFlags);
 }
 
 void FMetalRHICommandContext::RHIBuildAccelerationStructures(TConstArrayView<FRayTracingSceneBuildParams> Params)

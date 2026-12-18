@@ -87,7 +87,8 @@ void FMetalTempAllocator::Cleanup()
 		FScopeLock lock(&AllocatorLock);
 		for(const FTempBufferInfo& Buffer : OldBuffers)
 		{
-			if((TotalAllocated + Buffer.Size) <= TargetAllocationLimit)
+			// TotalAllocated already includes Buffer.Size (it was never decremented when moved to OldBuffers).
+			if(TotalAllocated <= TargetAllocationLimit)
 			{
 				Buffers.Add(Buffer);
 			}

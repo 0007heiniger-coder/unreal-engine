@@ -1425,7 +1425,9 @@ namespace UnrealBuildTool
 			Ini.GetBool("/Script/AndroidRuntimeSettings.AndroidRuntimeSettings", "bSupportsVulkan", out bool bSupportsVulkan);
 			Ini.GetBool("/Script/AndroidRuntimeSettings.AndroidRuntimeSettings", "bSupportsVulkanSM5", out bool bSupportsVulkanSM5);
 
-			bool bCopyVulkanLayers = (bSupportsVulkan || bSupportsVulkanSM5) && (Configuration != "Shipping");
+			bool bCopyVulkanLayers = (bSupportsVulkan || bSupportsVulkanSM5)
+				&& (Configuration != "Shipping")
+				&& (Configuration != "Test" || Environment.GetEnvironmentVariable("UE_ANDROID_PACKAGE_VULKAN_VALIDATION") == "1");
 			if (bCopyVulkanLayers)
 			{
 				string VulkanLayersDir = Path.Combine(Unreal.EngineDirectory.ToString(), "Binaries", "ThirdParty", "Vulkan", "Android", NDKArch);

@@ -337,6 +337,10 @@ namespace MegaLights
 {
 	bool IsVisualizeRaysEnabled()
 	{
+		if (!ShouldCompileShadersForDebugMode(GMaxRHIShaderPlatform, WITH_EDITORONLY_DATA))
+		{
+			return false;
+		}
 		return CVarMegaLightsVisualizeRays.GetValueOnRenderThread() != 0;
 	}
 
@@ -887,6 +891,16 @@ class FHardwareRayTraceLightSamples : public FLumenHardwareRayTracingShaderBase
 			return false;
 		}
 
+		if (PermutationVector.Get<FDebugMode>() && !MegaLights::ShouldCompileShadersForDebugMode(Parameters.Platform, EnumHasAllFlags(Parameters.Flags, EShaderPermutationFlags::HasEditorOnlyData)))
+		{
+			return false;
+		}
+
+		if (PermutationVector.Get<FHairVoxelTraces>() && !IsHairStrandsSupported(EHairStrandsShaderType::All, Parameters.Platform))
+		{
+			return false;
+		}
+
 		// Vulkan Android SM5 supports inline RT only (no AHS/RetraceAHS raygen shaders, hair voxel traces, or far-field TLAS)
 		if (IsVulkanMobileSM5Platform(Parameters.Platform))
 		{
@@ -988,6 +1002,11 @@ class FVolumeHardwareRayTraceLightSamples : public FLumenHardwareRayTracingShade
 		FPermutationDomain PermutationVector(Parameters.PermutationId);
 
 		if (RemapPermutation(PermutationVector) != PermutationVector)
+		{
+			return false;
+		}
+
+		if (PermutationVector.Get<FDebugMode>() && !MegaLights::ShouldCompileShadersForDebugMode(Parameters.Platform, EnumHasAllFlags(Parameters.Flags, EShaderPermutationFlags::HasEditorOnlyData)))
 		{
 			return false;
 		}
@@ -1129,6 +1148,11 @@ class FScreenSpaceRayTraceLightSamplesCS : public FGlobalShader
 			return false;
 		}
 
+		if (PermutationVector.Get<FDebugMode>() && !MegaLights::ShouldCompileShadersForDebugMode(Parameters.Platform, EnumHasAllFlags(Parameters.Flags, EShaderPermutationFlags::HasEditorOnlyData)))
+		{
+			return false;
+		}
+
 		return MegaLights::ShouldCompileShaders(Parameters.Platform);
 	}
 
@@ -1181,6 +1205,11 @@ class FVirtualShadowMapTraceLightSamplesCS : public FGlobalShader
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
+		FPermutationDomain PermutationVector(Parameters.PermutationId);
+		if (PermutationVector.Get<FDebugMode>() && !MegaLights::ShouldCompileShadersForDebugMode(Parameters.Platform, EnumHasAllFlags(Parameters.Flags, EShaderPermutationFlags::HasEditorOnlyData)))
+		{
+			return false;
+		}
 		return MegaLights::ShouldCompileShaders(Parameters.Platform);
 	}
 
@@ -1261,11 +1290,13 @@ void FDeferredShadingSceneRenderer::PrepareMegaLightsHardwareRayTracing(const FV
 	if (MegaLights::UseHardwareRayTracing(*View.Family) && MaterialMode != MegaLights::EMaterialMode::Disabled)
 	{
 		// Check if we need additional debug permutation
-		const bool bPrepareDebugMode = MegaLights::ShouldPrepareDebugModeForRayTracing();
+		const bool bPrepareDebugMode = MegaLights::ShouldCompileShadersForDebugMode(View.GetShaderPlatform(), WITH_EDITORONLY_DATA)
+			&& MegaLights::ShouldPrepareDebugModeForRayTracing();
+		const int32 MaxHairVoxelTraces = IsHairStrandsSupported(EHairStrandsShaderType::All, View.GetShaderPlatform()) ? 2 : 1;
 
 		for (int32 DebugModeIt = 0; DebugModeIt < (bPrepareDebugMode ? 2 : 1); ++DebugModeIt)
 		{
-			for (int32 HairVoxelTraces = 0; HairVoxelTraces < 2; ++HairVoxelTraces)
+			for (int32 HairVoxelTraces = 0; HairVoxelTraces < MaxHairVoxelTraces; ++HairVoxelTraces)
 			{
 				FHardwareRayTraceLightSamplesRGS::FPermutationDomain PermutationVector;
 				PermutationVector.Set<FHardwareRayTraceLightSamplesRGS::FEvaluateMaterials>(true);

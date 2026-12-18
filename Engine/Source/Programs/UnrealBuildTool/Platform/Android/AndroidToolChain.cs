@@ -579,6 +579,7 @@ namespace UnrealBuildTool
 				Arguments.Add("-D__arm64__");            // for some reason this isn't defined and needed for PhysX
 				Arguments.Add("-DPLATFORM_ANDROID_ARM64=1");
 				Arguments.Add("-march=armv8-a");
+				Arguments.Add("-moutline-atomics");
 			}
 			else if (CompileEnvironment.Architecture == UnrealArch.X64)
 			{
@@ -785,7 +786,7 @@ namespace UnrealBuildTool
 			else // if (Architecture == UnrealArch.Arm64)
 			{
 				Result += ToolchainLinkParamsArm64;
-				Result += " -march=armv8-a";
+				Result += " -march=armv8-a -moutline-atomics";
 			}
 
 			if (TargetRules?.bIdenticalCodeFolding == true)

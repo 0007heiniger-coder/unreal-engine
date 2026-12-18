@@ -184,6 +184,25 @@ FMetalRHIBuffer::FMetalRHIBuffer(FRHICommandListBase& RHICmdList, FMetalDevice& 
 	}
 }
 
+FMetalRHIBuffer::FMetalRHIBuffer(FMetalDevice& MetalDevice, const FRHIBufferCreateDesc& CreateDesc, FMetalBufferPtr InTransientBuffer)
+	: FRHIBuffer(CreateDesc)
+	, Device(MetalDevice)
+	, CurrentBuffer(MoveTemp(InTransientBuffer))
+	, Size(CreateDesc.Size)
+	, Mode(CurrentBuffer && CurrentBuffer->GetMTLBuffer() ? CurrentBuffer->GetMTLBuffer()->storageMode() : MTL::StorageModePrivate)
+{
+#if PLATFORM_MAC
+	if (CreateDesc.Size)
+	{
+		Size = Align(CreateDesc.Size, 4);
+	}
+#endif
+	if (CurrentBuffer)
+	{
+		MetalBufferStats::UpdateBufferStats(GetDesc(), CurrentBuffer->GetLength(), true);
+	}
+}
+
 FMetalRHIBuffer::~FMetalRHIBuffer()
 {
     ReleaseOwnership();
@@ -830,7 +849,7 @@ void FMetalDynamicRHI::UnlockBuffer_BottomOfPipe(FRHICommandListBase& RHICmdList
 #if ENABLE_LOW_LEVEL_MEM_TRACKER || UE_MEMORY_TRACE_ENABLED
 void FMetalRHIBuffer::UpdateAllocationTags()
 {
-	if(CurrentBuffer)
+	if (CurrentBuffer && CurrentBuffer->GetMTLBuffer() && CurrentBuffer->GetMTLBuffer()->heap() == nullptr)
 	{	
 		MetalLLM::LogFreeBufferNative(CurrentBuffer->GetMTLBuffer());
 		MetalLLM::LogAllocBufferNative(CurrentBuffer->GetMTLBuffer());

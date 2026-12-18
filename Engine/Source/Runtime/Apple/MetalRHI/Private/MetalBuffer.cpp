@@ -54,11 +54,32 @@ static FAutoConsoleVariableRef CVarIOSMetalTieredHeaps(
 	TEXT("  1: Enabled (default on iOS)\n"),
 	ECVF_Default | ECVF_RenderThreadSafe);
 
-static int32 GIOSMetalHeapBlockSizeMB = 64;
+static int32 GIOSMetalHeapBlockSizeMB = 16;
 static FAutoConsoleVariableRef CVarIOSMetalHeapBlockSizeMB(
 	TEXT("r.IOS.MetalHeapBlockSizeMB"),
 	GIOSMetalHeapBlockSizeMB,
-	TEXT("Placement Metal heap slab size in MiB when r.IOS.MetalTieredHeaps=1 on iOS (clamped to [16, 128], default 64 MiB vs stock 128 MiB)."),
+	TEXT("Placement Metal heap slab size in MiB when r.IOS.MetalTieredHeaps=1 on iOS (clamped to [8, 128], default 16 MiB vs stock 128 MiB)."),
+	ECVF_Default | ECVF_RenderThreadSafe);
+
+static int32 GIOSMetalDedicatedHeapThresholdMB = 8;
+static FAutoConsoleVariableRef CVarIOSMetalDedicatedHeapThresholdMB(
+	TEXT("r.IOS.MetalDedicatedHeapThresholdMB"),
+	GIOSMetalDedicatedHeapThresholdMB,
+	TEXT("Single allocations >= this size in MiB on iOS get an exact-fit dedicated MTL::Heap so they are reclaimed immediately on free and cannot be tail-pinned by small allocations (default 8 MiB)."),
+	ECVF_Default | ECVF_RenderThreadSafe);
+#else
+static int32 GMacMetalHeapBlockSizeMB = 64;
+static FAutoConsoleVariableRef CVarMacMetalHeapBlockSizeMB(
+	TEXT("r.Mac.MetalHeapBlockSizeMB"),
+	GMacMetalHeapBlockSizeMB,
+	TEXT("Placement Metal heap slab size in MiB on macOS (clamped to [16, 512], default 64 MiB vs stock 512 MiB)."),
+	ECVF_Default | ECVF_RenderThreadSafe);
+
+static int32 GMacMetalDedicatedHeapThresholdMB = 32;
+static FAutoConsoleVariableRef CVarMacMetalDedicatedHeapThresholdMB(
+	TEXT("r.Mac.MetalDedicatedHeapThresholdMB"),
+	GMacMetalDedicatedHeapThresholdMB,
+	TEXT("Single allocations >= this size in MiB on macOS get an exact-fit dedicated MTL::Heap so they are reclaimed immediately on free (default 32 MiB)."),
 	ECVF_Default | ECVF_RenderThreadSafe);
 #endif
 
@@ -159,11 +180,19 @@ void FMetalBuffer::Release()
 		MetalLLM::LogFreeBufferNative(Buffer);
 		
 		DEC_MEMORY_STAT_BY(STAT_MetalDeviceBufferMemory, GetLength());
-		if (GMetalResourcePurgeOnDelete)
+		if (GMetalResourcePurgeOnDelete && CanSetMetalPurgeableState(Buffer))
 		{
 			Buffer->setPurgeableState(MTL::PurgeableStateEmpty);
 		}
 		Buffer->release();
+	}
+	else if (OnFreePolicy == FreePolicy::TransientHeap)
+	{
+		if (Buffer)
+		{
+			Buffer->release();
+			Buffer = nullptr;
+		}
 	}
 }
 
@@ -1473,6 +1502,17 @@ FMetalResourceHeap::FMetalResourceHeap(FMetalDevice& MetalDevice)
 FMetalResourceHeap::~FMetalResourceHeap()
 {
 	Compact(true);
+	FScopeLock ScopeLock(&FreeListCS);
+	for (auto& Pair : FreeLists)
+	{
+		delete Pair.Value;
+	}
+	FreeLists.Empty();
+	for (auto& Pair : UsedLists)
+	{
+		delete Pair.Value;
+	}
+	UsedLists.Empty();
 }
 
 void FMetalResourceHeap::Init(FMetalCommandQueue& InQueue)
@@ -1629,7 +1669,8 @@ TDoubleLinkedList<FMetalResourceHeap::MemoryBlock>::TIterator FMetalResourceHeap
 		PreBlock.Offset = Block.Offset;
 		PreBlock.Size = PreBlockSize;
 		PreBlock.Resource = nil;
-		PreBlock.Options = MTL::ResourceOptions(0);
+		PreBlock.PoolKey = Block.PoolKey;
+		PreBlock.bDedicated = false;
 
 		// Move the block at the real offset
 		Block.Offset += PreBlockSize;
@@ -1648,7 +1689,8 @@ TDoubleLinkedList<FMetalResourceHeap::MemoryBlock>::TIterator FMetalResourceHeap
 		PostBlock.Offset = Block.Offset + Size;
 		PostBlock.Size = Block.Size - Size;
 		PostBlock.Resource = nil;
-		PostBlock.Options = MTL::ResourceOptions(0);
+		PostBlock.PoolKey = Block.PoolKey;
+		PostBlock.bDedicated = false;
 
 		// Shrink the current block to size
 		Block.Size = Size;
@@ -1686,6 +1728,17 @@ static constexpr uint32 METALHEAP_DEFAULT_BLOCKSIZE = 1024 << 19; // 512mb
 static constexpr uint32 METALHEAP_DEFAULT_BLOCKSIZE = 1024 << 17; // 128mb
 #endif
 
+MTL::ResourceOptions FMetalResourceHeap::NormalizeHeapResourceOptions(MTL::ResourceOptions InOptions)
+{
+	const NS::UInteger StorageAndCache = (NS::UInteger)InOptions & (MTL::ResourceStorageModeMask | MTL::ResourceCpuCacheModeMask);
+	return (MTL::ResourceOptions)(StorageAndCache | MTL::ResourceHazardTrackingModeTracked);
+}
+
+uint64 FMetalResourceHeap::MakeHeapPoolKey(MTL::ResourceOptions NormalizedOptions, EHeapPoolClass PoolClass)
+{
+	return (static_cast<uint64>(PoolClass) << 56) | static_cast<uint64>(NormalizedOptions);
+}
+
 void FMetalResourceHeap::FreeBlock(const uint32 ResourceAllocationHandle)
 {
 	FScopeLock ScopeLock(&FreeListCS);
@@ -1700,8 +1753,24 @@ void FMetalResourceHeap::FreeBlock(const uint32 ResourceAllocationHandle)
 		InUseResourcesFreeList.Enqueue(ResourceAllocationHandle);
 	}
 
-	auto& FreeList = FreeLists[AllocatedBlock.Options];
-	auto& UsedList = UsedLists[AllocatedBlock.Options];
+	auto& FreeList = FreeLists[AllocatedBlock.PoolKey];
+	auto& UsedList = UsedLists[AllocatedBlock.PoolKey];
+
+	if (AllocatedBlock.bDedicated)
+	{
+		const uint64 RetiredHeapSize = AllocatedBlock.Heap->size();
+		DEC_MEMORY_STAT_BY(STAT_MetalHeapBufferMemory, RetiredHeapSize);
+		FMetalDynamicRHI::Get().DeferredDelete([HeapPtr = AllocatedBlock.Heap]()
+		{
+			if (HeapPtr && GMetalResourcePurgeOnDelete)
+			{
+				HeapPtr->setPurgeableState(MTL::PurgeableStateEmpty);
+			}
+		});
+		AllocatedBlock.Heap = nullptr;
+		UsedList->RemoveNode(BlockIt.GetNode(), true);
+		return;
+	}
 
 	// Keep same-heap free blocks grouped in ascending offset order so trailing frees coalesce completely.
 	TDoubleLinkedList<FMetalResourceHeap::MemoryBlock>::TIterator NextBlockIt(FreeList->GetHead());
@@ -1806,22 +1875,46 @@ void FMetalResourceHeap::FreeBlock(const uint32 ResourceAllocationHandle)
 	}
 }
 
-TDoubleLinkedList<FMetalResourceHeap::MemoryBlock>::TIterator FMetalResourceHeap::FindOrAllocateBlock(uint32 Size, uint32 Alignment, MTL::ResourceOptions Options)
+TDoubleLinkedList<FMetalResourceHeap::MemoryBlock>::TIterator FMetalResourceHeap::FindOrAllocateBlock(uint32 Size, uint32 Alignment, MTL::ResourceOptions InOptions, EHeapPoolClass PoolClass)
 {
 	FScopeLock ScopeLock(&FreeListCS);
 
-	TDoubleLinkedList<FMetalResourceHeap::MemoryBlock>** FreeListIt = FreeLists.Find(Options);
+	const MTL::ResourceOptions Options = NormalizeHeapResourceOptions(InOptions);
+	const uint64 PoolKey = MakeHeapPoolKey(Options, PoolClass);
+
+	TDoubleLinkedList<FMetalResourceHeap::MemoryBlock>** FreeListIt = FreeLists.Find(PoolKey);
 	if (!FreeListIt)
 	{
-		FreeLists.Add(Options, new TDoubleLinkedList<FMetalResourceHeap::MemoryBlock>());
-		UsedLists.Add(Options, new TDoubleLinkedList<FMetalResourceHeap::MemoryBlock>());
+		FreeLists.Add(PoolKey, new TDoubleLinkedList<FMetalResourceHeap::MemoryBlock>());
+		UsedLists.Add(PoolKey, new TDoubleLinkedList<FMetalResourceHeap::MemoryBlock>());
 	}
 
-	auto& FreeList = FreeLists[Options];
-	auto& UsedList = UsedLists[Options];
+	auto& FreeList = FreeLists[PoolKey];
+	auto& UsedList = UsedLists[PoolKey];
+
+	uint32 DefaultHeapBlockSize = METALHEAP_DEFAULT_BLOCKSIZE;
+	uint32 DedicatedHeapThreshold = METALHEAP_DEFAULT_BLOCKSIZE;
+#if PLATFORM_IOS
+	if (GIOSMetalTieredHeaps != 0)
+	{
+		const uint32 ClampedMB = static_cast<uint32>(FMath::Clamp(GIOSMetalHeapBlockSizeMB, 8, 128));
+		DefaultHeapBlockSize = ClampedMB * 1024u * 1024u;
+		const uint32 DedicatedMB = static_cast<uint32>(FMath::Clamp(GIOSMetalDedicatedHeapThresholdMB, 4, 64));
+		DedicatedHeapThreshold = FMath::Min(DefaultHeapBlockSize, DedicatedMB * 1024u * 1024u);
+	}
+#else
+	{
+		const uint32 ClampedMB = static_cast<uint32>(FMath::Clamp(GMacMetalHeapBlockSizeMB, 16, 512));
+		DefaultHeapBlockSize = ClampedMB * 1024u * 1024u;
+		const uint32 DedicatedMB = static_cast<uint32>(FMath::Clamp(GMacMetalDedicatedHeapThresholdMB, 8, 256));
+		DedicatedHeapThreshold = FMath::Min(DefaultHeapBlockSize, DedicatedMB * 1024u * 1024u);
+	}
+#endif
+
+	const bool bUseDedicatedHeap = (Size >= DedicatedHeapThreshold);
 
 	// Look for the first existing block with enough space
-	if (!FreeList->IsEmpty())
+	if (!bUseDedicatedHeap && !FreeList->IsEmpty())
 	{
 		for (TDoubleLinkedList<FMetalResourceHeap::MemoryBlock>::TIterator It(FreeList->GetHead()); It; ++It)
 		{
@@ -1840,7 +1933,7 @@ TDoubleLinkedList<FMetalResourceHeap::MemoryBlock>::TIterator FMetalResourceHeap
 					It = MidIt;
 				}
 
-				// Transfert node from free to used list
+				// Transfer node from free to used list
 				FreeList->RemoveNode(It.GetNode(), false);
 				UsedList->AddHead(It.GetNode());
 
@@ -1852,15 +1945,7 @@ TDoubleLinkedList<FMetalResourceHeap::MemoryBlock>::TIterator FMetalResourceHeap
 	}
 	
 	{
-		uint32 DefaultHeapBlockSize = METALHEAP_DEFAULT_BLOCKSIZE;
-#if PLATFORM_IOS
-		if (GIOSMetalTieredHeaps != 0)
-		{
-			const uint32 ClampedMB = static_cast<uint32>(FMath::Clamp(GIOSMetalHeapBlockSizeMB, 16, 128));
-			DefaultHeapBlockSize = ClampedMB * 1024u * 1024u;
-		}
-#endif
-		uint64 NewBlockSize = FMath::Max(Size, DefaultHeapBlockSize);
+		const uint64 NewBlockSize = bUseDedicatedHeap ? static_cast<uint64>(Size) : FMath::Max<uint64>(Size, DefaultHeapBlockSize);
 
 		MTL::StorageMode StorageMode = (MTL::StorageMode)(((NS::UInteger)Options & MTL::ResourceStorageModeMask) >> MTL::ResourceStorageModeShift);
 		MTL::CPUCacheMode CpuMode = (MTL::CPUCacheMode)(((NS::UInteger)Options & MTL::ResourceCpuCacheModeMask) >> MTL::ResourceCpuCacheModeShift);
@@ -1884,20 +1969,28 @@ TDoubleLinkedList<FMetalResourceHeap::MemoryBlock>::TIterator FMetalResourceHeap
 		MemoryBlock NewBlock;
 		NewBlock.Heap = BlockHeap;
 		NewBlock.Offset = 0;
-		NewBlock.Size = ActualHeapSize;
 		NewBlock.Resource = nullptr;
-		NewBlock.Options = Options;
+		NewBlock.PoolKey = PoolKey;
+		NewBlock.bDedicated = bUseDedicatedHeap;
 
-		FreeList->AddTail(NewBlock);
-		
 #if STATS || ENABLE_LOW_LEVEL_MEM_TRACKER
 		MetalLLM::LogAllocHeap(BlockHeap.get());
 #endif
 		INC_MEMORY_STAT_BY(STAT_MetalHeapBufferMemory, ActualHeapSize);
+
+		if (bUseDedicatedHeap)
+		{
+			NewBlock.Size = Size;
+			UsedList->AddHead(NewBlock);
+			return TDoubleLinkedList<FMetalResourceHeap::MemoryBlock>::TIterator(UsedList->GetHead());
+		}
+
+		NewBlock.Size = ActualHeapSize;
+		FreeList->AddTail(NewBlock);
 		INC_MEMORY_STAT_BY(STAT_MetalHeapBufferUnusedMemory, ActualHeapSize);
 
-		// Try again, but this time a fitting block will be immediately available at the front of the list
-		return FindOrAllocateBlock(Size, Alignment, Options);
+		// Try again, but this time a fitting block will be immediately available in the free list
+		return FindOrAllocateBlock(Size, Alignment, Options, PoolClass);
 	}
 }
 
@@ -1906,15 +1999,15 @@ FMetalBufferPtr FMetalResourceHeap::CreateBuffer(uint32 Size, uint32 Alignment, 
 	static bool bSupportsHeaps = Device.SupportsFeature(EMetalFeaturesHeaps);
 	if (bSupportsHeaps)
 	{
-		MTL::SizeAndAlign BufferSizeAndAlign = Device.GetDevice()->heapBufferSizeAndAlign(Size, Options);
+		const MTL::ResourceOptions NormalizedOptions = NormalizeHeapResourceOptions(Options);
+		MTL::SizeAndAlign BufferSizeAndAlign = Device.GetDevice()->heapBufferSizeAndAlign(Size, NormalizedOptions);
 		Alignment = FMath::Max((uint32)BufferSizeAndAlign.align, Alignment);
 
-		uint32 BlockSize = Align(Size, Alignment);
-		auto BlockIt = FindOrAllocateBlock(BlockSize, Alignment, Options);
+		uint32 BlockSize = Align(FMath::Max<uint32>(Size, (uint32)BufferSizeAndAlign.size), Alignment);
+		auto BlockIt = FindOrAllocateBlock(BlockSize, Alignment, NormalizedOptions, EHeapPoolClass::Buffer);
 		MemoryBlock& Block = *BlockIt;
 
 		check(Block.Resource == nil && Block.Size == BlockSize);
-		Block.Options = Options;
 
 		FScopeLock ScopeLock(&InUseResourcesCS);
 		
@@ -1931,8 +2024,8 @@ FMetalBufferPtr FMetalResourceHeap::CreateBuffer(uint32 Size, uint32 Alignment, 
 			}
 		}
 
-		FMetalBufferPtr Buffer = FMetalBufferPtr(new FMetalBuffer(Block.Heap->newBuffer(Size, Options, Block.Offset), NS::Range(0, Size), this));
-		check(Buffer->GetMTLBuffer() && Buffer->GetMTLBuffer());
+		FMetalBufferPtr Buffer = FMetalBufferPtr(new FMetalBuffer(Block.Heap->newBuffer(Size, NormalizedOptions, Block.Offset), NS::Range(0, Size), this));
+		check(Buffer->GetMTLBuffer());
 		AllocationHandlesLUT.Add(Buffer->GetMTLBuffer(), HeapAllocationHandle);
 
 		Block.Resource = Buffer->GetMTLBuffer();
@@ -2178,15 +2271,19 @@ MTLTexturePtr FMetalResourceHeap::CreateTexture(MTL::TextureDescriptor* Desc, FM
 	static bool bSupportsHeaps = Device.SupportsFeature(EMetalFeaturesHeaps);
 	if (bSupportsHeaps)
 	{
+		if (Desc->hazardTrackingMode() != MTL::HazardTrackingModeTracked)
+		{
+			Desc->setHazardTrackingMode(MTL::HazardTrackingModeTracked);
+		}
 		MTL::SizeAndAlign SizeAndAlign = Device.GetDevice()->heapTextureSizeAndAlign(Desc);
 		uint32 Size = SizeAndAlign.size;
 		uint32 Alignment = SizeAndAlign.align;
 		uint32 BlockSize = Align(Size, Alignment);
-		auto BlockIt = FindOrAllocateBlock(BlockSize, Alignment, Desc->resourceOptions());
+		const MTL::ResourceOptions NormalizedOptions = NormalizeHeapResourceOptions(Desc->resourceOptions());
+		auto BlockIt = FindOrAllocateBlock(BlockSize, Alignment, NormalizedOptions, EHeapPoolClass::Texture);
 		MemoryBlock& Block = *BlockIt;
 	
 		check(Block.Resource == nil && Block.Size == BlockSize);
-		Block.Options = Desc->resourceOptions();
 
 		FScopeLock ScopeLock(&InUseResourcesCS);
 		
@@ -2292,9 +2389,9 @@ FMetalAccelerationStructure* FMetalResourceHeap::CreateAccelerationStructure(uin
 		uint32 ASStructSize = SizeAndAlign.size;
 		uint32 ASStructAlignment = SizeAndAlign.align;
 		
-		uint32_t ResourceOptions = MTL::ResourceStorageModePrivate | MTL::ResourceHazardTrackingModeTracked;
+		MTL::ResourceOptions ResourceOptions = (MTL::ResourceOptions)(MTL::ResourceStorageModePrivate | MTL::ResourceHazardTrackingModeTracked);
 		
-		auto BlockIt = FindOrAllocateBlock(ASStructSize, ASStructAlignment, ResourceOptions);
+		auto BlockIt = FindOrAllocateBlock(ASStructSize, ASStructAlignment, ResourceOptions, EHeapPoolClass::AccelerationStructure);
 		MemoryBlock& Block = *BlockIt;
 		
 		check(Block.Resource == nil && Block.Size == ASStructSize);
@@ -2318,7 +2415,6 @@ FMetalAccelerationStructure* FMetalResourceHeap::CreateAccelerationStructure(uin
 		AllocationHandlesLUT.Add(AccelerationStructure.get(), HeapAllocationHandle);
 		
 		Block.Resource = AccelerationStructure.get();
-		Block.Options = ResourceOptions;
 	}
 	
 	FMetalAccelerationStructure* AS = new FMetalAccelerationStructure(AccelerationStructure, Size);

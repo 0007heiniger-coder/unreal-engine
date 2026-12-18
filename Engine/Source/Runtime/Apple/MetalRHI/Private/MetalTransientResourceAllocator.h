@@ -50,7 +50,7 @@ public:
 		switch (InType)
 		{
 		case ERHITransientResourceType::Texture: return true;
-		case ERHITransientResourceType::Buffer:  return false;
+		case ERHITransientResourceType::Buffer:  return true;
 		default: checkNoEntry(); return false;
 		}
 	}

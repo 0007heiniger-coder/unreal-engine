@@ -155,10 +155,14 @@ namespace UnrealBuildTool
 
 			CppRootPaths RootPaths = CompileEnvironment.RootPaths;
 
-			if (CompileEnvironment.Configuration == CppConfiguration.Shipping)
+			if (CompileEnvironment.Configuration == CppConfiguration.Shipping || Target?.Configuration == UnrealTargetConfiguration.Test)
 			{
 				Arguments.Add("-ffunction-sections");
 				Arguments.Add("-fdata-sections");
+			}
+
+			if (CompileEnvironment.Configuration == CppConfiguration.Shipping)
+			{
 				Arguments.Add("-fno-unwind-tables");
 				Arguments.Add("-fno-asynchronous-unwind-tables");
 
@@ -170,6 +174,22 @@ namespace UnrealBuildTool
 
 			// What architecture(s) to build for
 			Arguments.Add(FormatArchitectureArg(CompileEnvironment.Architectures));
+			// iOS 17+ on iPhone-only targets (RuntimeDevices == "1") requires A12 Bionic (ARMv8.3-A: LSE atomics, FP16).
+			// iPadOS 17 still supports A10/A10X iPads without ARMv8.1 LSE, so only tune scheduling when iPad is enabled.
+			if (CompileEnvironment.Architecture == UnrealArch.Arm64
+				&& Target != null
+				&& Target.Platform == UnrealTargetPlatform.IOS
+				&& Target.IOSPlatform.RuntimeVersion >= 17.0f)
+			{
+				if (ProjectSettings.RuntimeDevices == "1")
+				{
+					Arguments.Add("-mcpu=apple-a12");
+				}
+				else
+				{
+					Arguments.Add("-mtune=apple-a12");
+				}
+			}
 
 			// Clang modules depend on SDK paths unavailable on remote workers
 			if (bIsUsingPortableSDK)
@@ -378,7 +398,10 @@ namespace UnrealBuildTool
 			if (LinkEnvironment.bIsBuildingDLL)
 			{
 				// @todo roll this put into GetLinkArguments_Global
-				LinkArguments.Add("-dynamiclib -Xlinker -export_dynamic -Xlinker -no_deduplicate");
+				bool bAllowDeduplicate = LinkEnvironment.Configuration == CppConfiguration.Shipping || Target?.Configuration == UnrealTargetConfiguration.Test;
+				LinkArguments.Add(bAllowDeduplicate
+					? "-dynamiclib -Xlinker -export_dynamic"
+					: "-dynamiclib -Xlinker -export_dynamic -Xlinker -no_deduplicate");
 
 				bool bIsLibraryMode = Target != null && Target.IOSPlatform.bBuildAsLibrary;
 				string DefaultInstallPrefix = bIsLibraryMode ? "@rpath" : "@executable_path/Frameworks";

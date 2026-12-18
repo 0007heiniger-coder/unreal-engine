@@ -20,6 +20,7 @@
 #include "TextureFallbacksRDG.h"
 #include "SceneViewState.h"
 #include "DeferredShadingRenderer.h"
+#include "PostProcess/PostProcessEyeAdaptation.h"
 
 #if RHI_RAYTRACING
 
@@ -701,6 +702,22 @@ void TraceVoxelsTranslucencyVolume(
 		GroupSize);
 }
 
+static bool DoesViewNeedLumenTranslucencyGIVolume(const FViewInfo& View, bool bShouldRenderVolumetricFog)
+{
+	if (bShouldRenderVolumetricFog || View.bHasTranslucentViewMeshElements || View.bHasSingleLayerWaterMaterial || !View.HeterogeneousVolumesMeshBatches.IsEmpty() || !View.VolumetricMeshBatches.IsEmpty() || IsAutoExposureUsingIlluminanceEnabled(View))
+	{
+		return true;
+	}
+	for (uint32 PassIdx = 0; PassIdx < (uint32)ETranslucencyPass::TPT_MAX; ++PassIdx)
+	{
+		if (View.TranslucentPrimCount.Num(static_cast<ETranslucencyPass::Type>(PassIdx)) > 0)
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
 LumenRadianceCache::FUpdateInputs FDeferredShadingSceneRenderer::GetLumenTranslucencyGIVolumeRadianceCacheInputs(
 	FRDGBuilder& GraphBuilder,
 	const FViewInfo& View,
@@ -718,7 +735,8 @@ LumenRadianceCache::FUpdateInputs FDeferredShadingSceneRenderer::GetLumenTranslu
 
 	FMarkUsedRadianceCacheProbes MarkUsedRadianceCacheProbesCallbacks;
 
-	if (CVarLumenTranslucencyVolume.GetValueOnRenderThread() && CVarLumenTranslucencyVolumeRadianceCache.GetValueOnRenderThread())
+	const bool bNeedsVolume = DoesViewNeedLumenTranslucencyGIVolume(View, ShouldRenderVolumetricFog());
+	if (bNeedsVolume && CVarLumenTranslucencyVolume.GetValueOnRenderThread() && CVarLumenTranslucencyVolumeRadianceCache.GetValueOnRenderThread())
 	{
 		MarkUsedRadianceCacheProbesCallbacks.AddLambda([VolumeParameters, ComputePassFlags](
 			FRDGBuilder& GraphBuilder, 
@@ -757,7 +775,7 @@ void FDeferredShadingSceneRenderer::ComputeLumenTranslucencyGIVolume(
 	LumenRadianceCache::FRadianceCacheInterpolationParameters& RadianceCacheParameters,
 	ERDGPassFlags ComputePassFlags)
 {
-	if (CVarLumenTranslucencyVolume.GetValueOnRenderThread())
+	if (CVarLumenTranslucencyVolume.GetValueOnRenderThread() && DoesViewNeedLumenTranslucencyGIVolume(View, ShouldRenderVolumetricFog()))
 	{
 		RDG_EVENT_SCOPE(GraphBuilder, "TranslucencyVolumeLighting");
 
@@ -999,5 +1017,12 @@ void FDeferredShadingSceneRenderer::ComputeLumenTranslucencyGIVolume(
 			View.GetOwnLumenTranslucencyGIVolume().ScreenToResourceUV = VolumeParameters.TranslucencyGIScreenToResourceUV;
 			View.GetOwnLumenTranslucencyGIVolume().ScreenToResourceMaxUV = VolumeParameters.TranslucencyGIScreenToResourceMaxUV;
 		}
+	}
+	else if (View.ViewState && !View.bStatePrevViewInfoIsReadOnly)
+	{
+		// Release persistent 3D history while skipped so VRAM is reclaimed and stale history is never reprojected when translucency reappears.
+		View.ViewState->Lumen.TranslucencyVolume0 = nullptr;
+		View.ViewState->Lumen.TranslucencyVolume1 = nullptr;
+		View.ViewState->Lumen.PrevTranslucencyGridSize = FIntVector::ZeroValue;
 	}
 }

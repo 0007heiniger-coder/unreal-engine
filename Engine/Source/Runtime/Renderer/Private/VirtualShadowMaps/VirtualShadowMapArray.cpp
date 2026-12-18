@@ -1105,10 +1105,24 @@ void FVirtualShadowMapArray::Initialize(
 		// NOTE: Row size in pages has to be POT since we use mask & shift in place of integer ops
 		// NOTE: This assumes GetMax2DTextureDimension() is a power of two on supported platforms
 		// Note: If prefiltered distant is enabled, then we must leave space for borders for the filtered page pool (currently 1:1)
-		const uint32 UsablePagePoolWidth = IsPrefilteredDistantEnabled() ? (CacheManager->GetPhysicalMaxWidth() / 2u) : CacheManager->GetPhysicalMaxWidth();
+		const int32 CapMaxPhysicalPages = FMath::Clamp(CVarMaxPhysicalPages.GetValueOnRenderThread(), GetPhysicalPageCountDeviceMin(), GetPhysicalPageCountDeviceMax(IsPrefilteredDistantEnabled()));
+		const uint32 MaxDim = GetMax2DTextureDimension();
+		const uint32 MaxPagesY = FMath::Max<uint32>(1u, MaxDim / FVirtualShadowMap::PageSize);
+		const uint32 WidthDivisor = IsPrefilteredDistantEnabled() ? 2u : 1u;
+		uint32 PhysicalMaxWidth = CacheManager->GetPhysicalMaxWidth();
+		// Expand width by powers of two if needed so CapMaxPhysicalPages never overflows MaxDim texture height.
+		while (PhysicalMaxWidth < MaxDim)
+		{
+			const uint32 CandidatePagesX = FMath::DivideAndRoundDown(PhysicalMaxWidth / WidthDivisor, FVirtualShadowMap::PageSize);
+			if (CandidatePagesX > 0 && FMath::DivideAndRoundUp((uint32)FMath::Max(1, CapMaxPhysicalPages), CandidatePagesX) <= MaxPagesY)
+			{
+				break;
+			}
+			PhysicalMaxWidth = FMath::Min(PhysicalMaxWidth * 2u, MaxDim);
+		}
+		const uint32 UsablePagePoolWidth = PhysicalMaxWidth / WidthDivisor;
 		const uint32 PhysicalPagesX = FMath::DivideAndRoundDown(UsablePagePoolWidth, FVirtualShadowMap::PageSize);
 		check(FMath::IsPowerOfTwo(PhysicalPagesX));
-		const int32 CapMaxPhysicalPages = FMath::Clamp(CVarMaxPhysicalPages.GetValueOnRenderThread(), GetPhysicalPageCountDeviceMin(), GetPhysicalPageCountDeviceMax(IsPrefilteredDistantEnabled()));
 		const int32 MaxPhysicalPages = CacheManager->GetDynamicMaxPhysicalPages(CapMaxPhysicalPages, GetPhysicalPageCountDeviceMin(), PhysicalPagesX);
 		uint32 PhysicalPagesY = FMath::DivideAndRoundUp((uint32)FMath::Max(1, MaxPhysicalPages), PhysicalPagesX);	
 
@@ -2990,7 +3004,8 @@ void FVirtualShadowMapArray::BeginMarkPages(
 		NumSinglePageReservedSlots, NumPageTablesEntriesPerRow);
 	
 	const uint32 NumPageTableRows = FMath::DivideAndRoundUp((uint32)NumEntriesRequired, NumPageTablesEntriesPerRow);
-	FIntPoint PageTableTextureSize(NumPageTablesEntriesPerRow * VSM_PAGE_TABLE_TEX2D_SIZE_X, NumPageTableRows * VSM_PAGE_TABLE_TEX2D_SIZE_Y);
+	const uint32 EffectiveEntriesPerRow = (NumPageTableRows == 1) ? FMath::Max<uint32>(1u, (uint32)NumEntriesRequired) : NumPageTablesEntriesPerRow;
+	FIntPoint PageTableTextureSize(EffectiveEntriesPerRow * VSM_PAGE_TABLE_TEX2D_SIZE_X, NumPageTableRows * VSM_PAGE_TABLE_TEX2D_SIZE_Y);
 	UniformParameters.PageTableRowShift = uint32(FMath::FloorLog2(NumPageTablesEntriesPerRow));
 	UniformParameters.PageTableRowMask = NumPageTablesEntriesPerRow - 1u;
 	UniformParameters.PageTableTextureSizeInvSize = FVector4f(FVector2f(PageTableTextureSize), FVector2f(1.0f, 1.0f) / FVector2f(PageTableTextureSize));

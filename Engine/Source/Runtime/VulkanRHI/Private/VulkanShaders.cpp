@@ -444,18 +444,19 @@ FArchive& operator<<(FArchive& Ar, FVulkanShader::FSpirvContainer& SpirvContaine
 	else
 	{
 		const int32 CompressedUpperBound = FCompression::CompressMemoryBound(NAME_Oodle, SpirvCodeSizeInBytes);
-		SpirvCode.Reserve(CompressedUpperBound);
-		SpirvCode.SetNumUninitialized(CompressedUpperBound);
+		TArray<uint8> TempCompressed;
+		TempCompressed.SetNumUninitialized(CompressedUpperBound);
 
 		TArray<uint8> UncompressedSpirv;
 		UncompressedSpirv.SetNumUninitialized(SpirvCodeSizeInBytes);
 		Ar.Serialize(UncompressedSpirv.GetData(), SpirvCodeSizeInBytes);
 
 		int32 CompressedSizeBytes = CompressedUpperBound;
-		if (FCompression::CompressMemory(NAME_Oodle, SpirvCode.GetData(), CompressedSizeBytes, UncompressedSpirv.GetData(), UncompressedSpirv.GetTypeSize() * UncompressedSpirv.Num(), ECompressionFlags::COMPRESS_BiasSpeed))
+		if (FCompression::CompressMemory(NAME_Oodle, TempCompressed.GetData(), CompressedSizeBytes, UncompressedSpirv.GetData(), UncompressedSpirv.GetTypeSize() * UncompressedSpirv.Num(), ECompressionFlags::COMPRESS_BiasSpeed))
 		{
 			SpirvContainer.UncompressedSizeBytes = SpirvCodeSizeInBytes;
-			SpirvCode.SetNumUninitialized(CompressedSizeBytes);
+			SpirvCode.Empty(CompressedSizeBytes);
+			SpirvCode.Append(TempCompressed.GetData(), CompressedSizeBytes);
 		}
 		else
 		{

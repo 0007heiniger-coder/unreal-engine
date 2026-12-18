@@ -671,6 +671,12 @@ namespace MegaLights
 		return IsPCPlatform(InPlatform) && bHasEditorOnlyData;
 	}
 
+	bool ShouldCompileShadersForDebugMode(EShaderPlatform InPlatform, bool bHasEditorOnlyData)
+	{
+		// Keep ShaderPrint debug permutations on PC/Editor, strip them from cooked mobile shader libraries
+		return IsPCPlatform(InPlatform) || bHasEditorOnlyData;
+	}
+
 	uint32 GetReferenceShadingPassCount(EShaderPlatform InPlatform, int32 ReferenceShadingPassCountOverride)
 	{
 		const int32 RequestedCount = ReferenceShadingPassCountOverride >= 0 ? ReferenceShadingPassCountOverride : CVarMegaLightsReferenceShadingPassCount.GetValueOnAnyThread();
@@ -824,6 +830,10 @@ namespace MegaLights
 
 	EMegaLightsDebugMode GetDebugMode()
 	{
+		if (!ShouldCompileShadersForDebugMode(GMaxRHIShaderPlatform, WITH_EDITORONLY_DATA))
+		{
+			return EMegaLightsDebugMode::Disabled;
+		}
 		return (EMegaLightsDebugMode) FMath::Clamp(CVarMegaLightsDebug.GetValueOnRenderThread(), 0, (uint32)EMegaLightsDebugMode::MAX - 1u);
 	}
 

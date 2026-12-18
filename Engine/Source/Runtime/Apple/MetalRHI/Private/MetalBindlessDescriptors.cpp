@@ -13,7 +13,11 @@
 #include "MetalCommandEncoder.h"
 #include "MetalDynamicRHI.h"
 
+#if PLATFORM_IOS
+int32 GBindlessResourceDescriptorHeapCount = 256 * 1024;
+#else
 int32 GBindlessResourceDescriptorHeapCount = 768 * 1024;
+#endif
 static FAutoConsoleVariableRef CVarBindlessResourceDescriptorHeapCount(
 	TEXT("Metal.Bindless.ResourceDescriptorHeapCount"),
 	GBindlessResourceDescriptorHeapCount,
@@ -171,8 +175,17 @@ void FMetalDescriptorHeap::FreeDescriptor(FRHIDescriptorHandle DescriptorHandle)
 void FMetalDescriptorHeap::UpdateDescriptorImmediately(FRHIDescriptorHandle DescriptorHandle, IRDescriptorTableEntry DescriptorData)
 {
 	checkf(DescriptorHandle.IsValid(), TEXT("Attemping to update invalid descriptor handle!"));
-	
-	uint32 DescriptorIndex = DescriptorHandle.GetIndex();
+	if (!DescriptorHandle.IsValid())
+	{
+		return;
+	}
+
+	const uint32 DescriptorIndex = DescriptorHandle.GetIndex();
+	if (Manager && DescriptorIndex >= Manager->GetCapacity())
+	{
+		UE_LOGF(LogMetal, Error, "Metal bindless descriptor index %u out of bounds (capacity %u). Skipping update.", DescriptorIndex, Manager->GetCapacity());
+		return;
+	}
 	GetDescriptorMemory()[DescriptorIndex] = DescriptorData;
 }
 
@@ -374,8 +387,8 @@ void FMetalBindlessDescriptorManager::FlushPendingDescriptorUpdates(FMetalRHICom
 
 	Context.RHIDispatchComputeShader(1, 1, 1);
 	
-	// Insert a compute memory barrier after this write for subsequent compute shader reads of bindless heap
-	Context.InsertComputeMemoryBarrier();
+	// Insert a buffer-scoped compute memory barrier after this write for subsequent compute shader reads of bindless heap
+	Context.InsertComputeMemoryBarrier(MTL::BarrierScopeBuffers);
 	
 	Context.GetStateCache().SetOverriddenDescriptorHeap(nullptr);
 

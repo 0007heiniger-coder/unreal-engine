@@ -99,7 +99,7 @@ FPrimitiveIdVertexBufferPoolEntry FPrimitiveIdVertexBufferPool::Allocate(FRHICom
 		// Reuse existing buffer.
 		FPrimitiveIdVertexBufferPoolEntry ReusedEntry = MoveTemp(Entries[BestFitBufferIndex]);
 		ReusedEntry.LastDiscardId = DiscardId;
-		Entries.RemoveAt(BestFitBufferIndex);
+		Entries.RemoveAtSwap(BestFitBufferIndex, EAllowShrinking::No);
 		return ReusedEntry;
 	}
 	else

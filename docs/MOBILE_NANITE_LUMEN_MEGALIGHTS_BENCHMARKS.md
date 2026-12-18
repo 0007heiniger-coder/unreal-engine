@@ -354,3 +354,52 @@ Round 3 implements full mobile MegaLights support across both **iOS (`METAL_SM6_
    - **iPhone 17 Pro (`A19 Pro`, `METAL_SM6_IOS`)**: **`46.3 FPS`** (`21.2 ms` GPU, `1,855 MB`, 0 errors).
    - **Samsung Galaxy S25 (`Adreno 830`, `VULKAN_SM5_ANDROID`)**: Locked **`30.0 FPS`** (`24.95 ms` avg / **`21.42 ms` steady GPU = 46.7 FPS GPU-eq** past Frame 23,046, **`1,221 MB` RAM — 634 MB lower than iOS!**, 0 crashes).
 4. **Wave64 Fix + Write-Only Additive Composite + Mobile Bandwidth Budgets Were Essential on Android:** Without raising DXC to `cs_6_5` for `CFLAG_InlineRayTracing`, replacing `RWSceneColor +=` typed UAV load with write-only additive composite, fixing `NumTracesDiv64` Wave64 2× over-dispatch, and culling desktop-only `FHardwareRayTraceLightSamplesCS` permutations (`1,024 → 128`), `VULKAN_SM5_ANDROID` could neither compile nor run MegaLights. With them, every 2023–2025 Android flagship (`Adreno 740/750/830` & `Xclipse 940`) runs real-time 28-light HW-RT MegaLights cleanly under `~0.9–1.2 GB` RAM!
+
+---
+
+## 9. Round 4 — ~50% Footprint Optimization, 4-Way Audit, New Capabilities Unlocked & 18–22.5 Min Thermal Soaks
+
+Round 4 (`round4-50pct-footprint-opt`) targets a **~50% reduction in binary, package, shader, and runtime memory footprint** while maintaining **100% visual & functional parity** (`PSNR = 52.58 dB`, `MAE = 0.2828 / 255`, `99.84%` pixels ≤ ±2/255 vs `HEAD` on Apple M5 Max Metal SM6). All 26 verified findings from our 4-way adversarial CLI audit (**Astra 6.3 High**, **Opus 5.5**, **Fable 5.2**, **Neon XHigh**) were fixed and re-verified before real-device testing.
+
+### 9.1 3-Way Package, Binary & Shader Footprint Comparison (`MobileParityBench`, `Test` ThinLTO + `MobileHighEnd` TrimProfile)
+
+| Platform / Metric | Stock UE 5.9 / Untrimmed Dev | Rounds 1–3 Fork (`Test`) | **Round 4 Post-Audit (`Test`)** | Delta vs Rounds 1–3 |
+| :--- | ---: | ---: | ---: | ---: |
+| **Android Self-Contained APK (`arm64`, ASTC)** | `408.53 MiB` *(Dev)* | `327.89 MiB` | **`181.79 MiB`** | **`−44.6%`** (`−55.5%` vs Dev) |
+| **Android `lib/arm64-v8a/libUnreal.so`** | `~265 MiB` *(Dev)* | `192.42 MiB` | **`97.08 MiB`** | **`−49.55%`** |
+| **Android `main.obb.png` / `.ucas`** | `99.51` / `78.77 MiB` | `98.04` / `76.77 MiB` | **`70.82` / `56.33 MiB`** | **`−27.8%` / `−26.6%`** |
+| **Android `VULKAN_SM5_ANDROID` Shaders** | — | `10,647` / `98.91 MiB` | **`9,073` / `63.53 MiB`** | **`−35.8%`** (`libAngeloSpirvOpt` `0x414E4703`: `−8.16%` SPIR-V words, `0` fails across `14,536` shaders) |
+| **iOS Compressed `.ipa` (all 3 SPs: SM6+SM5+ES3.1)** | `252.44 MiB` *(Dev)* | `238.40 MiB` | **`167.35 MiB`** | **`−29.8%`** (`−33.7%` vs Dev; `.app`: `398.06 → 261.42 MiB`, `−34.3%`) |
+| **iOS Stripped Mach-O Binary** | `~260 MiB` *(Dev)* | `191.62 MiB` uncomp / `70.63 MiB` comp | **`96.79 MiB` uncomp / `35.77 MiB` comp** | **`−49.5%`** |
+| **iOS `METAL_SM6_IOS` Shaders** | — | `12,237` / `173.69 MiB` | **`9,905` / `126.24 MiB`** | **`−27.3%`** |
+| **Debug Bloat (`libVkLayer_khronos_validation.so`, `LastResort.ttf`)** | `23.48 + 5.15 MiB` | `23.48 + 5.15 MiB` | **`0.00 MiB`** *(stripped in Test/Ship)* | **`−100%`** |
+
+### 9.2 Same-Device Real-Phone Gains & Newly Unlocked Capabilities (BrowserStack Physical Hardware)
+
+| Physical Device (OS / GPU / SP) | Benchmark / Tier | Prior Fork (Round 2 / 3) | **Round 4 Post-Audit** | **Improvement / Newly Unlocked Capability** |
+| :--- | :--- | ---: | ---: | :--- |
+| **Samsung Galaxy S25** (`Adreno 830`, A15, `VULKAN_SM5`) | `T0` → `T3_LumenHigh_SP100` | `758` → `952 MB` | **`432.1` → `482.9 MB`** | **`−43.0%` to `−49.3%` process RAM** across all 14 tiers! |
+| **Samsung Galaxy S25** (`Adreno 830`, A15, `VULKAN_SM5`) | `T7_FullEpic_SP100` | `1,040 MB` *(R5 Dev `1,163 MB`)* | **`604.6 MB`** (`Peak 693 MB`) | **`−41.9%` RAM vs R2 (`−48.0%` vs Dev)**, 0 crashes across 18.5 min |
+| **4 GB iPhone 13** (`A15`, iOS 18.4, `METAL_SM5`) | `T1_LumenLow_SP75` | `34.3 FPS`, `887 MB` | **`42.7 FPS`, `540.6 MB`** | **`+24.5%` FPS, `−39.1%` RAM** (`T0`: `804 → 458.5 MB`, `−43.0%`) |
+| **4 GB iPhone 13** (`A15`, iOS 18.4, `METAL_SM5`) | **`T2R_LumenMedRefl_SP75`** *(Lumen GI + Refl)* | `22.6 FPS`, `1,086 MB` ❌ | **`33.6 FPS`, `912.1 MB` ✅** | **UNLOCKED Real-Time Lumen GI + Reflections `≥ 30 FPS` (`+48.7%` FPS, >1.1 GB under 2,087 MB Jetsam!)** |
+| **Base iPhone 16** (`A18`, iOS 18.5, `METAL_SM6`) | **`T2R_LumenMedRefl_SP75`** | `36.7 FPS`, `1,570 MB` | **`60.1 FPS`, `1,034.2 MB`** | **NEWLY LOCKED `60 FPS` (`+63.8%` FPS, `−34.1%` RAM)** |
+| **Base iPhone 16** (`A18`, iOS 18.5, `METAL_SM6`) | **`T6_Nanite_LumenMed_SP75`** *(Nanite+Lumen+Refl+VSM)* | `26.6 FPS`, `2,170 MB` ❌ | **`34.3 FPS`, `1,470.2 MB` ✅** | **UNLOCKED full Nanite+Lumen+Refl+VSM on non-Pro iPhone (`+28.9%` FPS, `−699.8 MB` / `−32.2%` RAM)** |
+| **iPhone 17 Pro** (`A19 Pro`, iOS 26.6, `METAL_SM6`) | `T3_LumenHigh_SP100` | `33.1 FPS` (`30.3 ms`), `1,544 MB` | **`50.6 FPS` (`19.8 ms`), `1,153.6 MB`** | **`+52.9%` FPS, `−34.7%` GPU ms, `−25.3%` RAM** |
+| **iPhone 17 Pro** (`A19 Pro`, iOS 26.6, `METAL_SM6`) | `T5_Nanite_LumenLow_SP75` | `52.7 FPS` (`18.9 ms`), `1,990 MB` | **`60.0 FPS` (`11.7 ms`), `1,155.1 MB`** | **Locked 60 (`−38.1%` GPU ms, `−834.9 MB` / `−42.0%` RAM)** |
+| **iPhone 17 Pro** (`A19 Pro`, iOS 26.6, `METAL_SM6`) | `T6_Nanite_LumenMed_SP75` | `42.0 FPS` (`23.8 ms`), `2,248 MB` | **`56.4 FPS` (`17.7 ms`), `1,403.3 MB`** | **`+34.3%` FPS, `−844.7 MB` (`−37.6%` RAM)** |
+| **iPhone 17 Pro** (`A19 Pro`, iOS 26.6, `METAL_SM6`) | `T7_FullEpic_SP100` | `16.1 FPS` (`62.4 ms`), `2,678 MB` | **`24.1 FPS` (`41.1 ms`), `2,144.8 MB`** | **`+49.7%` FPS, `−34.1%` GPU ms, `−533.2 MB` RAM** |
+| **iPhone 17 Pro** (`A19 Pro`, iOS 26.6, `METAL_SM6`) | **`ML3_MegaLights_2spp_SP75`** *(28 lights)* | `36.3 FPS` (`25.7 ms`), `1,577 MB` | **`60.0 FPS` (`11.9 ms`), `936.5 MB`** | **`+65.3%` FPS, `−53.6%` GPU ms, `−40.6%` RAM** |
+| **iPhone 17 Pro** (`A19 Pro`, iOS 26.6, `METAL_SM6`) | **`ML6_MegaLights_Lumen_Nanite_SP75`** *(Holy Trinity)* | `46.3 FPS` (`21.2 ms`), `1,855 MB` | **`60.0 FPS` (`16.4 ms`), `1,248.2 MB`** | **NEWLY LOCKED `60 FPS` (`+29.6%` FPS, `−606.8 MB` / `−32.7%` RAM)** |
+| **OnePlus 15R** (`Adreno 829`, A16, `Vk 1.4.295`) | **`ML6_MegaLights_Lumen_Nanite_SP75`** *(Holy Trinity)* | *(R3 S25: `1,221 MB`)* | **`45.0 FPS` flat (`17.0 ms`), `585.2 MB`** | **`−52.1%` RAM vs R3 S25 (`1,221 → 585 MB`), `Thermal=0`!** |
+
+### 9.3 18.3–22.5 Minute Sustained Thermal Soak Matrix (All 0 Crashes, 0 RHI Errors, 0 Memory Leaks)
+
+| Device (OS / GPU / SP) | Locked Continuous Soak Tier | Duration (Frames) | Min 2–4 | Min 10 | Min 15–16 | Final (Min 18.3–22.5) | Thermal & Memory Verdict |
+| :--- | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
+| **iPhone 17 Pro** (`METAL_SM6_IOS`, `1500×764`) | **`T6_Nanite_LumenMed_SP75`** *(Nanite+Lumen+Refl+VSM)* | **>20 min** (`53,194+`) | `54.2 FPS` (`1,558 MB`) | `43.7 FPS` (`1,618 MB`) | `42.7 FPS` (`1,651 MB`) | **`42.4–44.5 FPS`** (`1,670–1,682 MB`) | Plateaus by Min 7; **beats R2 cold burst (`42.0 FPS`) even at Min 20** at `−566 MB` RAM! |
+| **iPhone 17 Pro** (`METAL_SM6_IOS`, `1500×764`) | **`ML6_MegaLights_Lumen_Nanite_SP75`** *(28 HW-RT ML + Lumen + Nanite)* | **18.3 min** (`46,431`) | `60.0→48.0 FPS` (`1,264–1,307 MB`) | `41.8 FPS` (`1,352 MB`) | `41.2 FPS` (`1,387 MB`) | **`39.9 FPS`** (`1,399.3 MB`) | Sustains **~40 FPS** on the 28-light Holy Trinity past Min 18 at `−456 MB` below R3 burst! |
+| **OnePlus 15R** (`VULKAN_SM5_ANDROID`, `Vk 1.4.295`, `1504×720`) | **`T7_FullEpic_SP100`** *(Full Epic: Nanite+Lumen+Refl+VSM 100%)* | **22.5 min** (`47,490`) | `35.9–36.4 FPS` (`593–614 MB`) | `36.0 FPS` (`595 MB`) | `34.0 FPS` (`597 MB`) | **`34.0–35.2 FPS`** (`596–600 MB`) | **100% parity**, only `−5.3%` FPS drift (`25.9°C → 34.7°C`, Thermal `2`), **`0.0 MB` RAM drift!** |
+| **OnePlus 15R** (`VULKAN_SM5_ANDROID`, `Vk 1.4.295`, `1504×720`) | **`ML6_MegaLights_Lumen_Nanite_SP75`** *(28 HW-RT ML + Lumen + Nanite)* | **18.7 min** (`50,029`) | `45.0 FPS` (`587 MB`) | `45.0 FPS` (`584 MB`) | `45.0 FPS` (`586 MB`) | **`45.0–45.3 FPS`** (`585.4 MB`) | **100% parity, ZERO throttling (`Thermal=0`, `28.1°C → 33.7°C`, `16.1 ms` GPU, `0.0 MB` RAM drift!)** |
+| **Base iPhone 16** (`METAL_SM6_IOS`, `1468×746`) | **`T6_Nanite_LumenMed_SP75`** *(Newly unlocked Nanite+Lumen+Refl+VSM)* | **21.5 min** (`38,165`) | `34.3→31.0 FPS` (`1,470–1,595 MB`) | `29.3 FPS` (`1,589 MB`) | `29.2 FPS` (`1,599 MB`) | **`25.2–27.9 FPS`** (`1,606–1,611 MB`) | **100% parity, 0 warnings**; matches R2 cold burst (`26.6 FPS`) after 19 min of heat! |
+| **Galaxy S25** (`VULKAN_SM5_ANDROID`, `Vk 1.3.284`, `1491×720`) | `T0_Mob_Base_SP100` *(Samsung 30 Hz VSync `29.4 < 29.5`)* | **18.5 min** (`32,379`) | `29.4 FPS` (`547.9 MB`) | `29.2 FPS` (`547.6 MB`) | `29.5 FPS` (`549.0 MB`) | **`29.2 FPS`** (`548.6 MB`) | **0 crashes, flat RAM & GPU ms** (14-tier sweep verified `−41.9%` to `−49.3%` RAM vs R2). |
+| **OnePlus 13R** (`VULKAN_SM5_ANDROID`, `Vk 1.3.128`, `1496×720`) | `T7` *(Note: `Vk 1.3.128` drops walls on `T4–T7`; `T0–T3` 100% parity @ `60 FPS`)* | **19.6 min** (`68,228`) | `58.0–60.0 FPS` (`602–606 MB`) | `58.6 FPS` (`606 MB`) | `57.7 FPS` (`601 MB`) | **`53.7–57.7 FPS`** (`605–607 MB`) | **0 crashes, flat RAM**, `25.6°C → 33.0°C`; `T0–T3` Lumen High+Refl `60 FPS` / `488–509 MB`. |

@@ -7,6 +7,8 @@
 #include "MetalRHIPrivate.h"
 #include "MetalLLM.h"
 
+extern int32 GMetalResourcePurgeOnDelete;
+
 FMetalTransientHeap::FMetalTransientHeap(const FInitializer& Initializer, FMetalDevice& InDevice)
 	: FRHITransientHeap(Initializer)
 	, Device(InDevice)
@@ -40,6 +42,10 @@ FMetalTransientHeap::~FMetalTransientHeap()
 			// (critical when command buffers use retainedReferences = 0 on iOS).
 			FMetalDynamicRHI::Get().DeferredDelete([OldHeap = MoveTemp(Heap)]() mutable
 			{
+				if (OldHeap && GMetalResourcePurgeOnDelete)
+				{
+					OldHeap->setPurgeableState(MTL::PurgeableStateEmpty);
+				}
 				OldHeap.reset();
 			});
 		}
@@ -54,8 +60,12 @@ FMetalTransientHeapCache* FMetalTransientHeapCache::Create(FMetalDevice& InDevic
 {
 	FRHITransientHeapCache::FInitializer Initializer = FRHITransientHeapCache::FInitializer::CreateDefault();
 
-	// Keep individual mobile heaps compact (32 MiB) so iOS Jetsam does not see huge committed spikes.
+#if PLATFORM_IOS
+	// Keep individual mobile heaps compact (16 MiB) so iOS Jetsam does not see huge committed spikes.
+	Initializer.MinimumHeapSize = 16 * 1024 * 1024;
+#else
 	Initializer.MinimumHeapSize = 32 * 1024 * 1024;
+#endif
 	Initializer.HeapAlignment = 64 * 1024;
 	Initializer.bSupportsAllHeapFlags = true;
 
@@ -105,6 +115,122 @@ FRHITransientTexture* FMetalTransientResourceAllocator::CreateTexture(const FRHI
 
 FRHITransientBuffer* FMetalTransientResourceAllocator::CreateBuffer(const FRHIBufferCreateInfo& InCreateInfo, const TCHAR* InDebugName, const FRHITransientAllocationFences& Fences)
 {
-	checkNoEntry();
-	return nullptr;
+	MTL_SCOPED_AUTORELEASE_POOL;
+
+	FRHIBufferCreateDesc CreateDesc =
+		FRHIBufferCreateDesc::Create(InDebugName, InCreateInfo)
+		.SetInitialState(ERHIAccess::Discard);
+
+	if (!EnumHasAnyFlags(CreateDesc.Usage, EBufferUsageFlags::Static | EBufferUsageFlags::Dynamic | EBufferUsageFlags::Volatile | EBufferUsageFlags::NullResource))
+	{
+		CreateDesc.AddUsage(EBufferUsageFlags::Dynamic);
+	}
+
+	uint32 AllocSize = CreateDesc.Size;
+#if PLATFORM_MAC
+	if (AllocSize > 0)
+	{
+		AllocSize = Align(AllocSize, 4);
+	}
+#endif
+
+	const bool bWantsView = EnumHasAnyFlags(CreateDesc.Usage, BUF_ShaderResource | BUF_UnorderedAccess);
+	uint32 RequestedBufferOffsetAlignment = BufferOffsetAlignment;
+	if (bWantsView)
+	{
+		RequestedBufferOffsetAlignment = BufferBackedLinearTextureOffsetAlignment;
+	}
+
+	if (EnumHasAnyFlags(CreateDesc.Usage, BUF_VertexBuffer | BUF_IndexBuffer))
+	{
+		if (EnumHasAnyFlags(CreateDesc.Usage, BUF_UnorderedAccess))
+		{
+			AllocSize = Align(AllocSize + 512, 1024);
+		}
+
+		if (bWantsView && AllocSize > 0)
+		{
+			uint32 NumElements = AllocSize;
+			uint32 SizeX = NumElements;
+			uint32 Dimension = GMaxTextureDimensions;
+			while (SizeX > GMaxTextureDimensions)
+			{
+				while ((NumElements % Dimension) != 0)
+				{
+					check(Dimension >= 1);
+					Dimension = (Dimension >> 1);
+				}
+				SizeX = Dimension;
+				const uint32 SizeY = NumElements / Dimension;
+				if (SizeY > GMaxTextureDimensions)
+				{
+					Dimension <<= 1;
+					if (Dimension <= GMaxTextureDimensions)
+					{
+						AllocSize = Align(CreateDesc.Size, Dimension);
+						NumElements = AllocSize;
+						SizeX = NumElements;
+					}
+					else
+					{
+						AllocSize = Align(CreateDesc.Size, GMaxTextureDimensions);
+						break;
+					}
+				}
+			}
+
+			AllocSize = Align(AllocSize, 1024);
+		}
+	}
+
+	AllocSize = Align(AllocSize, RequestedBufferOffsetAlignment);
+
+	const MTL::ResourceOptions HeapBufferOptions = (MTL::ResourceOptions)(MTL::ResourceStorageModePrivate | MTL::ResourceCPUCacheModeDefaultCache | MTL::ResourceHazardTrackingModeTracked);
+	const bool bCanAttemptPlacement =
+		AllocSize > 0
+		&& !EnumHasAnyFlags(CreateDesc.Usage, BUF_KeepCPUAccessible | BUF_AccelerationStructure | BUF_NullResource);
+
+	MTL::SizeAndAlign MemReq = { 0, 0 };
+	if (bCanAttemptPlacement)
+	{
+		MemReq = Device.GetDevice()->heapBufferSizeAndAlign(AllocSize, HeapBufferOptions);
+	}
+
+	const bool bCanPlaceInHeap = bCanAttemptPlacement && MemReq.size > 0 && MemReq.align > 0;
+	const uint64 Alignment = FMath::Max<uint64>(FMath::Max<uint64>(MemReq.align, RequestedBufferOffsetAlignment), 256u);
+	const uint64 Size = bCanPlaceInHeap
+		? Align(FMath::Max<uint64>(MemReq.size, AllocSize), Alignment)
+		: Alignment;
+
+	return CreateBufferInternal(CreateDesc, InDebugName, Fences, static_cast<uint32>(Size), static_cast<uint32>(Alignment),
+		[this, CreateDesc, InDebugName, AllocSize, Size, HeapBufferOptions, bCanPlaceInHeap](const FRHITransientHeap::FResourceInitializer& Initializer) -> FRHITransientBuffer*
+		{
+			FMetalTransientHeap* MetalHeap = static_cast<FMetalTransientHeap*>(Initializer.Allocation.Heap);
+			check(MetalHeap);
+
+			FMetalRHIBuffer* Buffer = nullptr;
+			if (bCanPlaceInHeap && MetalHeap->GetMTLHeap() != nullptr)
+			{
+				MTL::Buffer* PlacedMTLBuffer = MetalHeap->GetMTLHeap()->newBuffer(AllocSize, HeapBufferOptions, Initializer.Allocation.Offset);
+				if (PlacedMTLBuffer)
+				{
+#if RHI_USE_RESOURCE_DEBUG_NAME
+					if (InDebugName && InDebugName[0] != TEXT('\0'))
+					{
+						PlacedMTLBuffer->setLabel(FStringToNSString(InDebugName));
+					}
+#endif
+					FMetalBufferPtr TransientMetalBuffer = FMetalBufferPtr(new FMetalBuffer(PlacedMTLBuffer, FMetalBuffer::FreePolicy::TransientHeap));
+					Buffer = new FMetalRHIBuffer(Device, CreateDesc, MoveTemp(TransientMetalBuffer));
+				}
+			}
+
+			if (!Buffer)
+			{
+				// Fall back to standard buffer allocation for CPU-accessible/null/zero-size or placement failure.
+				Buffer = new FMetalRHIBuffer(FRHICommandListExecutor::GetImmediateCommandList(), Device, CreateDesc, nullptr);
+			}
+
+			return new FRHITransientBuffer(Buffer, 0/*GpuVirtualAddress*/, Initializer.Hash, Size, ERHITransientAllocationType::Heap, CreateDesc);
+		});
 }

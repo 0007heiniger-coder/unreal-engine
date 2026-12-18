@@ -3877,7 +3877,7 @@ void UEngine::InitializeObjectReferences()
 		LoadSpecialMaterial(TEXT("PreviewShadowsIndicatorMaterialName"), ValidPreviewShadowsIndicatorMaterialName, PreviewShadowsIndicatorMaterial, false);
 
 		//@TODO: This should move into the editor (used in editor modes exclusively)
-		if (DefaultBSPVertexTexture == NULL)
+		if (DefaultBSPVertexTexture == NULL && DefaultBSPVertexTextureName.IsValid())
 		{
 			DefaultBSPVertexTexture = LoadObject<UTexture2D>(NULL, *DefaultBSPVertexTextureName.ToString(), NULL, LOAD_None, NULL);
 		}

@@ -56,7 +56,11 @@ public class Slate : ModuleRules
 			RuntimeDependencies.Add("$(EngineDir)/Content/Slate/...*.png", StagedFileType.UFS);
 			RuntimeDependencies.Add("$(EngineDir)/Content/Slate/...*.svg", StagedFileType.UFS);
 			RuntimeDependencies.Add("$(EngineDir)/Content/Slate/...*.tps", StagedFileType.UFS);
-			RuntimeDependencies.Add("$(EngineDir)/Content/SlateDebug/...", StagedFileType.DebugNonUFS);
+			bool bStageSlateDebug = Target.Configuration != UnrealTargetConfiguration.Shipping && Target.Configuration != UnrealTargetConfiguration.Test;
+			if (bStageSlateDebug)
+			{
+				RuntimeDependencies.Add("$(EngineDir)/Content/SlateDebug/...", StagedFileType.DebugNonUFS);
+			}
 
 			if (Target.Platform == UnrealTargetPlatform.Win64)
 			{ 
@@ -66,7 +70,10 @@ public class Slate : ModuleRules
 			if (Target.ProjectFile != null)
 			{
 				RuntimeDependencies.Add("$(ProjectDir)/Content/Slate/...", StagedFileType.UFS);
-				RuntimeDependencies.Add("$(ProjectDir)/Content/SlateDebug/...", StagedFileType.DebugNonUFS);
+				if (bStageSlateDebug)
+				{
+					RuntimeDependencies.Add("$(ProjectDir)/Content/SlateDebug/...", StagedFileType.DebugNonUFS);
+				}
 			}
 		}
 

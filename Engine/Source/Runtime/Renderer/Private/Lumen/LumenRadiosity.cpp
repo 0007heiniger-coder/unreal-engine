@@ -243,6 +243,11 @@ bool LumenRadiosity::IsEnabled(const FSceneViewFamily& ViewFamily)
 		&& ViewFamily.EngineShowFlags.LumenSecondaryBounces;
 }
 
+bool LumenRadiosity::IsGloballyEnabled()
+{
+	return GLumenRadiosity != 0;
+}
+
 void LumenRadiosity::ClearSurfaceCacheAtlas(FRDGBuilder& GraphBuilder, const FLumenSceneFrameTemporaries& FrameTemporaries, const FGlobalShaderMap* GlobalShaderMap)
 {
 	if (FrameTemporaries.IndirectLightingAtlas)

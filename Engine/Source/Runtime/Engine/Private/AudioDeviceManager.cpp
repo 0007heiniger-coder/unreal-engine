@@ -484,9 +484,40 @@ void FAudioDeviceManager::RegisterAudioInfoFactories()
 			*FString::JoinBy(AudioInfoModules, TEXT(", "), [](const FString& i) { return i; }));
 	}
 
+#if (defined(UE_ANDROID_LEAN_AUDIO_DECODERS) && UE_ANDROID_LEAN_AUDIO_DECODERS) || (defined(UE_MOBILE_LEAN_AUDIO_DECODERS) && UE_MOBILE_LEAN_AUDIO_DECODERS)
+	auto IsLeanStrippedAudioModule = [](const FString& ModuleName) -> bool
+	{
+		return ModuleName.Equals(TEXT("OpusAudioDecoder"), ESearchCase::IgnoreCase)
+			|| ModuleName.Equals(TEXT("VorbisAudioDecoder"), ESearchCase::IgnoreCase)
+			|| ModuleName.Equals(TEXT("RadAudioDecoder"), ESearchCase::IgnoreCase);
+	};
+	FString ConfiguredPlatformFormat, ConfiguredStreamingFormat, ConfiguredFallbackFormat;
+	GConfig->GetString(TEXT("Audio"), TEXT("PlatformFormat"), ConfiguredPlatformFormat, GEngineIni);
+	GConfig->GetString(TEXT("Audio"), TEXT("PlatformStreamingFormat"), ConfiguredStreamingFormat, GEngineIni);
+	GConfig->GetString(TEXT("Audio"), TEXT("FallbackFormat"), ConfiguredFallbackFormat, GEngineIni);
+	auto IsLeanStrippedOptionalFormat = [&](FName FormatName) -> bool
+	{
+		const bool bStrippedFormat = (FormatName == TEXT("OPUS") || FormatName == TEXT("OGG") || FormatName == TEXT("RADA"));
+		if (!bStrippedFormat)
+		{
+			return false;
+		}
+		const FString FormatStr = FormatName.ToString();
+		return !FormatStr.Equals(ConfiguredPlatformFormat, ESearchCase::IgnoreCase)
+			&& !FormatStr.Equals(ConfiguredStreamingFormat, ESearchCase::IgnoreCase)
+			&& !FormatStr.Equals(ConfiguredFallbackFormat, ESearchCase::IgnoreCase);
+	};
+#endif
+
 	// Load any necessary audio modules.
 	for (const FString& i : AudioInfoModules)
 	{
+#if (defined(UE_ANDROID_LEAN_AUDIO_DECODERS) && UE_ANDROID_LEAN_AUDIO_DECODERS) || (defined(UE_MOBILE_LEAN_AUDIO_DECODERS) && UE_MOBILE_LEAN_AUDIO_DECODERS)
+		if (IsLeanStrippedAudioModule(i) && !FModuleManager::Get().ModuleExists(*i))
+		{
+			continue;
+		}
+#endif
 		FModuleManager::Get().LoadModuleChecked(*i);
 	}
 		
@@ -500,6 +531,12 @@ void FAudioDeviceManager::RegisterAudioInfoFactories()
 	{
 		if (!IAudioInfoFactoryRegistry::Get().Find(i))
 		{
+#if (defined(UE_ANDROID_LEAN_AUDIO_DECODERS) && UE_ANDROID_LEAN_AUDIO_DECODERS) || (defined(UE_MOBILE_LEAN_AUDIO_DECODERS) && UE_MOBILE_LEAN_AUDIO_DECODERS)
+			if (IsLeanStrippedOptionalFormat(i))
+			{
+				continue;
+			}
+#endif
 			FailedFormatsString += FString::Printf(TEXT("'%s' "), *i.ToString());
 			NumFailedFormats++;
 		}

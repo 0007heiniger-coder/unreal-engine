@@ -1085,6 +1085,12 @@ class FDeferredLightPS : public FGlobalShader
 			return false;
 		}
 
+		// Skip HairStrands deferred light permutations on platforms that do not support HairStrands
+		if (PermutationVector.Get<FHairLighting>() == 1 && !IsHairStrandsSupported(EHairStrandsShaderType::All, Parameters.Platform))
+		{
+			return false;
+		}
+
 		// When using Substrate, complex transmittance permutation is not used
 		if (Substrate::IsSubstrateEnabled())
 		{

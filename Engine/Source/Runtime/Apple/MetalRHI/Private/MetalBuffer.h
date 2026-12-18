@@ -522,19 +522,27 @@ private:
 	
 	TArray<MTLHeapPtr> TextureHeaps[EMetalHeapTextureUsageNum][NumTextureHeapSizes];
 	
+	enum class EHeapPoolClass : uint8
+	{
+		Buffer = 0,
+		Texture = 1,
+		AccelerationStructure = 2,
+	};
+
 	struct MemoryBlock
 	{
 		MTLHeapPtr                      Heap;
 		uint64           		        Offset;
 		uint64           		        Size;
 		MTL::Resource*	                Resource;
-		MTL::ResourceOptions 	        Options;
+		uint64                          PoolKey = 0;
+		bool                            bDedicated = false;
 	};
 	
 	using FMetalListIterator = TDoubleLinkedList<FMetalResourceHeap::MemoryBlock>::TIterator;
 	
-	TMap<MTL::ResourceOptions, TDoubleLinkedList<MemoryBlock>*> FreeLists;
-	TMap<MTL::ResourceOptions, TDoubleLinkedList<MemoryBlock>*> UsedLists;
+	TMap<uint64, TDoubleLinkedList<MemoryBlock>*> FreeLists;
+	TMap<uint64, TDoubleLinkedList<MemoryBlock>*> UsedLists;
 	
 	FCriticalSection                FreeListCS;
 	
@@ -544,8 +552,10 @@ private:
 	TQueue<uint32>               InUseResourcesFreeList;
 	TMap<MTL::Resource*, uint32> AllocationHandlesLUT;
 	
+	static MTL::ResourceOptions NormalizeHeapResourceOptions(MTL::ResourceOptions InOptions);
+	static uint64 MakeHeapPoolKey(MTL::ResourceOptions NormalizedOptions, EHeapPoolClass PoolClass);
 	FMetalListIterator MergeBlocks(TDoubleLinkedList<FMetalResourceHeap::MemoryBlock>& List, FMetalListIterator BlockItA, FMetalListIterator BlockItB);
 	void FreeBlock(const uint32 ResourceAllocationHandle);
-	FMetalListIterator FindOrAllocateBlock(uint32 Size, uint32 Alignment, MTL::ResourceOptions Options);
+	FMetalListIterator FindOrAllocateBlock(uint32 Size, uint32 Alignment, MTL::ResourceOptions Options, EHeapPoolClass PoolClass);
 	FMetalListIterator SplitBlock(TDoubleLinkedList<FMetalResourceHeap::MemoryBlock>& List, FMetalListIterator BlockIt, const uint64 Offset, const uint32 Size);
 };

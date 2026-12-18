@@ -247,9 +247,37 @@ void FRayTracingScene::SetViewParams(FViewHandle ViewHandle, const FViewMatrices
 
 void FRayTracingScene::Update(FRDGBuilder& GraphBuilder, FSceneUniformBuffer& SceneUniformBuffer, const FGPUScene* GPUScene, ERDGPassFlags ComputePassFlags)
 {
-	// Round up buffer sizes to some multiple to avoid pathological growth reallocations.
-	static constexpr uint32 AllocationGranularity = 8 * 1024;
-	static constexpr uint64 BufferAllocationGranularity = 16 * 1024 * 1024;
+	// Progressive power-of-two allocation tiers avoid allocating 16 MiB + 8192-instance buffers for empty
+	// or small TLAS layers while stepping by at most 2x across boundaries so shrink hysteresis never thrashes.
+	auto AlignNumInstances = [](uint32 NumInstances) -> uint32
+	{
+		if (NumInstances == 0)
+		{
+			return 1u;
+		}
+		if (NumInstances <= 256u)
+		{
+			return 256u;
+		}
+		if (NumInstances <= 4096u)
+		{
+			return FMath::RoundUpToPowerOfTwo(NumInstances);
+		}
+		return FMath::DivideAndRoundUp(NumInstances, 4096u) * 4096u;
+	};
+	auto AlignResultBufferSize = [](uint64 ResultSize) -> uint64
+	{
+		const uint64 MinSize = FMath::Max<uint64>(ResultSize, 1ull);
+		if (MinSize <= 64ull * 1024ull)
+		{
+			return 64ull * 1024ull;
+		}
+		if (MinSize <= 8ull * 1024ull * 1024ull)
+		{
+			return FMath::RoundUpToPowerOfTwo64(MinSize);
+		}
+		return FMath::DivideAndRoundUp(MinSize, 8ull * 1024ull * 1024ull) * (8ull * 1024ull * 1024ull);
+	};
 
 	TRACE_CPUPROFILER_EVENT_SCOPE(FRayTracingScene::Update);
 	QUICK_SCOPE_CYCLE_COUNTER(STAT_RayTracingScene_Update);
@@ -299,12 +327,13 @@ void FRayTracingScene::Update(FRDGBuilder& GraphBuilder, FSceneUniformBuffer& Sc
 
 			LayerView.MaxNumInstances = NumTLASInstances;
 
-			const uint32 NumTLASInstancesAligned = FMath::DivideAndRoundUp(FMath::Max(NumTLASInstances, 1U), AllocationGranularity) * AllocationGranularity;
+			const uint32 NumTLASInstancesAligned = AlignNumInstances(NumTLASInstances);
 
-			// Allocate RHI object if current one is too small or significantly larger than what we need.
-			if(LayerView.RayTracingSceneRHI == nullptr
-				|| NumTLASInstancesAligned > LayerView.RayTracingSceneRHI->GetInitializer().MaxNumInstances
-				|| NumTLASInstancesAligned < LayerView.RayTracingSceneRHI->GetInitializer().MaxNumInstances / 2)
+			// Allocate RHI object if current one is too small or significantly larger than what we need (4x hysteresis prevents boundary thrash).
+			const uint32 CurrentMaxInstances = LayerView.RayTracingSceneRHI ? LayerView.RayTracingSceneRHI->GetInitializer().MaxNumInstances : 0u;
+			if (LayerView.RayTracingSceneRHI == nullptr
+				|| NumTLASInstancesAligned > CurrentMaxInstances
+				|| (CurrentMaxInstances > 256u && NumTLASInstancesAligned * 4u <= CurrentMaxInstances))
 			{
 				FRayTracingSceneInitializer Initializer;
 				Initializer.DebugName = Layer.Name; // TODO: also include ViewIndex in the name
@@ -314,12 +343,13 @@ void FRayTracingScene::Update(FRDGBuilder& GraphBuilder, FSceneUniformBuffer& Sc
 			}
 
 			FRayTracingAccelerationStructureSize SizeInfo = LayerView.RayTracingSceneRHI->GetSizeInfo();
-			SizeInfo.ResultSize = FMath::DivideAndRoundUp(FMath::Max(SizeInfo.ResultSize, 1ull), BufferAllocationGranularity) * BufferAllocationGranularity;
+			SizeInfo.ResultSize = AlignResultBufferSize(SizeInfo.ResultSize);
 
-			// Allocate GPU buffer if current one is too small or significantly larger than what we need.
+			// Allocate GPU buffer if current one is too small or significantly larger than what we need (4x hysteresis prevents boundary thrash).
+			const uint64 CurrentBufferSize = LayerView.RayTracingScenePooledBuffer.IsValid() ? LayerView.RayTracingScenePooledBuffer->GetSize() : 0ull;
 			if (!LayerView.RayTracingScenePooledBuffer.IsValid()
-				|| SizeInfo.ResultSize > LayerView.RayTracingScenePooledBuffer->GetSize()
-				|| SizeInfo.ResultSize < LayerView.RayTracingScenePooledBuffer->GetSize() / 2)
+				|| SizeInfo.ResultSize > CurrentBufferSize
+				|| (CurrentBufferSize > 64ull * 1024ull && SizeInfo.ResultSize * 4ull <= CurrentBufferSize))
 			{
 				FRDGBufferDesc Desc = FRDGBufferDesc::CreateBufferDesc(1, uint32(SizeInfo.ResultSize));
 				Desc.Usage = EBufferUsageFlags::AccelerationStructure;

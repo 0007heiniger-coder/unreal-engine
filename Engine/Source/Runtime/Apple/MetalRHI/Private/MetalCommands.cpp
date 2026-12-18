@@ -285,21 +285,6 @@ void FMetalRHICommandContext::RHIDispatchComputeShader(uint32 ThreadGroupCountX,
 
 	PrepareToDispatch();
 	
-	// Bind shader resources
-	if(!IsMetalBindlessEnabled())
-	{
-		StateCache.CommitResourceTable(EMetalShaderStages::Compute, MTL::FunctionTypeKernel, CurrentEncoder);
-		
-		FMetalComputeShader const* ComputeShader = StateCache.GetComputeShader();
-		if (ComputeShader->SideTableBinding >= 0)
-		{
-			CurrentEncoder.SetShaderSideTable(MTL::FunctionTypeKernel, ComputeShader->SideTableBinding);
-			StateCache.SetShaderBuffer(EMetalShaderStages::Compute, nullptr, nullptr, 0, 0, ComputeShader->SideTableBinding, MTL::ResourceUsage(0));
-		}
-	}
-	
-	StateCache.SetComputePipelineState(CurrentEncoder);
-	
 	TRefCountPtr<FMetalComputeShader> ComputeShader = StateCache.GetComputeShader();
 	check(ComputeShader);
 	
@@ -329,21 +314,6 @@ void FMetalRHICommandContext::RHIDispatchIndirectComputeShader(FRHIBuffer* Argum
 			check(CurrentEncoder.IsComputeCommandEncoderActive());
 			
 			PrepareToDispatch();
-			
-			// Bind shader resources
-			if(!IsMetalBindlessEnabled())
-			{
-				StateCache.CommitResourceTable(EMetalShaderStages::Compute, MTL::FunctionTypeKernel, CurrentEncoder);
-				
-				FMetalComputeShader const* ComputeShader = StateCache.GetComputeShader();
-				if (ComputeShader->SideTableBinding >= 0)
-				{
-					CurrentEncoder.SetShaderSideTable(MTL::FunctionTypeKernel, ComputeShader->SideTableBinding);
-					StateCache.SetShaderBuffer(EMetalShaderStages::Compute, nullptr, nullptr, 0, 0, ComputeShader->SideTableBinding, MTL::ResourceUsage(0));
-				}
-			}
-			
-			StateCache.SetComputePipelineState(CurrentEncoder);
 			
 			TRefCountPtr<FMetalComputeShader> ComputeShader = StateCache.GetComputeShader();
 			check(ComputeShader);
@@ -1139,8 +1109,6 @@ void FMetalRHICommandContext::RHIDispatchIndirectMeshShader(FRHIBuffer* Argument
 	
 	FMetalBufferPtr TheBackingBuffer = ArgumentBuffer->GetCurrentBuffer();
 	check(TheBackingBuffer);
-	
-	PrepareToRender(PrimitiveType);
 
 	if(IsMetalBindlessEnabled())
 	{

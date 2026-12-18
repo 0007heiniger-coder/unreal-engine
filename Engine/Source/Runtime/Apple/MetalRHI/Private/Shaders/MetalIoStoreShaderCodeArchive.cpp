@@ -37,11 +37,19 @@ void FMetalIoStoreShaderCodeArchive::ReleaseMetalObjectsForShader(FRHIShader* Sh
 	}
 }
 
+namespace
+{
+	thread_local bool GMetalShaderCreatedWithGroupDataOwner = false;
+}
+
 TRefCountPtr<FRHIShader> FMetalIoStoreShaderCodeArchive::CreateShader(int32 Index, bool bRequired)
 {
+	GMetalShaderCreatedWithGroupDataOwner = false;
 	TRefCountPtr<FRHIShader> Shader = FIoStoreShaderCodeArchive::CreateShader(Index, bRequired);
-	if (Shader)
+	if (Shader && GMetalShaderCreatedWithGroupDataOwner)
 	{
+		// Only pin shaders whose MTLLibrary holds a zero-copy dispatch_data_t referencing this archive's group data;
+		// compressed groups copy bytecode into DISPATCH_DATA_DESTRUCTOR_DEFAULT and can be released normally.
 		CreatedShaders.Enqueue(Shader);
 	}
 	return Shader;
@@ -77,6 +85,7 @@ void FMetalIoStoreShaderCodeArchive::WaitForPendingDispatchDataDestructors()
 
 void FMetalIoStoreShaderCodeArchive::OnShaderGroupDataOwnerCreated()
 {
+	GMetalShaderCreatedWithGroupDataOwner = true;
 	PendingDispatchDataDestructorCount.fetch_add(1, std::memory_order_acq_rel);
 }
 

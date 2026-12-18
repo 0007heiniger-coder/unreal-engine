@@ -56,13 +56,7 @@ public:
 	{
 		switch (InType)
 		{
-#if PLATFORM_ANDROID
-		// Keep transient buffers in UE's pooled buffer allocator on Android mobile GPUs (matching MetalRHI),
-		// avoiding VkBuffer/VkImage UBWC/AFBC aliasing hazards while still aliasing all large transient textures.
-		case ERHITransientResourceType::Buffer: return false;
-#else
 		case ERHITransientResourceType::Buffer: return true;
-#endif
 		case ERHITransientResourceType::Texture: return true;
 		default: checkNoEntry(); return false;
 		}
@@ -71,4 +65,54 @@ public:
 	FRHITransientBuffer* CreateBuffer(const FRHIBufferCreateInfo& InCreateInfo, const TCHAR* InDebugName, const FRHITransientAllocationFences& Fences) override;
 
 	FVulkanDevice& Device;
+
+private:
+	struct FTransientTextureSizeKey
+	{
+		ETextureDimension Dimension;
+		EPixelFormat Format;
+		EPixelFormat UAVFormat;
+		FIntPoint Extent;
+		uint16 Depth;
+		uint16 ArraySize;
+		uint8 NumMips;
+		uint8 NumSamples;
+		ETextureCreateFlags Flags;
+		uint32 ExtData;
+		TArray<EPixelFormat, TInlineAllocator<1>> AliasableFormats;
+
+		bool operator==(const FTransientTextureSizeKey& Other) const
+		{
+			return Dimension == Other.Dimension
+				&& Format == Other.Format
+				&& UAVFormat == Other.UAVFormat
+				&& Extent == Other.Extent
+				&& Depth == Other.Depth
+				&& ArraySize == Other.ArraySize
+				&& NumMips == Other.NumMips
+				&& NumSamples == Other.NumSamples
+				&& Flags == Other.Flags
+				&& ExtData == Other.ExtData
+				&& AliasableFormats == Other.AliasableFormats;
+		}
+
+		friend FORCEINLINE uint32 GetTypeHash(const FTransientTextureSizeKey& Key)
+		{
+			uint32 Hash = GetTypeHash(Key.Dimension);
+			Hash = HashCombine(Hash, GetTypeHash(Key.Format));
+			Hash = HashCombine(Hash, GetTypeHash(Key.UAVFormat));
+			Hash = HashCombine(Hash, GetTypeHash(Key.Extent));
+			Hash = HashCombine(Hash, GetTypeHash(Key.Depth));
+			Hash = HashCombine(Hash, GetTypeHash(Key.ArraySize));
+			Hash = HashCombine(Hash, GetTypeHash(Key.NumMips));
+			Hash = HashCombine(Hash, GetTypeHash(Key.NumSamples));
+			Hash = HashCombine(Hash, GetTypeHash(Key.Flags));
+			Hash = HashCombine(Hash, GetTypeHash(Key.ExtData));
+			Hash = HashCombine(Hash, GetTypeHash(Key.AliasableFormats));
+			return Hash;
+		}
+	};
+
+	FCriticalSection CachedTextureSizeReqsCS;
+	TMap<FTransientTextureSizeKey, FDynamicRHI::FRHICalcTextureSizeResult> CachedTextureSizeReqs;
 };

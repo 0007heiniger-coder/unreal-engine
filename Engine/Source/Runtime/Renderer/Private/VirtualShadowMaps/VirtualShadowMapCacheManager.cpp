@@ -704,16 +704,46 @@ void FVirtualShadowMapArrayCacheManager::InitExtension(FScene& InScene)
 			// Grow physical page pool on demand before applying any resolution LOD bias (100% visual parity).
 			// Wait for the resized pool to take effect and drain stale in-flight GPU feedback frames (8-frame cooldown)
 			// so queued readbacks from the smaller pool do not trigger cascaded doublings.
+			const uint32 RowPages = FMath::Max<uint32>(1u, LastPhysicalPagesX);
+			const auto AlignPagesToRow = [RowPages](int32 Pages) -> int32
+			{
+				return (int32)(FMath::DivideAndRoundUp((uint32)FMath::Max(1, Pages), RowPages) * RowPages);
+			};
 			const uint32 CurrentFrameNumber = Scene.GetFrameNumberRenderThread();
 			const bool bCanGrowPhysicalPool = (DynamicMaxPhysicalPages > 0) && (DynamicMaxPhysicalPages < RequestedMaxPhysicalPagesCap);
-			const bool bPoolSettled = (DynamicMaxPhysicalPages == (int32)MaxPhysicalPages) && (CurrentFrameNumber >= LastDynamicPoolGrowthFrame + 8);
+			const bool bPoolSettled = (AlignPagesToRow(DynamicMaxPhysicalPages) == (int32)MaxPhysicalPages) && (CurrentFrameNumber >= LastDynamicPoolGrowthFrame + 8);
 			if (bCanGrowPhysicalPool && bPoolSettled && LastFreePhysicalPages < FMath::Max<int32>(16, (int32)MaxPhysicalPages / 8))
 			{
-				const int32 NewDynamicPages = FMath::Min(DynamicMaxPhysicalPages * 2, RequestedMaxPhysicalPagesCap);
+				const int32 NewDynamicPages = FMath::Min(AlignPagesToRow(DynamicMaxPhysicalPages * 2), RequestedMaxPhysicalPagesCap);
 				UE_LOGF(LogRenderer, Display, "Growing Shadow.Virtual.PhysicalPagePool dynamically from %d to %d pages (cap=%d, free=%d, frame=%u)",
 					DynamicMaxPhysicalPages, NewDynamicPages, RequestedMaxPhysicalPagesCap, LastFreePhysicalPages, CurrentFrameNumber);
 				DynamicMaxPhysicalPages = NewDynamicPages;
 				LastDynamicPoolGrowthFrame = CurrentFrameNumber;
+				ConsecutiveLowUsageFrames = 0;
+			}
+			else if (DynamicInitialPhysicalPages > 0
+				&& DynamicMaxPhysicalPages > DynamicInitialPhysicalPages
+				&& bPoolSettled
+				&& LastFreePhysicalPages > (int32)((MaxPhysicalPages * 65u) / 100u))
+			{
+				++ConsecutiveLowUsageFrames;
+				if (ConsecutiveLowUsageFrames >= 300u)
+				{
+					const int32 ShrunkPages = AlignPagesToRow(DynamicMaxPhysicalPages / 2);
+					const int32 NewDynamicPages = FMath::Max(DynamicInitialPhysicalPages, ShrunkPages);
+					if (NewDynamicPages < DynamicMaxPhysicalPages)
+					{
+						UE_LOGF(LogRenderer, Display, "Shrinking Shadow.Virtual.PhysicalPagePool dynamically from %d to %d pages (initial=%d, free=%d, frame=%u)",
+							DynamicMaxPhysicalPages, NewDynamicPages, DynamicInitialPhysicalPages, LastFreePhysicalPages, CurrentFrameNumber);
+						DynamicMaxPhysicalPages = NewDynamicPages;
+						LastDynamicPoolGrowthFrame = CurrentFrameNumber;
+					}
+					ConsecutiveLowUsageFrames = 0;
+				}
+			}
+			else
+			{
+				ConsecutiveLowUsageFrames = 0;
 			}
 
 			// Dynamic resolution
@@ -1178,21 +1208,25 @@ void FVirtualShadowMapArrayCacheManager::SetPhysicalPoolSize(FRDGBuilder& GraphB
 int32 FVirtualShadowMapArrayCacheManager::GetDynamicMaxPhysicalPages(int32 CapMaxPhysicalPages, int32 MinPhysicalPages, uint32 PhysicalPagesX)
 {
 	RequestedMaxPhysicalPagesCap = CapMaxPhysicalPages;
+	LastPhysicalPagesX = FMath::Max<uint32>(1u, PhysicalPagesX);
 	const int32 InitialPages = CVarVSMInitialPhysicalPages.GetValueOnRenderThread();
 	if (InitialPages <= 0 || InitialPages >= CapMaxPhysicalPages)
 	{
 		DynamicMaxPhysicalPages = 0;
+		DynamicInitialPhysicalPages = 0;
 		return CapMaxPhysicalPages;
 	}
 
+	const uint32 InitialRows = FMath::DivideAndRoundUp((uint32)FMath::Clamp(InitialPages, MinPhysicalPages, CapMaxPhysicalPages), LastPhysicalPagesX);
+	DynamicInitialPhysicalPages = FMath::Clamp((int32)(InitialRows * LastPhysicalPagesX), MinPhysicalPages, CapMaxPhysicalPages);
 	if (DynamicMaxPhysicalPages <= 0)
 	{
-		const uint32 InitialRows = FMath::DivideAndRoundUp((uint32)FMath::Clamp(InitialPages, MinPhysicalPages, CapMaxPhysicalPages), PhysicalPagesX);
-		DynamicMaxPhysicalPages = FMath::Clamp((int32)(InitialRows * PhysicalPagesX), MinPhysicalPages, CapMaxPhysicalPages);
+		DynamicMaxPhysicalPages = DynamicInitialPhysicalPages;
 	}
 	else
 	{
-		DynamicMaxPhysicalPages = FMath::Clamp(DynamicMaxPhysicalPages, MinPhysicalPages, CapMaxPhysicalPages);
+		const uint32 CurrentRows = FMath::DivideAndRoundUp((uint32)FMath::Clamp(DynamicMaxPhysicalPages, MinPhysicalPages, CapMaxPhysicalPages), LastPhysicalPagesX);
+		DynamicMaxPhysicalPages = FMath::Clamp((int32)(CurrentRows * LastPhysicalPagesX), MinPhysicalPages, CapMaxPhysicalPages);
 	}
 
 	return DynamicMaxPhysicalPages;
@@ -1757,8 +1791,11 @@ void FVirtualShadowMapArrayCacheManager::ReallocatePersistentPrimitiveIndices()
 
 uint32 FVirtualShadowMapArrayCacheManager::GetPhysicalMaxWidth()
 {
+#if PLATFORM_IOS || PLATFORM_ANDROID
+	return FMath::Min<uint32>(GetMax2DTextureDimension(), 4096u);
+#else
 	return GetMax2DTextureDimension();
-	//return 2048u;
+#endif
 }
 
 BEGIN_SHADER_PARAMETER_STRUCT(FInvalidatePagesParameters, )

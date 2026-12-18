@@ -1125,6 +1125,10 @@ class FScreenProbeIntegrateCS : public FGlobalShader
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
 		FPermutationDomain PermutationVector(Parameters.PermutationId);
+		if (RemapPermutation(PermutationVector) != PermutationVector)
+		{
+			return false;
+		}
 		if (PermutationVector.Get<FOverflowTile>() && !Lumen::SupportsMultipleClosureEvaluation(Parameters.Platform))
 		{
 			return false;

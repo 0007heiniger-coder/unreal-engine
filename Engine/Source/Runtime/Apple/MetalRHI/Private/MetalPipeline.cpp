@@ -1064,13 +1064,19 @@ static FMetalShaderPipelinePtr CreateMTLRenderPipeline(FMetalDevice& Device, boo
 				dispatch_data_t LibraryData = dispatch_data_create(State->StageInFunctionBytecode.GetData(), State->StageInFunctionBytecode.Num(), nil, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
 				
 				NS::Error* error = nullptr;
-				MTLLibraryPtr StageInLib = NS::RetainPtr(MetalDevice->newLibrary(LibraryData, &error));
-				MTL::LinkedFunctions* StageInFunction = MTL::LinkedFunctions::alloc()->init();
-				StageInFunction->setFunctions(NS::Array::array(
-															   StageInLib->newFunction(NS::String::string("irconverter_stage_in_shader", NS::UTF8StringEncoding))
-															   ));
-				
-				RenderPipelineDesc->setVertexLinkedFunctions(StageInFunction);
+				MTLLibraryPtr StageInLib = NS::TransferPtr(MetalDevice->newLibrary(LibraryData, &error));
+				dispatch_release(LibraryData);
+				if (StageInLib)
+				{
+					MTLFunctionPtr StageInFunc = NS::TransferPtr(StageInLib->newFunction(NS::String::string("irconverter_stage_in_shader", NS::UTF8StringEncoding)));
+					if (StageInFunc)
+					{
+						MTL::LinkedFunctions* StageInFunction = MTL::LinkedFunctions::alloc()->init();
+						StageInFunction->setFunctions(NS::Array::array(StageInFunc.get()));
+						RenderPipelineDesc->setVertexLinkedFunctions(StageInFunction);
+						StageInFunction->release();
+					}
+				}
 			}
 		}
 #endif
@@ -1166,14 +1172,19 @@ static FMetalShaderPipelinePtr CreateMTLRenderPipeline(FMetalDevice& Device, boo
 		if (State->StageInFunctionBytecode.Num() > 0)
 		{
 			dispatch_data_t LibraryData = dispatch_data_create(State->StageInFunctionBytecode.GetData(), State->StageInFunctionBytecode.Num(), nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-			MTLLibraryPtr StageInLib = NS::RetainPtr(MetalDevice->newLibrary(LibraryData, nullptr));
-			MTL::LinkedFunctions* StageInFunction = MTL::LinkedFunctions::alloc()->init();
-			
-			StageInFunction->setFunctions(NS::Array::array(
-				StageInLib->newFunction(NS::String::string("irconverter_stage_in_shader", NS::UTF8StringEncoding))
-			));
-			
-			MeshPipelineDesc->setObjectLinkedFunctions(StageInFunction);
+			MTLLibraryPtr StageInLib = NS::TransferPtr(MetalDevice->newLibrary(LibraryData, nullptr));
+			dispatch_release(LibraryData);
+			if (StageInLib)
+			{
+				MTLFunctionPtr StageInFunc = NS::TransferPtr(StageInLib->newFunction(NS::String::string("irconverter_stage_in_shader", NS::UTF8StringEncoding)));
+				if (StageInFunc)
+				{
+					MTL::LinkedFunctions* StageInFunction = MTL::LinkedFunctions::alloc()->init();
+					StageInFunction->setFunctions(NS::Array::array(StageInFunc.get()));
+					MeshPipelineDesc->setObjectLinkedFunctions(StageInFunction);
+					StageInFunction->release();
+				}
+			}
 		}
 		
 #if ENABLE_METAL_GPUPROFILE
