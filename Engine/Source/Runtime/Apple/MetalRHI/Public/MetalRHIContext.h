@@ -82,6 +82,10 @@ public:
 	virtual void RHIEndRenderQuery(FRHIRenderQuery* RenderQuery) final override;
 	
 	void EndDrawingViewport(FMetalViewport* Viewport, const FRHIPresentArgs& InPresentArgs);
+#if PLATFORM_IOS
+	bool EndDrawingViewportPresent(FMetalViewport* Viewport, const FRHIPresentArgs& InPresentArgs);
+	void EndDrawingViewportPace(const FRHIPresentArgs& InPresentArgs, bool bWaitForFrameSemaphore);
+#endif
 
 	virtual void RHISetStreamSource(uint32 StreamIndex, FRHIBuffer* VertexBuffer, uint32 Offset) final override;
 

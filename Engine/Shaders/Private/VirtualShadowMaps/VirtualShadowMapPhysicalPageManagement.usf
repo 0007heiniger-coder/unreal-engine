@@ -401,6 +401,13 @@ void UpdatePhysicalPages(uint3 Index : SV_DispatchThreadID)
 							PhysicalPageAuxFlags = RequestAuxFlags;
 						}
 
+						// When unified single-slab VSM is enabled (StaticCachedArrayIndex == 0), any uncached invalidation
+						// clears slice 0, so both static and dynamic casters must re-render into slice 0.
+						if (VirtualShadowMap.StaticCachedArrayIndex == 0U && (NextPageFlags & VSM_FLAG_ANY_UNCACHED) != 0U)
+						{
+							NextPageFlags |= VSM_FLAG_ANY_UNCACHED;
+						}
+
 						// Only increment the stats for pages requested this render, otherwise it gets confusing
 						if (NextPageFlags & VSM_FLAG_STATIC_UNCACHED)
 						{
@@ -911,30 +918,46 @@ void SelectPagesToInitializeCS(uint PhysicalPageIndex : SV_DispatchThreadID)
 		// At least one of the pages is uncached
 		uint ClearedFlags = 0;
 
-		// Clear static page if needed and it is not already cleared
-		if ((MetaData.Flags & VSM_FLAG_STATIC_UNCACHED) &&
-			(MetaData.Flags & VSM_EXTENDED_FLAG_VIEW_UNCACHED) == 0U)
+		if (VirtualShadowMap.StaticCachedArrayIndex != 0U)
 		{
-			if (bUseClearedFlags == 0 || (MetaData.Flags & VSM_EXTENDED_FLAG_STATIC_INITIALIZED) == 0)
+			// Clear static page if needed and it is not already cleared
+			if ((MetaData.Flags & VSM_FLAG_STATIC_UNCACHED) &&
+				(MetaData.Flags & VSM_EXTENDED_FLAG_VIEW_UNCACHED) == 0U)
 			{
-				EmitPageToProcess(OutInitializePagesIndirectArgsBuffer, OutPhysicalPagesToInitialize, PhysicalPageIndex + VirtualShadowMap.MaxPhysicalPages);
+				if (bUseClearedFlags == 0 || (MetaData.Flags & VSM_EXTENDED_FLAG_STATIC_INITIALIZED) == 0)
+				{
+					EmitPageToProcess(OutInitializePagesIndirectArgsBuffer, OutPhysicalPagesToInitialize, PhysicalPageIndex + VirtualShadowMap.MaxPhysicalPages);
+					StatsBufferInterlockedInc(VSM_STAT_NUM_PAGES_TO_CLEAR);
+					ClearedFlags |= VSM_EXTENDED_FLAG_STATIC_INITIALIZED | VSM_EXTENDED_FLAG_STATIC_DIRTY;
+				}
+			}
+
+			// Clear dynamic page if it is not already cleared
+			// Also clear it in all cases if we're clearing the static page, as that means our "initialized" data
+			// is also now out of date.
+			if (bUseClearedFlags == 0 ||
+				(MetaData.Flags & VSM_EXTENDED_FLAG_DYNAMIC_INITIALIZED) == 0 ||
+				ClearedFlags != 0)
+			{
+				EmitPageToProcess(OutInitializePagesIndirectArgsBuffer, OutPhysicalPagesToInitialize, PhysicalPageIndex);
 				StatsBufferInterlockedInc(VSM_STAT_NUM_PAGES_TO_CLEAR);
-				ClearedFlags |= VSM_EXTENDED_FLAG_STATIC_INITIALIZED | VSM_EXTENDED_FLAG_STATIC_DIRTY;
+				// NOTE: We also set DIRTY as we want to trigger anything related to this page changing,
+				// i.e. HZB calculation, merging as appropriate.
+				ClearedFlags |= VSM_EXTENDED_FLAG_DYNAMIC_INITIALIZED | VSM_EXTENDED_FLAG_DYNAMIC_DIRTY;
 			}
 		}
-
-		// Clear dynamic page if it is not already cleared
-		// Also clear it in all cases if we're clearing the static page, as that means our "initialized" data
-		// is also now out of date.
-		if (bUseClearedFlags == 0 ||
-			(MetaData.Flags & VSM_EXTENDED_FLAG_DYNAMIC_INITIALIZED) == 0 ||
-			ClearedFlags != 0)
+		else
 		{
-			EmitPageToProcess(OutInitializePagesIndirectArgsBuffer, OutPhysicalPagesToInitialize, PhysicalPageIndex);
-			StatsBufferInterlockedInc(VSM_STAT_NUM_PAGES_TO_CLEAR);
-			// NOTE: We also set DIRTY as we want to trigger anything related to this page changing,
-			// i.e. HZB calculation, merging as appropriate.
-			ClearedFlags |= VSM_EXTENDED_FLAG_DYNAMIC_INITIALIZED | VSM_EXTENDED_FLAG_DYNAMIC_DIRTY;
+			// Unified single-slab VSM: only slice 0 exists; clear slice 0 if either static or dynamic wrote to it
+			if (bUseClearedFlags == 0 ||
+				(MetaData.Flags & VSM_EXTENDED_FLAG_DYNAMIC_INITIALIZED) == 0 ||
+				(MetaData.Flags & VSM_EXTENDED_FLAG_STATIC_INITIALIZED) == 0)
+			{
+				EmitPageToProcess(OutInitializePagesIndirectArgsBuffer, OutPhysicalPagesToInitialize, PhysicalPageIndex);
+				StatsBufferInterlockedInc(VSM_STAT_NUM_PAGES_TO_CLEAR);
+				ClearedFlags |= VSM_EXTENDED_FLAG_DYNAMIC_INITIALIZED | VSM_EXTENDED_FLAG_DYNAMIC_DIRTY
+					| VSM_EXTENDED_FLAG_STATIC_INITIALIZED | VSM_EXTENDED_FLAG_STATIC_DIRTY;
+			}
 		}
 
 		// Set cleared flags
@@ -1033,7 +1056,7 @@ void InitializePhysicalPagesIndirectCS(uint2 TileThreadID : SV_GroupThreadID, ui
 	const bool bStaticCached = (MetaData.Flags & VSM_FLAG_STATIC_UNCACHED) == 0U;
 	const uint Stride = TILE_THREAD_GROUP_SIZE_XY;
 
-	if (bStaticCached && (MetaData.Flags & VSM_EXTENDED_FLAG_VIEW_UNCACHED) == 0U)
+	if (VirtualShadowMap.StaticCachedArrayIndex != 0U && bStaticCached && (MetaData.Flags & VSM_EXTENDED_FLAG_VIEW_UNCACHED) == 0U)
 	{
 		// Initialize from the static page data
 		checkSlow(BasePos.z == 0U);
@@ -1094,8 +1117,9 @@ void SelectPagesToPostProcessCS(uint PhysicalPageIndex : SV_DispatchThreadID)
 		}
 	}
 
-	// Merging is only needed if we wrote into the static page
-	if ((MetaData.Flags & VSM_FLAG_ALLOCATED) != 0U &&
+	// Merging is only needed if we wrote into a separate static page
+	if (VirtualShadowMap.StaticCachedArrayIndex != 0U &&
+		(MetaData.Flags & VSM_FLAG_ALLOCATED) != 0U &&
 		(MetaData.Flags & VSM_EXTENDED_FLAG_UNREFERENCED) == 0U &&
 		(MetaData.Flags & VSM_EXTENDED_FLAG_VIEW_UNCACHED) == 0U &&
 		(MetaData.Flags & VSM_EXTENDED_FLAG_STATIC_DIRTY) != 0U)
@@ -1636,15 +1660,28 @@ uint UpdateAndClearDirtyFlags(uint PhysicalPageIndex)
 	if (Flags != 0)
 	{
 		// In this path it means we wrote something to the page, so no longer initialized
-		if (bDynamicDirty)
+		if (VirtualShadowMap.StaticCachedArrayIndex == 0U)
 		{
-			Flags &= ~(VSM_EXTENDED_FLAG_DYNAMIC_INITIALIZED);
-			Flags |= VSM_EXTENDED_FLAG_DYNAMIC_DIRTY;
+			// Unified single-slab VSM: both static and dynamic geometry write into slice 0, so either write
+			// invalidates both initialized flags and dirties the shared slice for clearing and HZB rebuilds.
+			if (bDynamicDirty || bStaticDirty)
+			{
+				Flags &= ~(VSM_EXTENDED_FLAG_DYNAMIC_INITIALIZED | VSM_EXTENDED_FLAG_STATIC_INITIALIZED);
+				Flags |= (VSM_EXTENDED_FLAG_DYNAMIC_DIRTY | VSM_EXTENDED_FLAG_STATIC_DIRTY);
+			}
 		}
-		if (bStaticDirty)
+		else
 		{
-			Flags &= ~(VSM_EXTENDED_FLAG_STATIC_INITIALIZED);
-			Flags |= VSM_EXTENDED_FLAG_STATIC_DIRTY;
+			if (bDynamicDirty)
+			{
+				Flags &= ~(VSM_EXTENDED_FLAG_DYNAMIC_INITIALIZED);
+				Flags |= VSM_EXTENDED_FLAG_DYNAMIC_DIRTY;
+			}
+			if (bStaticDirty)
+			{
+				Flags &= ~(VSM_EXTENDED_FLAG_STATIC_INITIALIZED);
+				Flags |= VSM_EXTENDED_FLAG_STATIC_DIRTY;
+			}
 		}
 
 		Flags |=
@@ -1699,7 +1736,7 @@ void SelectPagesForHZBAndUpdateDirtyFlagsCS(uint PhysicalPageIndex : SV_Dispatch
 		const bool bUnreferenced = (PhysicalPageFlags & VSM_EXTENDED_FLAG_UNREFERENCED) != 0u;
 		const bool bViewUncached = (PhysicalPageFlags & VSM_EXTENDED_FLAG_VIEW_UNCACHED) != 0U;
 		const bool bHasSeparateDynamicHZB = VirtualShadowMap.StaticHZBArrayIndex != 0;
-		const bool bNeedDynamicBuild = (bViewUncached || bHasSeparateDynamicHZB) && bDynamicDirty;
+		const bool bNeedDynamicBuild = (bViewUncached || bHasSeparateDynamicHZB || VirtualShadowMap.StaticCachedArrayIndex == 0U) && bDynamicDirty;
 
 		// Skip it if it's not referenced; this is usually because we have already done
 		// the HZB rebuild but haven't yet cleared these flags, which happens the nexd time

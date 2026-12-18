@@ -185,7 +185,11 @@ static FAutoConsoleVariableRef CVarNaniteStreamingReservedResourceGrowOnly(
 	ECVF_RenderThreadSafe | ECVF_ReadOnly
 );
 
+#if UE_BUILD_SHIPPING || UE_BUILD_TEST
+static int32 GNaniteStreamingVerificationLevel = 0;
+#else
 static int32 GNaniteStreamingVerificationLevel = 1;
+#endif
 static FAutoConsoleVariableRef CVarNaniteStreamingVerificationLevel(
 	TEXT("r.Nanite.Streaming.Debug.VerificationLevel"),
 	GNaniteStreamingVerificationLevel,

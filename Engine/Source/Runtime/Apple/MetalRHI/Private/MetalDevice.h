@@ -114,6 +114,10 @@ public:
 	inline FMetalResourceHeap& GetResourceHeap(void) { return Heap; }
 	
 	void EndDrawingViewport(const FRHIPresentArgs& InPresentArgs);
+#if PLATFORM_IOS
+	FEvent* GetFrameReadyEvent() const { return FrameReadyEvent; }
+	void NotifyPresentFrame(const FRHIPresentArgs& InPresentArgs);
+#endif
 	
 	MTLTexturePtr CreateTexture(FMetalSurface* Surface, MTL::TextureDescriptor* Descriptor);
 	FMetalBufferPtr CreatePooledBuffer(FMetalPooledBufferArgs const& Args);

@@ -165,9 +165,13 @@ static TAutoConsoleVariable<bool> CVarVSMUseReceiverMaskDirectional(
 	ECVF_RenderThreadSafe
 );
 
+extern TAutoConsoleVariable<int32> CVarCacheStaticSeparate;
+
 bool IsVirtualShadowMapDirectionalReceiverMaskEnabled()
 {
-	return CVarVSMUseReceiverMaskDirectional.GetValueOnRenderThread() != 0;
+	// Receiver masks force VSM_FLAG_DYNAMIC_UNCACHED every frame, which would defeat caching in unified single-slab mode (StaticSeparate=0).
+	return CVarVSMUseReceiverMaskDirectional.GetValueOnRenderThread() != 0
+		&& CVarCacheStaticSeparate.GetValueOnRenderThread() != 0;
 }
 
 // "Virtual" clipmap level to clipmap radius

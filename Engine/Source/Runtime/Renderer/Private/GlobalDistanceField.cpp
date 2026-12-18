@@ -2781,10 +2781,13 @@ void UpdateGlobalDistanceFieldCache(
 			}
 		}
 
-		// Clear cull grid resources
+		// Clear cull grid resources (clamp average objects per cell to total scene SDF objects to prevent over-allocation)
+		const uint32 MaxSceneSDFObjects = FMath::Max<uint32>(1u, static_cast<uint32>(Scene->DistanceFieldSceneData.NumObjectsInBuffer));
 		for (FGlobalDistanceFieldPackedClipmap& PackedClipmap : PackedClipmaps)
 		{
-			const uint32 AverageCulledObjectsPerPage = FMath::Clamp(CVarAOGlobalDistanceFieldAverageCulledObjectsPerCell.GetValueOnRenderThread(), 1, 8192);
+			const uint32 AverageCulledObjectsPerPage = FMath::Min(
+				static_cast<uint32>(FMath::Clamp(CVarAOGlobalDistanceFieldAverageCulledObjectsPerCell.GetValueOnRenderThread(), 1, 8192)),
+				MaxSceneSDFObjects);
 			PackedClipmap.CullGridAllocator = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), 1), TEXT("GlobalDistanceField.CullGridAllocator"));
 			PackedClipmap.CullGridObjectHeader = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), 2 * PackedClipmap.CullGridSize), TEXT("GlobalDistanceField.CullGridObjectHeader"));
 			PackedClipmap.CullGridObjectArray = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), PackedClipmap.CullGridSize * AverageCulledObjectsPerPage), TEXT("GlobalDistanceField.CullGridObjectArray"));
@@ -3319,9 +3322,6 @@ void UpdateGlobalDistanceFieldVolume(
 		// Recreate the view uniform buffer now that we have updated GlobalDistanceFieldInfo
 		View.SetupGlobalDistanceFieldUniformBufferParameters(*View.CachedViewUniformShaderParameters);
 
-		FRDGBufferRef PageStatsBuffer = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), 64), TEXT("GlobalDistanceField.PageStatsBuffer"));
-		AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(PageStatsBuffer), 0);
-
 		bool bHasUpdateBounds = false;
 
 		for (int32 ClipmapIndex = 0; ClipmapIndex < GlobalDistanceFieldInfo.Clipmaps.Num(); ClipmapIndex++)
@@ -3332,6 +3332,13 @@ void UpdateGlobalDistanceFieldVolume(
 		for (int32 ClipmapIndex = 0; ClipmapIndex < GlobalDistanceFieldInfo.MostlyStaticClipmaps.Num(); ClipmapIndex++)
 		{
 			bHasUpdateBounds = bHasUpdateBounds || GlobalDistanceFieldInfo.MostlyStaticClipmaps[ClipmapIndex].UpdateBounds.Num() > 0;
+		}
+
+		FRDGBufferRef PageStatsBuffer = nullptr;
+		if (CVarGlobalDistanceFieldDebugShowStats.GetValueOnRenderThread() != 0)
+		{
+			PageStatsBuffer = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), 64), TEXT("GlobalDistanceField.PageStatsBuffer"));
+			AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(PageStatsBuffer), 0);
 		}
 
 		if (bHasUpdateBounds)

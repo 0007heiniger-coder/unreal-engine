@@ -781,7 +781,7 @@ FMetalSurface::FMetalSurface(FMetalDevice& MetalDevice, FMetalTextureCreateDesc 
 	
 	// track memory usage (skip actually heap-placed transient textures and zero-RAM memoryless targets, matching VulkanRHI)
 	const bool bIsMemorylessTexture = (Texture && Texture->storageMode() == MTL::StorageModeMemoryless);
-	const bool bPlacedOnTransientHeap = bInTransient && (InPlacementHeap != nullptr) && (Texture && Texture->heap() != nullptr);
+	const bool bPlacedOnTransientHeap = bInTransient && (InPlacementHeap != nullptr) && (Texture && Texture->heap() == InPlacementHeap);
 	bTrackGlobalTextureStats = !bIsMemorylessTexture && !bPlacedOnTransientHeap;
 	if (bTrackGlobalTextureStats)
 	{

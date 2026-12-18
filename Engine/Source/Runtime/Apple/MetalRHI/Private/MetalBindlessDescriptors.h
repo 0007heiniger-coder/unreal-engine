@@ -133,10 +133,43 @@ public:
 	}
 
 private:
+	struct FStagingHeapEntry
+	{
+		FMetalDescriptorHeap* Heap = nullptr;
+		FRHIDescriptorHandle EntriesHandle;
+		FRHIDescriptorHandle IndicesHandle;
+		FRHIDescriptorHandle DestHandle;
+	};
+
+	struct FStagingHeapPool
+	{
+		FCriticalSection Lock;
+		TArray<FStagingHeapEntry> FreeList;
+		TArray<FStagingHeapEntry> RetiredList;
+		bool bShuttingDown = false;
+
+		~FStagingHeapPool()
+		{
+			FScopeLock ScopeLock(&Lock);
+			bShuttingDown = true;
+			for (FStagingHeapEntry& Entry : FreeList)
+			{
+				delete Entry.Heap;
+			}
+			FreeList.Empty();
+			for (FStagingHeapEntry& Entry : RetiredList)
+			{
+				delete Entry.Heap;
+			}
+			RetiredList.Empty();
+		}
+	};
+
 	FMetalDevice& Device;
 	
     FMetalDescriptorHeap StandardResources;
     FMetalDescriptorHeap SamplerResources;
+	TSharedPtr<FStagingHeapPool, ESPMode::ThreadSafe> StagingHeapPool;
 	
 	bool bIsSupported = false;
 };

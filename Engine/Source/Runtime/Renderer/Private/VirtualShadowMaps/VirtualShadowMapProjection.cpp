@@ -520,8 +520,10 @@ class FVirtualShadowMapProjectionCS : public FVirtualShadowMapGlobalShader
 			return false;
 		}
 
-		// On mobile platforms (SM5/SM6/ES3.1), use the dynamic SMRT sample-count permutation (-1) to avoid 3x static sample-count shader duplication.
-		if (bIsMobileTarget && PermutationVector.Get<FSMRTStaticSampleCount>() != -1)
+		// On mobile platforms (SM5/SM6/ES3.1), retain static unrolled SMRT sample counts 2 and 4 (plus dynamic -1)
+		// for inner-loop UNROLL speed while still stripping rarer desktop static counts (e.g. 8).
+		const int32 StaticSamples = PermutationVector.Get<FSMRTStaticSampleCount>();
+		if (bIsMobileTarget && StaticSamples != -1 && StaticSamples != 2 && StaticSamples != 4)
 		{
 			return false;
 		}
@@ -797,7 +799,7 @@ static bool RenderVirtualShadowMapProjectionCommon(
 		|| IsMetalMobileSM5Platform(View.GetShaderPlatform())
 		|| IsMetalMobileSM6Platform(View.GetShaderPlatform());
 	const int StaticSamplesPerRay = bIsMobileTarget
-		? -1
+		? ((SamplesPerRay == 2 || SamplesPerRay == 4) ? SamplesPerRay : -1)
 		: (UE::ShaderPermutationUtils::DoesDimensionContainValue<FVirtualShadowMapProjectionCS::FSMRTStaticSampleCount>(SamplesPerRay) ? SamplesPerRay : -1);
 	const float ExtrapolateMaxSlope = (bDirectionalLight ? VirtualShadowMapArray.UniformParameters.SMRTExtrapolateMaxSlopeDirectional : VirtualShadowMapArray.UniformParameters.SMRTExtrapolateMaxSlopeLocal);
 	const bool bSMRTExtrapolateSlope = ExtrapolateMaxSlope > 0.0f;

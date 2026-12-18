@@ -1233,7 +1233,9 @@ FLightGrid LightGridInjection(
 
 	const FIntVector ParentGridSize = FIntVector::DivideAndRoundUp(GridSize, ParentGridSizeFactor);
 
-	FRDGBufferRef CulledLightLinksBuffer = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), NumCulledLightLinks * LightLinkStride), TEXT("CulledLightLinks"));
+	const bool bUsesLightLinks = bResolvedUseLinkedList || bThreadGroupPerCell;
+	const uint32 AllocatedLightLinksCount = bUsesLightLinks ? (NumCulledLightLinks * LightLinkStride) : 1u;
+	FRDGBufferRef CulledLightLinksBuffer = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), AllocatedLightLinksCount), TEXT("CulledLightLinks"));
 	FRDGBufferUAVRef CulledLightLinksUAV = GraphBuilder.CreateUAV(CulledLightLinksBuffer);
 
 	FRDGBufferRef CulledLightLinkAllocatorBuffer = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), 1), TEXT("CulledLightLinkAllocator"));
@@ -1329,7 +1331,7 @@ FLightGrid LightGridInjection(
 
 	PassParameters->RWCulledLightLinkAllocator = CulledLightLinkAllocatorUAV;
 	PassParameters->RWCulledLightLinks = CulledLightLinksUAV;
-	PassParameters->NumAvailableLinks = NumCulledLightLinks;
+	PassParameters->NumAvailableLinks = bUsesLightLinks ? NumCulledLightLinks : 0u;
 
 	PassParameters->CulledGridSize = GridSize;
 	PassParameters->LightGridZParams = ZParams;

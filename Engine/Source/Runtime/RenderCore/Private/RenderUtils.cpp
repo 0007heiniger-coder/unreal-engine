@@ -1651,7 +1651,7 @@ static TAutoConsoleVariable<int32> CVarNaniteAllowTessellation(
 	ECVF_ReadOnly | ECVF_RenderThreadSafe
 );
 
-bool NaniteTessellationSupported(EShaderPlatform Platform)
+RENDERCORE_API bool NaniteTessellationSupported(EShaderPlatform Platform)
 {
 	static FShaderPlatformCachedIniValue<int32> AllowTessellationIni(TEXT("r.Nanite.AllowTessellation"));
 	return AllowTessellationIni.Get(Platform) != 0;

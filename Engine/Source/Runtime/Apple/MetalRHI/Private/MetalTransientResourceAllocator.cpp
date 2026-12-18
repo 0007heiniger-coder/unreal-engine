@@ -62,15 +62,17 @@ FMetalTransientHeapCache* FMetalTransientHeapCache::Create(FMetalDevice& InDevic
 	FRHITransientHeapCache::FInitializer Initializer = FRHITransientHeapCache::FInitializer::CreateDefault();
 
 #if PLATFORM_IOS
-	// Keep individual mobile heaps compact (16 MiB) with safe 16-frame GC latency so alternating-frame
-	// Lumen passes never thrash or recreate heaps while still reclaiming memory within ~0.25-0.5s after transitions.
+	// Keep individual mobile heaps compact (16 MiB) with 8-frame GC latency so alternating-frame
+	// Lumen passes never thrash while reclaiming old-resolution heaps within ~0.15-0.25s after DRS/tier shifts.
+	// Isolate buffer heaps from texture/RT heaps to avoid whole-heap HazardTrackingModeTracked GPU serialization.
 	Initializer.MinimumHeapSize = 16 * 1024 * 1024;
-	Initializer.GarbageCollectLatency = FMath::Min(Initializer.GarbageCollectLatency, 16u);
+	Initializer.GarbageCollectLatency = FMath::Min(Initializer.GarbageCollectLatency, 8u);
+	Initializer.bSupportsAllHeapFlags = false;
 #else
 	Initializer.MinimumHeapSize = 32 * 1024 * 1024;
+	Initializer.bSupportsAllHeapFlags = true;
 #endif
 	Initializer.HeapAlignment = 64 * 1024;
-	Initializer.bSupportsAllHeapFlags = true;
 
 	return new FMetalTransientHeapCache(Initializer, InDevice);
 }
@@ -83,12 +85,21 @@ FMetalTransientHeapCache::FMetalTransientHeapCache(const FInitializer& Initializ
 
 FRHITransientHeap* FMetalTransientHeapCache::CreateHeap(const FRHITransientHeap::FInitializer& HeapInitializer)
 {
-	return new FMetalTransientHeap(HeapInitializer, Device);
+	FRHITransientHeap::FInitializer AdjustedInit = HeapInitializer;
+	// Keep all texture types (render targets + UAV/sampled textures) unified in texture-only heaps
+	// when buffers are isolated into separate heaps, preventing extra heap fragmentation (mirrors VulkanRHI).
+	if (!EnumHasAnyFlags(AdjustedInit.Flags, ERHITransientHeapFlags::AllowBuffers)
+		&& EnumHasAnyFlags(AdjustedInit.Flags, ERHITransientHeapFlags::AllowTextures | ERHITransientHeapFlags::AllowRenderTargets))
+	{
+		AdjustedInit.Flags |= (ERHITransientHeapFlags::AllowTextures | ERHITransientHeapFlags::AllowRenderTargets);
+	}
+	return new FMetalTransientHeap(AdjustedInit, Device);
 }
 
-FMetalTransientResourceAllocator::FMetalTransientResourceAllocator(FMetalTransientHeapCache& InHeapCache)
-	: FRHITransientResourceHeapAllocator(InHeapCache)
-	, Device(InHeapCache.Device)
+FMetalTransientResourceAllocator::FMetalTransientResourceAllocator(TSharedRef<FMetalTransientHeapCache, ESPMode::ThreadSafe> InHeapCache)
+	: FRHITransientResourceHeapAllocator(InHeapCache.Get())
+	, Device(InHeapCache->Device)
+	, HeapCacheOwner(MoveTemp(InHeapCache))
 {
 }
 
@@ -99,10 +110,12 @@ FRHITransientTexture* FMetalTransientResourceAllocator::CreateTexture(const FRHI
 	const FDynamicRHI::FRHICalcTextureSizeResult MemReq = FMetalDynamicRHI::Get().CalcTransientTexturePlatformSize(InCreateInfo);
 	const bool bCanPlaceInHeap = (MemReq.Align > 0 && MemReq.Size > 0);
 	const uint64 Alignment = FMath::Max<uint64>(MemReq.Align, 256u);
-	const uint64 Size = Align(MemReq.Size, Alignment);
+	// Avoid reserving multi-MB dummy space inside a 16 MiB MTL::Heap when texture falls back to standalone allocation.
+	// Pass the same HeapAllocSize to both CreateTextureInternal and FRHITransientTexture so Stats.Allocate/Deallocate match.
+	const uint64 HeapAllocSize = bCanPlaceInHeap ? Align(MemReq.Size, Alignment) : Alignment;
 
-	return CreateTextureInternal(InCreateInfo, InDebugName, Fences, Size, (uint32)Alignment,
-		[this, InCreateInfo, InDebugName, Size, bCanPlaceInHeap](const FRHITransientHeap::FResourceInitializer& Initializer) -> FRHITransientTexture*
+	return CreateTextureInternal(InCreateInfo, InDebugName, Fences, HeapAllocSize, (uint32)Alignment,
+		[this, InCreateInfo, InDebugName, HeapAllocSize, bCanPlaceInHeap](const FRHITransientHeap::FResourceInitializer& Initializer) -> FRHITransientTexture*
 		{
 			FMetalTransientHeap* MetalHeap = static_cast<FMetalTransientHeap*>(Initializer.Allocation.Heap);
 			check(MetalHeap);
@@ -112,7 +125,7 @@ FRHITransientTexture* FMetalTransientResourceAllocator::CreateTexture(const FRHI
 
 			MTL::Heap* PlacementHeap = bCanPlaceInHeap ? MetalHeap->GetMTLHeap() : nullptr;
 			FMetalSurface* Surface = new FMetalSurface(Device, MetalCreateDesc, PlacementHeap, Initializer.Allocation.Offset, /*bInTransient*/ true);
-			return new FRHITransientTexture(Surface, 0/*GpuVirtualAddress*/, Initializer.Hash, Size, ERHITransientAllocationType::Heap, InCreateInfo);
+			return new FRHITransientTexture(Surface, 0/*GpuVirtualAddress*/, Initializer.Hash, HeapAllocSize, ERHITransientAllocationType::Heap, InCreateInfo);
 		});
 }
 

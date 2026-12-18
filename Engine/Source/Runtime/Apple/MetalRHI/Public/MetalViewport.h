@@ -109,7 +109,7 @@ public:
 	virtual FRHICustomPresent* GetCustomPresent() const override { return CustomPresent; }
 #endif
 	
-	void Present(FMetalCommandBuffer* CommandBuffer, bool bLockToVsync);
+	bool Present(FMetalCommandBuffer* CommandBuffer, bool bLockToVsync);
 	
 #if PLATFORM_VISIONOS
 	void GetDrawableImmersiveTextures(EMetalViewportAccessFlag Accessor, cp_drawable_t SwiftDrawable, MTL::Texture*& OutColorTexture, MTL::Texture*& OutDepthTexture );
@@ -126,7 +126,7 @@ private:
 								   TInterval<int32> LayerRange);
 #endif
 	uint32 GetViewportIndex(EMetalViewportAccessFlag Accessor) const;
-	void PresentDrawLayers(FMetalCommandBuffer* CommandBuffer);
+	bool PresentDrawLayers(FMetalCommandBuffer* CommandBuffer);
 	
 	CA::MetalDrawable* GetDrawableInternal(EMetalViewportAccessFlag Accessor, TOptional<int32> DrawLayerIndex,
 										   bool bLockAlreadyAquired);

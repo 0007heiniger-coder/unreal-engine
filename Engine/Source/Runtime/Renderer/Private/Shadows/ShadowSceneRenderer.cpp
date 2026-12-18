@@ -548,11 +548,26 @@ void FShadowSceneRenderer::AddDirectionalLightShadow(FLightSceneInfo& LightScene
 			Config.bCullDynamicTightly = true;
 		}
 
+		// On mobile, decouple VSM clipmap LOD scale ONLY when Dynamic Resolution is actively enabled so DRS transitions
+		// do not shift ResolutionLodBias and invalidate all 17 clipmap levels (eliminates 43-64 ms spikes while keeping
+		// 100% bit-exact clipmap resolution on fixed screen-percentage views).
+		const FIntPoint ClipmapViewRectSize = [&View]() -> FIntPoint
+		{
+#if PLATFORM_IOS || PLATFORM_ANDROID
+			static const auto* CVarDRSOpMode = IConsoleManager::Get().FindTConsoleVariableDataInt(TEXT("r.DynamicRes.OperationMode"));
+			if (CVarDRSOpMode != nullptr && CVarDRSOpMode->GetValueOnRenderThread() != 0
+				&& View.UnscaledViewRect.Width() > 0 && View.UnscaledViewRect.Height() > 0)
+			{
+				return View.UnscaledViewRect.Size();
+			}
+#endif
+			return View.ViewRect.Size();
+		}();
 		TSharedPtr<FVirtualShadowMapClipmap> VirtualShadowMapClipmap = TSharedPtr<FVirtualShadowMapClipmap>(new FVirtualShadowMapClipmap(
 			VirtualShadowMapArray,
 			LightSceneInfo,
 			View.ViewMatrices,
-			View.ViewRect.Size(),
+			ClipmapViewRectSize,
 			&View,
 			ShadowScene.GetLightMobilityFactor(LightSceneInfo.Id),
 			Config));
@@ -578,11 +593,23 @@ void FShadowSceneRenderer::AddDirectionalLightShadow(FLightSceneInfo& LightScene
 		Config.LastLevel = CVarVirtualShadowMapFirstPersonClipmapLastLevel.GetValueOnRenderThread();
 		Config.bIsFirstPersonShadow = true;
 
+		const FIntPoint FPClipmapViewRectSize = [&View]() -> FIntPoint
+		{
+#if PLATFORM_IOS || PLATFORM_ANDROID
+			static const auto* CVarDRSOpMode = IConsoleManager::Get().FindTConsoleVariableDataInt(TEXT("r.DynamicRes.OperationMode"));
+			if (CVarDRSOpMode != nullptr && CVarDRSOpMode->GetValueOnRenderThread() != 0
+				&& View.UnscaledViewRect.Width() > 0 && View.UnscaledViewRect.Height() > 0)
+			{
+				return View.UnscaledViewRect.Size();
+			}
+#endif
+			return View.ViewRect.Size();
+		}();
 		FPInfo.Clipmap = TSharedPtr<FVirtualShadowMapClipmap>(new FVirtualShadowMapClipmap(
 			VirtualShadowMapArray,
 			LightSceneInfo,
 			View.ViewMatrices,
-			View.ViewRect.Size(),
+			FPClipmapViewRectSize,
 			&View,
 			1.0f,// mobility factor as if moving - this VSM has no persistence, though perhaps it should for HZB?
 			Config

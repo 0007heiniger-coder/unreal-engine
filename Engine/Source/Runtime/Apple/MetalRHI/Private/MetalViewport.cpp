@@ -1130,7 +1130,7 @@ FMetalViewport::CommittedDrawable FMetalViewport::GetCommittedDrawableToPresent(
 	};
 }
 
-void FMetalViewport::PresentDrawLayers(FMetalCommandBuffer* CommandBuffer)
+bool FMetalViewport::PresentDrawLayers(FMetalCommandBuffer* CommandBuffer)
 {
 	FPlatformAtomics::InterlockedDecrement(&FrameAvailable);
 	bool bLayersToDraw = false;
@@ -1159,7 +1159,7 @@ void FMetalViewport::PresentDrawLayers(FMetalCommandBuffer* CommandBuffer)
 	
 	if(!bLayersToDraw)
 	{
-		return;
+		return false;
 	}
 
 	dispatch_semaphore_t& FrameSemaphore = Device.GetFrameSemaphore();
@@ -1227,11 +1227,14 @@ void FMetalViewport::PresentDrawLayers(FMetalCommandBuffer* CommandBuffer)
 	}
 #endif // PLATFORM_MAC
 	
-	// Wait for the frame semaphore
+#if !PLATFORM_IOS
+	// Wait for the frame semaphore (on iOS, wait happens in EndDrawingViewportPace AFTER CB_present_N is committed).
 	dispatch_semaphore_wait(Device.GetFrameSemaphore(), DISPATCH_TIME_FOREVER);
+#endif
+	return true;
 }
 
-void FMetalViewport::Present(FMetalCommandBuffer* CommandBuffer, bool bLockToVsync)
+bool FMetalViewport::Present(FMetalCommandBuffer* CommandBuffer, bool bLockToVsync)
 {
 	FScopeLock Lock(&Mutex);
 	
@@ -1293,8 +1296,9 @@ void FMetalViewport::Present(FMetalCommandBuffer* CommandBuffer, bool bLockToVsy
 
 	if (FrameAvailable > 0)
 	{
-		PresentDrawLayers(CommandBuffer);
+		return PresentDrawLayers(CommandBuffer);
 	}
+	return false;
 }
 
 #if PLATFORM_VISIONOS
@@ -1492,6 +1496,87 @@ void FMetalRHICommandContext::EndDrawingViewport(FMetalViewport* Viewport, const
 	Viewport->ReleaseDrawable();
 }
 
+#if PLATFORM_IOS
+bool FMetalRHICommandContext::EndDrawingViewportPresent(FMetalViewport* Viewport, const FRHIPresentArgs& InPresentArgs)
+{
+	MTL_SCOPED_AUTORELEASE_POOL;
+
+	bool bScheduledFrameSemaphoreSignal = false;
+	static bool const bOffscreenOnly = FParse::Param(FCommandLine::Get(), TEXT("MetalOffscreenOnly"));
+	if (InPresentArgs.bPresent && !bOffscreenOnly)
+	{
+		bool bNeedNativePresent = true;
+		FRHICustomPresent* CustomPresent = Viewport->GetCustomPresent();
+		if (CustomPresent)
+		{
+			int32 SyncInterval = 0;
+			{
+				SCOPE_CYCLE_COUNTER(STAT_MetalCustomPresentTime);
+				SetCustomPresentViewport(Viewport);
+				bNeedNativePresent = CustomPresent->Present(Viewport, *this, SyncInterval);
+				SetCustomPresentViewport(nullptr);
+			}
+
+			if (!CurrentEncoder.GetCommandBuffer())
+			{
+				StartCommandBuffer();
+			}
+			FMetalCommandBuffer* CurrentCommandBuffer = CurrentEncoder.GetCommandBuffer();
+			check(CurrentCommandBuffer && CurrentCommandBuffer->GetMTLCmdBuffer());
+
+			MTL::HandlerFunction Handler = [CustomPresent](MTL::CommandBuffer*) {
+				CustomPresent->PostPresent();
+			};
+			CurrentCommandBuffer->GetMTLCmdBuffer()->addScheduledHandler(Handler);
+		}
+
+		if (bNeedNativePresent)
+		{
+			FMetalCommandBuffer* CommandBuffer = CurrentEncoder.GetCommandBuffer();
+			if (!CommandBuffer)
+			{
+				StartCommandBuffer();
+				CommandBuffer = CurrentEncoder.GetCommandBuffer();
+			}
+			bScheduledFrameSemaphoreSignal = Viewport->Present(CommandBuffer, InPresentArgs.bLockToVsync);
+		}
+	}
+
+	// Release viewport's local drawable reference immediately (CommittedDrawables retains its own ref until completion handler).
+	Viewport->ReleaseDrawable();
+	return bScheduledFrameSemaphoreSignal;
+}
+
+void FMetalRHICommandContext::EndDrawingViewportPace(const FRHIPresentArgs& InPresentArgs, bool bWaitForFrameSemaphore)
+{
+	MTL_SCOPED_AUTORELEASE_POOL;
+
+	if (!bWaitForFrameSemaphore)
+	{
+		Device.EndDrawingViewport(InPresentArgs);
+		return;
+	}
+
+	// CB_present_N has already been flushed & committed to Metal / CoreAnimation; now pace against FrameSemaphore and CADisplayLink.
+	const double WaitStart = FPlatformTime::Seconds();
+	dispatch_semaphore_wait(Device.GetFrameSemaphore(), DISPATCH_TIME_FOREVER);
+	const double SemaphoreWaitMs = (FPlatformTime::Seconds() - WaitStart) * 1000.0;
+
+	// If GPU backpressure already blocked FrameSemaphore (> 8 ms) AND a display-link tick has ALREADY arrived,
+	// consume that tick without blocking so we never double-wait into a 2x VSync sawtooth, while never bypassing
+	// real display pacing when no tick has arrived yet (e.g. a 9 ms stall at 30 FPS).
+	FEvent* FrameReady = Device.GetFrameReadyEvent();
+	if (SemaphoreWaitMs > 8.0 && FrameReady != nullptr && !FPlatformRHIFramePacer::IsSuspended() && FrameReady->Wait(0, true))
+	{
+		Device.NotifyPresentFrame(InPresentArgs);
+	}
+	else
+	{
+		Device.EndDrawingViewport(InPresentArgs);
+	}
+}
+#endif
+
 void FMetalDynamicRHI::RHIEndDrawingViewport(FRHICommandListImmediate& RHICmdList, FRHIViewport* ViewportRHI, const FRHIPresentArgs& PresentArgs)
 {
 	//
@@ -1506,6 +1591,31 @@ void FMetalDynamicRHI::RHIEndDrawingViewport(FRHICommandListImmediate& RHICmdLis
 	//
 	RHICmdList.ImmediateFlush(EImmediateFlushType::DispatchToRHIThread);
 
+#if PLATFORM_IOS
+	TSharedRef<bool, ESPMode::ThreadSafe> bWaitForFrameSemaphore = MakeShared<bool, ESPMode::ThreadSafe>(false);
+	{
+		FRHICommandListScopedPipeline PipelineScope(RHICmdList, ERHIPipeline::Graphics);
+		RHICmdList.EnqueueLambda(TEXT("RHIEndDrawingViewportPresent"), [ViewportRHI, PresentArgs, bWaitForFrameSemaphore](FRHICommandListImmediate& ExecutingCmdList)
+		{
+			RHIFrameInfoSetPresentCounter(PresentArgs.FrameCounter, GRHIPresentCounter);
+
+			FMetalRHICommandContext& Context = FMetalRHICommandContext::Get(ExecutingCmdList);
+			*bWaitForFrameSemaphore = Context.EndDrawingViewportPresent(ResourceCast(ViewportRHI), PresentArgs);
+		});
+	}
+
+	// Commit CB_present_N immediately so CoreAnimation receives this frame BEFORE RHIThread blocks on FrameSemaphore / CADisplayLink.
+	RHICmdList.ImmediateFlush(EImmediateFlushType::DispatchToRHIThread);
+
+	{
+		FRHICommandListScopedPipeline PipelineScope(RHICmdList, ERHIPipeline::Graphics);
+		RHICmdList.EnqueueLambda(TEXT("RHIEndDrawingViewportPace"), [PresentArgs, bWaitForFrameSemaphore](FRHICommandListImmediate& ExecutingCmdList)
+		{
+			FMetalRHICommandContext& Context = FMetalRHICommandContext::Get(ExecutingCmdList);
+			Context.EndDrawingViewportPace(PresentArgs, *bWaitForFrameSemaphore);
+		});
+	}
+#else
 	{
 		FRHICommandListScopedPipeline PipelineScope(RHICmdList, ERHIPipeline::Graphics);
 	    RHICmdList.EnqueueLambda(TEXT("RHIEndDrawingViewport"), [ViewportRHI, PresentArgs](FRHICommandListImmediate& ExecutingCmdList)
@@ -1517,6 +1627,7 @@ void FMetalDynamicRHI::RHIEndDrawingViewport(FRHICommandListImmediate& RHICmdLis
 			Context.EndDrawingViewport(ResourceCast(ViewportRHI), PresentArgs);
 	    });
 	}
+#endif
 }
 
 FTextureRHIRef FMetalDynamicRHI::RHIGetViewportBackBuffer(FRHIViewport* ViewportRHI)

@@ -1247,7 +1247,10 @@ FInstanceCullingDeferredContext *FInstanceCullingContext::CreateDeferredContext(
 	FGlobalShaderMap* ShaderMap = GetGlobalShaderMap(ShaderPlatform);
 
 	// Note: we redundantly clear the instance counts here as there is some issue with replays on certain consoles.
+	// Skip on iOS/Android mobile where QueueBufferUpload above already zero-initializes InstanceCount cleanly.
+#if !PLATFORM_IOS && !PLATFORM_ANDROID
 	AddClearIndirectArgInstanceCountPass(GraphBuilder, ShaderMap, DeferredContext->DrawIndirectArgsBuffer, INST_CULL_CALLBACK(DeferredContext->IndirectArgs.Num()));
+#endif
 
 	// not using structured buffer as we want/have to get at it as a vertex buffer 
 	FRDGBufferRef InstanceIdOffsetBuffer = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateBufferDesc(sizeof(uint32), 1), TEXT("InstanceCulling.InstanceIdOffsetBuffer"), INST_CULL_CALLBACK(DeferredContext->InstanceIdOffsets.Num()));

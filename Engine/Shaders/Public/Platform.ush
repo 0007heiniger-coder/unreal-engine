@@ -800,7 +800,12 @@ void ShaderYield()
 #endif
 
 #ifndef COMPILER_SUPPORTS_GATHER_UINT
-#define COMPILER_SUPPORTS_GATHER_UINT 0
+	// Enable uint texture gather on iOS Metal (Adreno Vulkan SPIR-V rejects OpImageGather on Texture2DArray<uint>).
+	#if IOS && (METAL_SM6_PROFILE || (METAL_SM5_IOS_TVOS_PROFILE && COMPILER_METAL_SHADER_CONVERTER))
+		#define COMPILER_SUPPORTS_GATHER_UINT 1
+	#else
+		#define COMPILER_SUPPORTS_GATHER_UINT 0
+	#endif
 #endif
 
 #ifndef COMPILER_SUPPORTS_MED3

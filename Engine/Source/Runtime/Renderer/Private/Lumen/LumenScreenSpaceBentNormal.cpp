@@ -473,9 +473,11 @@ FLumenScreenSpaceBentNormalParameters ComputeScreenSpaceShortRangeAO(
 		TEXT("Lumen.ScreenProbeGather.ShortRangeAO"));
 
 	const bool bShortRangeGI = GLumenShortRangeGlobalIllumination != 0;
-	FRDGTextureRef ShortRangeGI = GraphBuilder.CreateTexture(
-		FRDGTextureDesc::Create2DArray(ShortRangeAOBufferSize, PF_FloatRGB, FClearValueBinding::Black, TexCreate_ShaderResource | TexCreate_UAV, ClosureCount),
-		TEXT("Lumen.ScreenProbeGather.ShortRangeGI"));
+	FRDGTextureRef ShortRangeGI = bShortRangeGI
+		? GraphBuilder.CreateTexture(
+			FRDGTextureDesc::Create2DArray(ShortRangeAOBufferSize, PF_FloatRGB, FClearValueBinding::Black, TexCreate_ShaderResource | TexCreate_UAV, ClosureCount),
+			TEXT("Lumen.ScreenProbeGather.ShortRangeGI"))
+		: nullptr;
 
 	int32 NumPixelRays = 4;
 
@@ -513,7 +515,7 @@ FLumenScreenSpaceBentNormalParameters ComputeScreenSpaceShortRangeAO(
 		{
 			FScreenSpaceShortRangeAOCS::FParameters* PassParameters = GraphBuilder.AllocParameters<FScreenSpaceShortRangeAOCS::FParameters>();
 			PassParameters->RWShortRangeAO = GraphBuilder.CreateUAV(ShortRangeAO);
-			PassParameters->RWShortRangeGI = GraphBuilder.CreateUAV(ShortRangeGI);
+			PassParameters->RWShortRangeGI = ShortRangeGI ? GraphBuilder.CreateUAV(ShortRangeGI) : nullptr;
 			PassParameters->DownsampledSceneDepth = FrameTemporaries.StochasticLighting.DownsampledSceneDepth2x2.GetRenderTarget();
 			PassParameters->DownsampledWorldNormal = FrameTemporaries.StochasticLighting.DownsampledWorldNormal2x2.GetRenderTarget();
 			PassParameters->SceneTexturesStruct = SceneTextures.UniformBuffer;

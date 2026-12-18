@@ -569,10 +569,11 @@ void AMobileParityBenchHUD::UpdateAutoCycle(double Now, float FrameMs, float Gpu
 	Res.LumenRefl = (bLumenGI && T.LumenReflAllow != 0) ? 1 : 0;
 	Res.VSM = T.VSM;
 	Res.MegaLights = T.MegaLightsAllowed;
+	const double NonStreamTexMB = static_cast<double>(GRHIGlobals.NonStreamingTextureMemorySizeInKB) / 1024.0;
 	Res.SummaryLine = FString::Printf(
-		TEXT("UE_MOBILE_TIER_RESULT: Tier=%s FPS=%.1f AvgMs=%.2f P95Ms=%.2f P99Ms=%.2f MinMs=%.2f MaxMs=%.2f GpuMs=%.2f UsedMB=%.1f TierPeakMB=%.1f PeakMB=%.1f Res=%dx%d SP=%d DrsActive=%d DrsAvgSP=%.1f DrsMinSP=%.1f DrsMaxSP=%.1f Nanite=%d LumenGI=%d LumenRefl=%d VSM=%d MegaLights=%d Build=%s Profile=%s ShaderPlatform=%s GPU=\"%s\""),
+		TEXT("UE_MOBILE_TIER_RESULT: Tier=%s FPS=%.1f AvgMs=%.2f P95Ms=%.2f P99Ms=%.2f MinMs=%.2f MaxMs=%.2f GpuMs=%.2f UsedMB=%.1f TierPeakMB=%.1f PeakMB=%.1f NonStreamTexMB=%.1f Res=%dx%d SP=%d DrsActive=%d DrsAvgSP=%.1f DrsMinSP=%.1f DrsMaxSP=%.1f Nanite=%d LumenGI=%d LumenRefl=%d VSM=%d MegaLights=%d Build=%s Profile=%s ShaderPlatform=%s GPU=\"%s\""),
 		*Res.TierName, Res.AvgFPS, Res.AvgMs, Res.P95Ms, Res.P99Ms, Res.MinMs, Res.MaxMs, Res.AvgGpuMs,
-		Res.UsedMB, TierPeakMB, Res.PeakUsedMB, Res.ResX, Res.ResY, Res.ScreenPct,
+		Res.UsedMB, TierPeakMB, Res.PeakUsedMB, NonStreamTexMB, Res.ResX, Res.ResY, Res.ScreenPct,
 		Res.DrsActive, Res.AvgDrsSP, Res.MinDrsSP, Res.MaxDrsSP,
 		Res.NaniteActive, Res.LumenGI, Res.LumenRefl, Res.VSM, Res.MegaLights,
 		GetBuildConfigTag(), *ProfileName, *SPName, *GRHIAdapterName);
@@ -829,8 +830,9 @@ void AMobileParityBenchHUD::DrawHUD()
 			? FString::Printf(TEXT(" Tier=%s"), *TierLadder[CurrentTierIndex].Name)
 			: FString();
 
+		const double NonStreamTexMB = static_cast<double>(GRHIGlobals.NonStreamingTextureMemorySizeInKB) / 1024.0;
 		const FString BenchLine = FString::Printf(
-			TEXT("UE_MOBILE_PARITY_BENCH: Frame=%lld FPS=%.1f AvgMs=%.2f MinMs=%.2f MaxMs=%.2f GpuMs=%.2f Res=%dx%d UsedMB=%.1f FreeMB=%.1f TotalMB=%.1f PeakUsedMB=%.1f TexPoolMB=%.1f NaniteActive=%d NaniteMode=%s LumenGI=%d%s Build=%s Profile=%s RHI=%s GPU=\"%s\""),
+			TEXT("UE_MOBILE_PARITY_BENCH: Frame=%lld FPS=%.1f AvgMs=%.2f MinMs=%.2f MaxMs=%.2f GpuMs=%.2f Res=%dx%d UsedMB=%.1f FreeMB=%.1f TotalMB=%.1f PeakUsedMB=%.1f NonStreamTexMB=%.1f TexPoolMB=%.1f NaniteActive=%d NaniteMode=%s LumenGI=%d%s Build=%s Profile=%s RHI=%s GPU=\"%s\""),
 			TotalFrames,
 			ReportFPS,
 			ReportAvgMs,
@@ -843,6 +845,7 @@ void AMobileParityBenchHUD::DrawHUD()
 			FreeMB,
 			TotalMB,
 			PeakUsedMB,
+			NonStreamTexMB,
 			TexPoolMB,
 			bNaniteActive ? 1 : 0,
 			NaniteModeStr,
@@ -868,7 +871,7 @@ void AMobileParityBenchHUD::DrawHUD()
 		DrawRect(FLinearColor(0.0f, 0.0f, 0.0f, 0.68f), 20.0f, 20.0f, BoxW, 210.0f + ExtraH);
 
 		const FString HeaderStr = bAutoCycleTiers
-			? FString::Printf(TEXT("UE 5.9 Round 5 Auto-Tier Bench [%s] (%s %d/%d)"),
+			? FString::Printf(TEXT("UE 5.9 Round 6 Auto-Tier Bench [%s] (%s %d/%d)"),
 				GetBuildConfigTag(),
 				bTierCycleFinished ? TEXT("DONE") : (bInTierMeasure ? TEXT("MEAS") : TEXT("WARM")),
 				TierLadder.IsValidIndex(CurrentTierIndex) ? (CurrentTierIndex + 1) : 0,

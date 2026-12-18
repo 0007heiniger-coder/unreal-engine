@@ -64,7 +64,7 @@ static FAutoConsoleVariableRef CVarMetalResourcePurgeOnDelete(
 	GMetalResourcePurgeOnDelete,
 	TEXT("When enabled all MTLResource objects will have their backing stores purged on release - any subsequent access will be invalid and cause a command-buffer failure. Useful for making intermittent resource lifetime errors more common and easier to track. (Default: 0, Off)"));
 
-#if UE_BUILD_SHIPPING
+#if UE_BUILD_SHIPPING || UE_BUILD_TEST
 int32 GMetalRuntimeDebugLevel = 0;
 #else
 int32 GMetalRuntimeDebugLevel = 1;
@@ -446,6 +446,16 @@ void FMetalDevice::EndDrawingViewport(const FRHIPresentArgs& InPresentArgs)
 		CaptureManager->PresentFrame(FrameCounter++);
 	}
 }
+
+#if PLATFORM_IOS
+void FMetalDevice::NotifyPresentFrame(const FRHIPresentArgs& InPresentArgs)
+{
+	if (InPresentArgs.bPresent)
+	{
+		CaptureManager->PresentFrame(FrameCounter++);
+	}
+}
+#endif
 
 void FMetalDevice::DrainHeap()
 {

@@ -197,7 +197,7 @@ FMetalRHIBuffer::FMetalRHIBuffer(FMetalDevice& MetalDevice, const FRHIBufferCrea
 		Size = Align(CreateDesc.Size, 4);
 	}
 #endif
-	if (CurrentBuffer)
+	if (CurrentBuffer && CurrentBuffer->GetFreePolicy() != FMetalBuffer::FreePolicy::TransientHeap)
 	{
 		MetalBufferStats::UpdateBufferStats(GetDesc(), CurrentBuffer->GetLength(), true);
 	}
@@ -322,8 +322,11 @@ void FMetalRHIBuffer::AllocateBuffer()
 void FMetalRHIBuffer::ReleaseBuffer()
 {
 	if(CurrentBuffer)
-	{	
-		MetalBufferStats::UpdateBufferStats(GetDesc(), CurrentBuffer->GetLength(), false);
+	{
+		if (CurrentBuffer->GetFreePolicy() != FMetalBuffer::FreePolicy::TransientHeap)
+		{
+			MetalBufferStats::UpdateBufferStats(GetDesc(), CurrentBuffer->GetLength(), false);
+		}
 		METAL_INC_DWORD_STAT_BY(MemFreed, CurrentBuffer->GetLength(), GetUsage());
 		FMetalDynamicRHI::Get().DeferredDelete(CurrentBuffer);
 		CurrentBuffer.Reset();

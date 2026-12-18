@@ -9,6 +9,7 @@
 #include "PixelShaderUtils.h"
 #include "PostProcess/SceneRenderTargets.h"
 #include "NaniteCullRaster.h"
+#include "MegaLights/MegaLights.h"
 
 BEGIN_SHADER_PARAMETER_STRUCT(FDummyDepthDecompressParameters, )
 	SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float>, SceneDepth)
@@ -455,6 +456,36 @@ void EmitDepthTargets(
 		}
 
 		// Emit scene stencil
+		// On mobile TBDR, skip this full-screen D32S8 load+store pass when no decals exist AND neither RT nor Lumen
+		// consumes STENCIL_RAY_TRACING_REPRESENTATION (100% bit-exact; desktop untouched).
+		bool bNeedEmitSceneStencil = true;
+#if PLATFORM_IOS || PLATFORM_ANDROID
+		{
+			auto HasMeshDecalDraws = [&View](EMeshPass::Type PassType) -> bool
+			{
+				const FParallelMeshDrawCommandPass* Pass = View.ParallelMeshDrawCommandPasses[PassType];
+				return Pass != nullptr && Pass->HasAnyDraw();
+			};
+			const bool bMayUseDecals = View.Family && View.Family->EngineShowFlags.Decals
+				&& (Scene.Decals.Num() > 0
+					|| HasMeshDecalDraws(EMeshPass::MeshDecal_DBuffer)
+					|| HasMeshDecalDraws(EMeshPass::MeshDecal_AmbientOcclusion)
+					|| HasMeshDecalDraws(EMeshPass::MeshDecal_SceneColorAndGBuffer)
+					|| HasMeshDecalDraws(EMeshPass::MeshDecal_SceneColorAndGBufferNoNormal)
+					|| HasMeshDecalDraws(EMeshPass::MeshDecal_SceneColor));
+			static const IConsoleVariable* CVarDGI = IConsoleManager::Get().FindConsoleVariable(TEXT("r.DynamicGlobalIlluminationMethod"));
+			static const IConsoleVariable* CVarRefl = IConsoleManager::Get().FindConsoleVariable(TEXT("r.ReflectionMethod"));
+			const bool bMayUseLumen =
+				(CVarDGI && CVarDGI->GetInt() == (int32)EDynamicGlobalIlluminationMethod::Lumen)
+				|| (CVarRefl && CVarRefl->GetInt() == (int32)EReflectionMethod::Lumen)
+				|| (View.FinalPostProcessSettings.DynamicGlobalIlluminationMethod == EDynamicGlobalIlluminationMethod::Lumen)
+				|| (View.FinalPostProcessSettings.ReflectionMethod == EReflectionMethod::Lumen);
+			const bool bMayUseMegaLights = (View.Family != nullptr) && MegaLights::IsEnabled(*View.Family);
+			const bool bMayUseRayTracingRepStencil = IsRayTracingEnabled(ShaderPlatform) || bMayUseLumen || bMayUseMegaLights;
+			bNeedEmitSceneStencil = bMayUseDecals || bMayUseRayTracingRepStencil;
+		}
+#endif
+		if (bNeedEmitSceneStencil)
 		{
 			auto  PixelShader		= View.ShaderMap->GetShader<FEmitSceneStencilPS>();
 			auto* PassParameters	= GraphBuilder.AllocParameters<FEmitSceneStencilPS::FParameters>();

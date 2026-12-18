@@ -276,14 +276,20 @@ static FRDGTextureRef AddHistogramLegacyPass(
 		PassParameters->EyeAdaptation = EyeAdaptationParameters;
 		PassParameters->Substrate = Substrate::BindSubstrateGlobalUniformParameters(View);
 
+		FHistogramCS::FPermutationDomain PermutationVector;
+		const AutoExposurePermutation::FCommonDomain CommonPermutation = AutoExposurePermutation::BuildCommonPermutationDomain();
+		PermutationVector.Set<AutoExposurePermutation::FCommonDomain>(CommonPermutation);
+
+		if (CommonPermutation.Get<AutoExposurePermutation::FUseDebugOutputDim>())
 		{
 			const FRDGTextureDesc Desc = FRDGTextureDesc::Create2D(SceneColor.ViewRect.Size(), PF_R16F, FClearValueBinding::Black, TexCreate_UAV | TexCreate_ShaderResource);
 			FRDGTextureRef DebugOutputTexture = GraphBuilder.CreateTexture(Desc, TEXT("EyeAdaptation_DebugOutput"));
 			PassParameters->DebugOutput = GraphBuilder.CreateUAV(DebugOutputTexture);
 		}
-
-		FHistogramCS::FPermutationDomain PermutationVector;
-		PermutationVector.Set<AutoExposurePermutation::FCommonDomain>(AutoExposurePermutation::BuildCommonPermutationDomain());
+		else
+		{
+			PassParameters->DebugOutput = nullptr;
+		}
 
 		auto ComputeShader = View.ShaderMap->GetShader<FHistogramCS>(PermutationVector);
 
@@ -383,10 +389,19 @@ static FRDGTextureRef AddHistogramAtomicPass(
 		PassParameters->HistogramScatter32Output = GraphBuilder.CreateUAV(HistogramScatter32Texture);
 		PassParameters->Substrate = Substrate::BindSubstrateGlobalUniformParameters(View);
 
+		FHistogramAtomicCS::FPermutationDomain PermutationVector;
+		const AutoExposurePermutation::FCommonDomain CommonPermutation = AutoExposurePermutation::BuildCommonPermutationDomain();
+		PermutationVector.Set<AutoExposurePermutation::FCommonDomain>(CommonPermutation);
+
+		if (CommonPermutation.Get<AutoExposurePermutation::FUseDebugOutputDim>())
 		{
 			const FRDGTextureDesc Desc = FRDGTextureDesc::Create2D(SceneColor.ViewRect.Size(), PF_R16F, FClearValueBinding::Black, TexCreate_UAV | TexCreate_ShaderResource);
 			FRDGTextureRef DebugOutputTexture = GraphBuilder.CreateTexture(Desc, TEXT("EyeAdaptation_DebugOutput"));
 			PassParameters->DebugOutput = GraphBuilder.CreateUAV(DebugOutputTexture);
+		}
+		else
+		{
+			PassParameters->DebugOutput = nullptr;
 		}
 
 		PassParameters->PreIntegratedGF = GSystemTextures.PreintegratedGF->GetRHI();
@@ -396,9 +411,6 @@ static FRDGTextureRef AddHistogramAtomicPass(
 		uint32 ClearValues[4] = { 0, 0, 0, 0 };
 		// AddClearUAVPass(GraphBuilder, PassParameters->HistogramScatter64Output, ClearValues);
 		AddClearUAVPass(GraphBuilder, PassParameters->HistogramScatter32Output, ClearValues);
-
-		FHistogramAtomicCS::FPermutationDomain PermutationVector;
-		PermutationVector.Set<AutoExposurePermutation::FCommonDomain>(AutoExposurePermutation::BuildCommonPermutationDomain());
 
 		auto ComputeShader = View.ShaderMap->GetShader<FHistogramAtomicCS>(PermutationVector);
 

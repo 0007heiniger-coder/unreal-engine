@@ -2238,24 +2238,11 @@ FDefaultTemporalUpscaler::FOutputs AddTemporalSuperResolutionPasses(
 		CommonParameters.ViewUniformBuffer = View.ViewUniformBuffer;
 	}
 
-	auto CreateDebugUAV = [&](const FIntPoint& Extent, const TCHAR* DebugName)
+	auto CreateDebugUAV = [&](const FIntPoint& Extent, const TCHAR* DebugName) -> FRDGTextureUAVRef
 	{
-#if COMPILE_TSR_DEBUG_PASSES
-		uint16 ArraySize = uint16(FMath::Clamp(CVarTSRDebugArraySize.GetValueOnRenderThread(), 1, GMaxTextureArrayLayers));
-#else
-		const uint16 ArraySize = 1;
-#endif
-
-		FRDGTextureDesc DebugDesc = FRDGTextureDesc::Create2DArray(
-			Extent,
-			PF_FloatRGBA,
-			FClearValueBinding::None,
-			/* InFlags = */ TexCreate_ShaderResource | TexCreate_UAV,
-			ArraySize);
-
-		FRDGTextureRef DebugTexture = GraphBuilder.CreateTexture(DebugDesc, DebugName);
-
-		return GraphBuilder.CreateUAV(DebugTexture);
+		// TSRCommon.ush hardcodes `#define DEBUG_OUTPUT 0`, compiling DebugOutput out of all TSR shaders.
+		// Returning nullptr lets RDG skip allocating 6-9 unused full-res PF_FloatRGBA Texture2DArrays (~16-64 MiB/frame).
+		return nullptr;
 	};
 
 	// Allocate a new history

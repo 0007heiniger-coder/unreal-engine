@@ -149,7 +149,9 @@ void BuildHZB(
 
 	bool bReduceClosestDepth = OutClosestHZBTexture != nullptr;
 	// Force compute when a VisBuffer is provided, since HZBBuildPS does not support sampling it.
-	bool bUseCompute = bReduceClosestDepth || (VisBufferTexture != nullptr) || HZBBuildUseCompute(ShaderPlatform);
+	// Guard CVar-enabled compute HZB against RHI/format configurations lacking texture views or UAV support (e.g. ES3.1/low-end GPUs).
+	bool bUseCompute = bReduceClosestDepth || (VisBufferTexture != nullptr)
+		|| (HZBBuildUseCompute(ShaderPlatform) && GRHISupportsTextureViews && EnumHasAllFlags(GPixelFormats[Format].Capabilities, EPixelFormatCapabilities::UAV));
 
 	FRDGTextureDesc HZBDesc = FRDGTextureDesc::Create2D(
 		HZBSize, Format,

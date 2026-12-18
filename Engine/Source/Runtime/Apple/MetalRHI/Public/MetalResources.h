@@ -64,6 +64,8 @@ public:
 	FMetalBuffer(MTL::Buffer* Handle, NS::Range Range, IMetalBufferAllocator* InAllocator);
 	
 	virtual ~FMetalBuffer();
+
+	FreePolicy GetFreePolicy() const { return OnFreePolicy; }
     
     uint32 GetOffset()
     {

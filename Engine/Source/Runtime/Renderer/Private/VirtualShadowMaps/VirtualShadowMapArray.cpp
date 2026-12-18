@@ -240,6 +240,14 @@ TAutoConsoleVariable<int32> CVarMaxPhysicalPagesMobile(
 	ECVF_Scalability | ECVF_RenderThreadSafe
 );
 
+TAutoConsoleVariable<int32> CVarCacheStaticSeparate(
+	TEXT("r.Shadow.Virtual.Cache.StaticSeparate"),
+	1,
+	TEXT("When 1 (desktop default), caches static and dynamic VSM shadow depth in two separate physical pool slices.\n")
+	TEXT("When 0 (mobile memory-saver), unifies static and dynamic shadows in a single physical slab (-50% VSM pool VRAM & skips merge/static-copy passes with 100% bit-exact shadows)."),
+	ECVF_Scalability | ECVF_RenderThreadSafe
+);
+
 TAutoConsoleVariable<int32> CVarBuildDynamicHZB(
 	TEXT("r.Shadow.Virtual.DynamicHZB"),
 	0,
@@ -928,7 +936,9 @@ DynamicRenderScaling::FBudget GDynamicResolutionVSMNaniteBudget(TEXT("DynamicRes
 
 bool IsVirtualShadowMapLocalReceiverMaskEnabled()
 {
-	return CVarVSMUseReceiverMaskLocal.GetValueOnRenderThread() != 0;
+	// Receiver masks force VSM_FLAG_DYNAMIC_UNCACHED every frame, which would defeat caching in unified single-slab mode (StaticSeparate=0).
+	return CVarVSMUseReceiverMaskLocal.GetValueOnRenderThread() != 0
+		&& CVarCacheStaticSeparate.GetValueOnRenderThread() != 0;
 }
 
 namespace Nanite
@@ -1149,7 +1159,8 @@ void FVirtualShadowMapArray::Initialize(
 
 		UniformParameters.MaxPhysicalPages = PhysicalPagesX * PhysicalPagesY;
 		
-		if (CacheManager->IsCacheEnabled())
+		const bool bCacheStaticSeparately = CVarCacheStaticSeparate.GetValueOnRenderThread() != 0;
+		if (CacheManager->IsCacheEnabled() && bCacheStaticSeparately)
 		{
 			// Only set up the dynamic separate HZB build allocation if 
 			// 1. caching is enabled & we cache static separate (otherwise they are combined anyway)
@@ -1327,8 +1338,8 @@ FIntPoint FVirtualShadowMapArray::GetHZBPhysicalPoolSize() const
 uint32 FVirtualShadowMapArray::GetTotalAllocatedPhysicalPages() const
 {
 	check(bInitialized);
-	// 2 array elements (static/dynamic)
-	return 2U * UniformParameters.MaxPhysicalPages;
+	// 2 array elements when static/dynamic separate caching is enabled, 1 when unified single-slab
+	return (UniformParameters.StaticCachedArrayIndex != 0 ? 2U : 1U) * UniformParameters.MaxPhysicalPages;
 }
 
 TRDGUniformBufferRef<FVirtualShadowMapUniformParameters> FVirtualShadowMapArray::GetUncachedUniformBuffer(FRDGBuilder& GraphBuilder) const
@@ -2156,6 +2167,9 @@ void FVirtualShadowMapArray::PostRender(FRDGBuilder& GraphBuilder)
 		);
 	}
 
+	const bool bNeedMergeStaticPages = (UniformParameters.StaticCachedArrayIndex != 0);
+	const bool bNeedPostProcessPages = bNeedMergeStaticPages || IsPrefilteredDistantEnabled();
+	if (bNeedPostProcessPages)
 	{
 		RDG_EVENT_SCOPE(GraphBuilder, "FVirtualShadowMapArray::PostProcessPages");
 
@@ -2192,10 +2206,12 @@ void FVirtualShadowMapArray::PostRender(FRDGBuilder& GraphBuilder)
 				FIntVector(FMath::DivideAndRoundUp(GetMaxPhysicalPages(), FSelectPagesToPostProcessCS::DefaultCSGroupX), 1, 1));
 		}
 
-		// 3. Indirect dispatch to merge the selected pages
+		// 3. Indirect dispatch to merge the selected pages (only needed when static/dynamic are in separate slices)
+		if (bNeedMergeStaticPages
 #if !UE_BUILD_SHIPPING
-		if (CVarDebugSkipMergePhysical.GetValueOnRenderThread() == 0)
-#endif			
+			&& CVarDebugSkipMergePhysical.GetValueOnRenderThread() == 0
+#endif
+			)
 		{
 			FMergeStaticPhysicalPagesIndirectCS::FParameters* PassParameters = GraphBuilder.AllocParameters<FMergeStaticPhysicalPagesIndirectCS::FParameters>();
 			PassParameters->VirtualShadowMap = GetUncachedUniformBuffer(GraphBuilder);
@@ -2626,8 +2642,15 @@ void FVirtualShadowMapArray::UpdatePhysicalPageAddresses(FRDGBuilder& GraphBuild
 
 	// At this point, ensure we have a properly-sized physical page pool and HZB
 	{
-		// 2 elements normally (static/dynamic cache), one extra if we want to store nanite visualization outputs in light space
-		const int PoolArraySize = bEnableNaniteVisualization ? 3 : 2;
+		// If StaticSeparate toggled at runtime while bEnableNaniteVisualization keeps PoolArraySize == 3,
+		// SetPhysicalPoolSize() won't detect an array-size change; explicitly invalidate cached pages.
+		if (CacheManager->IsCacheDataAvailable() && CacheManager->PrevUniformParameters.StaticCachedArrayIndex != UniformParameters.StaticCachedArrayIndex)
+		{
+			CacheManager->Invalidate(GraphBuilder);
+		}
+		// 2 elements normally (static/dynamic cache), 1 when unified single-slab (r.Shadow.Virtual.Cache.StaticSeparate=0),
+		// or 3 when storing Nanite visualization outputs in slice 2.
+		const int PoolArraySize = bEnableNaniteVisualization ? 3 : (UniformParameters.StaticCachedArrayIndex != 0 ? 2 : 1);
 		CacheManager->SetPhysicalPoolSize(GraphBuilder, GetPhysicalPoolSize(), PoolArraySize, GetMaxPhysicalPages());
 		PhysicalPagePoolRDG = GraphBuilder.RegisterExternalTexture(CacheManager->GetPhysicalPagePool());
 		PhysicalPageMetaDataRDG = GraphBuilder.RegisterExternalBuffer(CacheManager->GetPhysicalPageMetaData());

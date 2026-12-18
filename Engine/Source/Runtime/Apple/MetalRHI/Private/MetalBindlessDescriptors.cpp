@@ -10,6 +10,7 @@
 #if PLATFORM_SUPPORTS_BINDLESS_RENDERING
 
 #include "MetalDevice.h"
+#include "MetalCommandBuffer.h"
 #include "MetalCommandEncoder.h"
 #include "MetalDynamicRHI.h"
 
@@ -128,6 +129,8 @@ FMetalDescriptorHeap::FMetalDescriptorHeap(FMetalDevice& MetalDevice, ERHIDescri
 
 FMetalDescriptorHeap::~FMetalDescriptorHeap()
 {
+	delete Manager;
+	Manager = nullptr;
 }
 
 void FMetalDescriptorHeap::Init(FRHICommandListBase& RHICmdList, int32 HeapSize)
@@ -205,11 +208,27 @@ FMetalBindlessDescriptorManager::FMetalBindlessDescriptorManager(FMetalDevice& M
 	: Device(MetalDevice)
 	, StandardResources(Device, ERHIDescriptorTypeMask::Standard)
 	, SamplerResources(Device, ERHIDescriptorTypeMask::Sampler)
+	, StagingHeapPool(MakeShared<FStagingHeapPool, ESPMode::ThreadSafe>())
 {
 }
 
 FMetalBindlessDescriptorManager::~FMetalBindlessDescriptorManager()
 {
+	if (StagingHeapPool.IsValid())
+	{
+		FScopeLock ScopeLock(&StagingHeapPool->Lock);
+		StagingHeapPool->bShuttingDown = true;
+		for (FStagingHeapEntry& Entry : StagingHeapPool->FreeList)
+		{
+			delete Entry.Heap;
+		}
+		StagingHeapPool->FreeList.Empty();
+		for (FStagingHeapEntry& Entry : StagingHeapPool->RetiredList)
+		{
+			delete Entry.Heap;
+		}
+		StagingHeapPool->RetiredList.Empty();
+	}
 }
 
 void FMetalBindlessDescriptorManager::Init()
@@ -338,11 +357,41 @@ void FMetalBindlessDescriptorManager::FlushPendingDescriptorUpdates(FMetalRHICom
 	{
 		return;
 	}
-	
-	FMetalDescriptorHeap* Heap = new FMetalDescriptorHeap(Device, ERHIDescriptorTypeMask::Standard);
-	
-	TRHICommandList_RecursiveHazardous<FMetalRHICommandContext> RHICmdList(&Context);
-	Heap->Init(RHICmdList, 256);
+
+	// Reuse pooled small staging descriptor heaps (in bytes) instead of allocating a new MTL::Buffer per flush.
+	FStagingHeapEntry StagingEntry;
+	bool bFromPool = false;
+	TArray<FStagingHeapEntry> RetiredToDelete;
+	if (StagingHeapPool.IsValid())
+	{
+		FScopeLock ScopeLock(&StagingHeapPool->Lock);
+		if (!StagingHeapPool->FreeList.IsEmpty())
+		{
+			StagingEntry = StagingHeapPool->FreeList.Pop(EAllowShrinking::No);
+			bFromPool = true;
+		}
+		if (!StagingHeapPool->RetiredList.IsEmpty())
+		{
+			RetiredToDelete = MoveTemp(StagingHeapPool->RetiredList);
+		}
+	}
+	for (FStagingHeapEntry& Retired : RetiredToDelete)
+	{
+		delete Retired.Heap;
+	}
+
+	if (!bFromPool)
+	{
+		StagingEntry.Heap = new FMetalDescriptorHeap(Device, ERHIDescriptorTypeMask::Standard);
+		TRHICommandList_RecursiveHazardous<FMetalRHICommandContext> RHICmdList(&Context);
+		const int32 StagingHeapSizeBytes = FMath::Max<int32>(256, 8 * static_cast<int32>(sizeof(IRDescriptorTableEntry)));
+		StagingEntry.Heap->Init(RHICmdList, StagingHeapSizeBytes);
+		StagingEntry.EntriesHandle = StagingEntry.Heap->AllocateDescriptor(ERHIDescriptorType::BufferSRV);
+		StagingEntry.IndicesHandle = StagingEntry.Heap->AllocateDescriptor(ERHIDescriptorType::BufferSRV);
+		StagingEntry.DestHandle = StagingEntry.Heap->AllocateDescriptor(ERHIDescriptorType::BufferUAV);
+	}
+
+	FMetalDescriptorHeap* Heap = StagingEntry.Heap;
 	
 	TShaderMapRef<FUpdateDescriptorHandleCS> ComputeShader(GetGlobalShaderMap(GMaxRHIShaderPlatform));
 	FRHIComputeShader* ShaderRHI = ComputeShader.GetComputeShader();
@@ -356,20 +405,20 @@ void FMetalBindlessDescriptorManager::FlushPendingDescriptorUpdates(FMetalRHICom
 	FMetalBufferPtr DescriptorIndiciesBuffer = Allocator->Allocate(NumDescriptors * sizeof(uint32));
 	FMemory::Memcpy(DescriptorIndiciesBuffer->Contents(), PendingDescriptorUpdates.Indices.GetData(), NumDescriptors * sizeof(uint32));
 	
-	// Create descriptor handles and bind buffers to descriptor heap
-	FRHIDescriptorHandle DescriptorEntriesHandle = Heap->AllocateDescriptor(ERHIDescriptorType::BufferSRV, CreateDescriptor(DescriptorEntriesBuffer.Get()));
-	FRHIDescriptorHandle DescriptorIndicesHandle = Heap->AllocateDescriptor(ERHIDescriptorType::BufferSRV, CreateDescriptor(DescriptorIndiciesBuffer.Get()));
-	
+	// Update the 3 fixed staging descriptor slots in place
 	FMetalRHIBuffer* DestBuffer = StandardResources.GetHeap();
-	FRHIDescriptorHandle DestBufferHandle = Heap->AllocateDescriptor(ERHIDescriptorType::BufferUAV, CreateDescriptor(DestBuffer->GetCurrentBuffer().Get()));
+	Heap->UpdateDescriptorImmediately(StagingEntry.EntriesHandle, CreateDescriptor(DescriptorEntriesBuffer.Get()));
+	Heap->UpdateDescriptorImmediately(StagingEntry.IndicesHandle, CreateDescriptor(DescriptorIndiciesBuffer.Get()));
+	Heap->UpdateDescriptorImmediately(StagingEntry.DestHandle, CreateDescriptor(DestBuffer->GetCurrentBuffer().Get()));
 
-	// Create a temporary uniform buffer
-	uint32* UBDataPtr = reinterpret_cast<uint32*>(FMemory::Malloc(4 * sizeof(uint32)));
-
-	UBDataPtr[0] = NumDescriptors;
-	UBDataPtr[1] = DescriptorIndicesHandle.GetIndex();
-	UBDataPtr[2] = DescriptorEntriesHandle.GetIndex();
-	UBDataPtr[3] = DestBufferHandle.GetIndex();
+	// Stack-allocate uniform payload (IRBindPackedUniforms copies bytes immediately via IRSideUploadToBuffer)
+	uint32 UBData[4] =
+	{
+		NumDescriptors,
+		StagingEntry.IndicesHandle.GetIndex(),
+		StagingEntry.EntriesHandle.GetIndex(),
+		StagingEntry.DestHandle.GetIndex()
+	};
 
 	Context.GetStateCache().SetComputeShader((FMetalComputeShader*)ShaderRHI);
 
@@ -382,7 +431,7 @@ void FMetalBindlessDescriptorManager::FlushPendingDescriptorUpdates(FMetalRHICom
 	Context.GetStateCache().SetOverriddenDescriptorHeap(Heap);
 
 	FMetalBufferPtr NullBuffer;
-	Context.GetStateCache().IRBindPackedUniforms(EMetalShaderStages::Compute, 0, (const uint8*)UBDataPtr, 16, NullBuffer);
+	Context.GetStateCache().IRBindPackedUniforms(EMetalShaderStages::Compute, 0, reinterpret_cast<const uint8*>(UBData), sizeof(UBData), NullBuffer);
 	Context.GetStateCache().GetShaderParameters(EMetalShaderStages::Compute).MarkAllDirty();
 
 	Context.RHIDispatchComputeShader(1, 1, 1);
@@ -392,11 +441,51 @@ void FMetalBindlessDescriptorManager::FlushPendingDescriptorUpdates(FMetalRHICom
 	
 	Context.GetStateCache().SetOverriddenDescriptorHeap(nullptr);
 
-	FMetalDynamicRHI::Get().DeferredDelete([DescriptorEntriesBuffer, DescriptorIndiciesBuffer, Heap, UBDataPtr]()
+	TSharedPtr<FStagingHeapPool, ESPMode::ThreadSafe> PoolRef = StagingHeapPool;
+	// Bind staging-heap return to the exact command buffer that encoded this dispatch so parallel RHI
+	// contexts cannot recycle StagingEntry before its GPU dispatch finishes.
+	FMetalCommandBuffer* CurrentCmdBuf = Context.GetCurrentCommandBuffer();
+	if (CurrentCmdBuf && CurrentCmdBuf->GetMTLCmdBuffer())
 	{
-		delete Heap;
-		FMemory::Free(UBDataPtr);
-	});
+		MTL::HandlerFunction Handler = [PoolRef, StagingEntry](MTL::CommandBuffer*)
+		{
+			if (PoolRef.IsValid())
+			{
+				FScopeLock ScopeLock(&PoolRef->Lock);
+				if (!PoolRef->bShuttingDown)
+				{
+					if (PoolRef->FreeList.Num() < 16)
+					{
+						PoolRef->FreeList.Add(StagingEntry);
+					}
+					else
+					{
+						PoolRef->RetiredList.Add(StagingEntry);
+					}
+					return;
+				}
+			}
+			delete StagingEntry.Heap;
+		};
+		CurrentCmdBuf->GetMTLCmdBuffer()->addCompletedHandler(Handler);
+		FMetalDynamicRHI::Get().DeferredDelete([DescriptorEntriesBuffer, DescriptorIndiciesBuffer]() {});
+	}
+	else
+	{
+		FMetalDynamicRHI::Get().DeferredDelete([DescriptorEntriesBuffer, DescriptorIndiciesBuffer, PoolRef, StagingEntry]()
+		{
+			if (PoolRef.IsValid())
+			{
+				FScopeLock ScopeLock(&PoolRef->Lock);
+				if (!PoolRef->bShuttingDown && PoolRef->FreeList.Num() < 16)
+				{
+					PoolRef->FreeList.Add(StagingEntry);
+					return;
+				}
+			}
+			delete StagingEntry.Heap;
+		});
+	}
 }
 
 void FMetalBindlessDescriptorManager::BindDescriptorHeapsToEncoder(FMetalCommandEncoder* Encoder, MTL::FunctionType FunctionType, EMetalShaderStages Frequency)

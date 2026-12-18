@@ -43,7 +43,7 @@ class FMetalTransientResourceAllocator final
 	: public FRHITransientResourceHeapAllocator
 {
 public:
-	FMetalTransientResourceAllocator(FMetalTransientHeapCache& InHeapCache);
+	FMetalTransientResourceAllocator(TSharedRef<FMetalTransientHeapCache, ESPMode::ThreadSafe> InHeapCache);
 
 	bool SupportsResourceType(ERHITransientResourceType InType) const override
 	{
@@ -59,4 +59,8 @@ public:
 	FRHITransientBuffer* CreateBuffer(const FRHIBufferCreateInfo& InCreateInfo, const TCHAR* InDebugName, const FRHITransientAllocationFences& Fences) override;
 
 	FMetalDevice& Device;
+
+private:
+	// Retain the heap cache so allocator teardown after FMetalDynamicRHI::Shutdown() (e.g. iOS !PLATFORM_NEEDS_RHIRESOURCELIST) never UAFs HeapCache&.
+	TSharedRef<FMetalTransientHeapCache, ESPMode::ThreadSafe> HeapCacheOwner;
 };

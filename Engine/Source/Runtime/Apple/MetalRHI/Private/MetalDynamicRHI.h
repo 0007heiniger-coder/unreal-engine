@@ -103,7 +103,7 @@ public:
 	
 	// FDynamicRHI interface.
 	virtual void Init();
-	virtual void Shutdown() {}
+	virtual void Shutdown() final override;
 	virtual const TCHAR* GetName() override { return TEXT("Metal"); }
 
 	virtual void RHIEndFrame_RenderThread(FRHICommandListImmediate& RHICmdList) final override;
@@ -320,7 +320,8 @@ private:
 
 	FDelegateHandle MemoryTrimDelegateHandle;
 	std::atomic<bool> bPendingDrainUnusedPools{false};
-	TUniquePtr<class FMetalTransientHeapCache> TransientHeapCache;
+	TSharedPtr<class FMetalTransientHeapCache, ESPMode::ThreadSafe> TransientHeapCache;
+	bool bIsShutdown = false;
 };
 
 ENUM_CLASS_FLAGS(FMetalDynamicRHI::EQueueStatus);

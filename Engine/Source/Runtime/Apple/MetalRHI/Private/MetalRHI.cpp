@@ -1193,8 +1193,14 @@ FMetalDynamicRHI::FMetalDynamicRHI(ERHIFeatureLevel::Type RequestedFeatureLevel)
 #endif
 }
 
-FMetalDynamicRHI::~FMetalDynamicRHI()
+void FMetalDynamicRHI::Shutdown()
 {
+	if (bIsShutdown)
+	{
+		return;
+	}
+	bIsShutdown = true;
+
 	check(IsInGameThread() && IsInRenderingThread());
 
 	if (MemoryTrimDelegateHandle.IsValid())
@@ -1202,17 +1208,34 @@ FMetalDynamicRHI::~FMetalDynamicRHI()
 		FCoreDelegates::ApplicationShouldUnloadResourcesDelegate.Remove(MemoryTrimDelegateHandle);
 		MemoryTrimDelegateHandle.Reset();
 	}
-	
+
+	if (GIsRHIInitialized)
+	{
+		// Ask all initialized FRenderResources (including GRDGTransientResourceAllocator) to release their
+		// RHI resources while Metal & the submission pipe are still live.
+		FRenderResource::ReleaseRHIForAllResources();
+
+		// Flush any RHI resource deletions enqueued during ReleaseRHIForAllResources().
+		FRHICommandListImmediate::Get().ImmediateFlush(EImmediateFlushType::FlushRHIThreadFlushResources);
+	}
+
+	// Drain deferred deletes before tearing down the transient heap cache and stopping the submission pipe.
+	RHIProcessDeleteQueue();
 	RHIBlockUntilGPUIdle();
+	TransientHeapCache.Reset();
+	RHIProcessDeleteQueue();
+	RHIBlockUntilGPUIdle();
+
 	ShutdownSubmissionPipe();
-	
+
 	GIsMetalInitialized = false;
 	GIsRHIInitialized = false;
+}
 
-	// Ask all initialized FRenderResources to release their RHI resources.
-	FRenderResource::ReleaseRHIForAllResources();	
-	TransientHeapCache.Reset();
-	
+FMetalDynamicRHI::~FMetalDynamicRHI()
+{
+	Shutdown();
+
 #if METAL_USE_METAL_SHADER_CONVERTER
 	if (CompilerInstance != nullptr && IsMetalShaderConverterAvailable())
 	{
@@ -1259,7 +1282,7 @@ FDynamicRHI::FRHICalcTextureSizeResult FMetalDynamicRHI::CalcTransientTexturePla
 		&& GPixelFormats[Desc.Format].Supported
 		&& Desc.NumSamples == 1
 		&& !bRequiresBufferBacking
-		&& !EnumHasAnyFlags(Desc.Flags, TexCreate_Memoryless | TexCreate_CPUReadback | TexCreate_Presentable))
+		&& !EnumHasAnyFlags(Desc.Flags, TexCreate_Memoryless | TexCreate_CPUReadback | TexCreate_CPUWritable | TexCreate_Presentable))
 	{
 		MTL_SCOPED_AUTORELEASE_POOL;
 		FRHITextureCreateDesc FullDesc(Desc, ERHIAccess::Unknown, TEXT("CalcTransientSize"));
@@ -1285,9 +1308,9 @@ FDynamicRHI::FRHICalcTextureSizeResult FMetalDynamicRHI::CalcTransientTexturePla
 
 IRHITransientResourceAllocator* FMetalDynamicRHI::RHICreateTransientResourceAllocator()
 {
-	if (TransientHeapCache)
+	if (TransientHeapCache.IsValid())
 	{
-		return new FMetalTransientResourceAllocator(*TransientHeapCache);
+		return new FMetalTransientResourceAllocator(TransientHeapCache.ToSharedRef());
 	}
 	return nullptr;
 }
@@ -1299,16 +1322,17 @@ uint64 FMetalDynamicRHI::RHIGetMinimumAlignmentForBufferBackedSRV(EPixelFormat F
 
 void FMetalDynamicRHI::Init()
 {
-	FRenderResource::InitPreRHIResources();
-	GIsRHIInitialized = true;
-
-	// Eagerly create the Metal transient placement heap cache on SM5+ (avoiding 32 MiB minimum heap overhead on ES3.1
-	// and eliminating render-thread lazy init vs RHI-thread GarbageCollect races).
+	// Eagerly create the Metal transient placement heap cache on SM5+ BEFORE InitPreRHIResources() so
+	// GRDGTransientResourceAllocator::InitRHI() receives the allocator instead of nullptr (avoiding 32 MiB
+	// minimum heap overhead on ES3.1 and eliminating render-thread lazy init vs RHI-thread GarbageCollect races).
 	const bool bSupportsPlacementHeaps = Device && (Device->SupportsFeature(EMetalFeaturesHeaps) || (Device->GetDevice() && Device->GetDevice()->supportsFamily(MTL::GPUFamilyApple5)));
 	if (GMaxRHIFeatureLevel >= ERHIFeatureLevel::SM5 && CVarMetalEnableTransientResourceAllocator.GetValueOnAnyThread() != 0 && bSupportsPlacementHeaps)
 	{
-		TransientHeapCache.Reset(FMetalTransientHeapCache::Create(*Device));
+		TransientHeapCache = MakeShareable(FMetalTransientHeapCache::Create(*Device));
 	}
+
+	FRenderResource::InitPreRHIResources();
+	GIsRHIInitialized = true;
 
 	// Subscribe to the pressure-gated unload delegate instead of GetMemoryTrimDelegate() (which fires on every GC purge).
 	MemoryTrimDelegateHandle = FCoreDelegates::ApplicationShouldUnloadResourcesDelegate.AddLambda([this]()
