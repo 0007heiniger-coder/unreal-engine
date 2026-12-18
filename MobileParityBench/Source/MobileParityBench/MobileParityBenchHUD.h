@@ -38,6 +38,10 @@ struct FMobileTierSpec
 	int32 MegaLightsAllowed = 0;
 	int32 MegaLightsSamples = 2;
 	int32 MegaLightsAllowNoHWRT = 0;
+	int32 DynamicResMode = 0;
+	float DynamicResBudgetMs = 33.3f;
+	float DynamicResMinSP = 55.0f;
+	float DynamicResMaxSP = 90.0f;
 };
 
 struct FMobileTierResult
@@ -47,12 +51,18 @@ struct FMobileTierResult
 	float AvgMs = 0.0f;
 	float MinMs = 0.0f;
 	float MaxMs = 0.0f;
+	float P95Ms = 0.0f;
+	float P99Ms = 0.0f;
 	float AvgGpuMs = 0.0f;
+	float AvgDrsSP = 100.0f;
+	float MinDrsSP = 100.0f;
+	float MaxDrsSP = 100.0f;
 	double UsedMB = 0.0;
 	double PeakUsedMB = 0.0;
 	int32 ResX = 0;
 	int32 ResY = 0;
 	int32 ScreenPct = 100;
+	int32 DrsActive = 0;
 	int32 NaniteActive = 0;
 	int32 LumenGI = 0;
 	int32 LumenRefl = 0;
@@ -108,6 +118,11 @@ private:
 	double TierSumMs = 0.0;
 	double TierSumGpuMs = 0.0;
 	int32 TierGpuSamples = 0;
+	double TierSumDrsSP = 0.0;
+	float TierMinDrsSP = 999.0f;
+	float TierMaxDrsSP = 0.0f;
+	int32 TierDrsSamples = 0;
+	TArray<float> TierFrameMsSamples;
 	float TierMinMs = 999.0f;
 	float TierMaxMs = 0.0f;
 	double TierPeakMB = 0.0;

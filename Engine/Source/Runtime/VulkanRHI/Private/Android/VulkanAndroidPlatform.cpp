@@ -655,7 +655,7 @@ bool FVulkanAndroidPlatform::SupportsDynamicResolution()
 	
 	static const auto CVarAndroidSupportsDynamicResolution = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Android.SupportsDynamicResolution"));
 	
-	return FVulkanAndroidPlatform::bSwappyEnabledAtRHIInit &&
+	return (FVulkanAndroidPlatform::bSwappyEnabledAtRHIInit || GRHIGlobals.SupportsTimestampRenderQueries) &&
 		CVarAndroidSupportsDynamicResolution != nullptr &&
 		CVarAndroidSupportsDynamicResolution->GetBool(); // is supported
 

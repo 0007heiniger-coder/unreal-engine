@@ -3432,15 +3432,20 @@ void UpdateGlobalDistanceFieldVolume(
 			FinalizeGlobalDistanceFieldExternalResourceAccess(GraphBuilder, ExternalAccessQueue, GlobalDistanceFieldInfo, StartCacheType, GlobalDistanceFieldInfoRDG);
 		}
 
+		const TRefCountPtr<IPooledRenderTarget>& DebugPageTable = GAOGlobalDistanceFieldCacheMostlyStaticSeparately
+			? GlobalDistanceFieldInfo.PageTableCombinedTexture
+			: GlobalDistanceFieldInfo.PageTableLayerTextures[GDF_Full];
+
 		if (CVarGlobalDistanceFieldDebugShowStats.GetValueOnRenderThread()
 			&& GlobalDistanceFieldInfo.PageFreeListAllocatorBuffer 
-			&& GlobalDistanceFieldInfo.PageAtlasTexture)
+			&& GlobalDistanceFieldInfo.PageAtlasTexture
+			&& DebugPageTable.IsValid())
 		{
 			RDG_EVENT_SCOPE(GraphBuilder, "GlobalDistanceFieldDebug");
 
 			ShaderPrint::SetEnabled(true);
 
-			FRDGTextureRef PageTableCombinedTexture = GraphBuilder.RegisterExternalTexture(GAOGlobalDistanceFieldCacheMostlyStaticSeparately ? GlobalDistanceFieldInfo.PageTableCombinedTexture : GlobalDistanceFieldInfo.PageTableLayerTextures[0], TEXT("GlobalDistanceField.PageTableCombined"));
+			FRDGTextureRef PageTableCombinedTexture = GraphBuilder.RegisterExternalTexture(DebugPageTable, TEXT("GlobalDistanceField.PageTableCombined"));
 			FRDGTextureRef PageAtlasTexture = GraphBuilder.RegisterExternalTexture(GlobalDistanceFieldInfo.PageAtlasTexture, TEXT("GlobalDistanceField.PageAtlasTexture"));
 
 			for (int32 ClipmapIndex = 0; ClipmapIndex < GlobalDistanceFieldInfo.ParameterData.NumGlobalSDFClipmaps; ClipmapIndex++)

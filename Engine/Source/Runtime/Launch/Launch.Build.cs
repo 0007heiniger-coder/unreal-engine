@@ -197,7 +197,7 @@ public class Launch : ModuleRules
 			}
 			PrivateDependencyModuleNames.Add("ClothingSystemRuntimeInterface");
 
-			if (Target.Configuration != UnrealTargetConfiguration.Shipping)
+			if (Target.Configuration != UnrealTargetConfiguration.Shipping && !bUseLeanMobileRuntimeCloth)
 			{
 				PrivateDependencyModuleNames.AddRange(new string[] {
 					"FunctionalTesting"
@@ -205,7 +205,9 @@ public class Launch : ModuleRules
 			}
 		}
 
-		if (Target.Configuration != UnrealTargetConfiguration.Shipping)
+		bool bLeanMobileLaunch = (Target.Platform == UnrealTargetPlatform.Android || Target.Platform == UnrealTargetPlatform.IOS)
+			&& (Target.GlobalDefinitions.Contains("UE_MOBILE_LEAN_RUNTIME=1") || Target.GlobalDefinitions.Contains("UE_ANDROID_LEAN_RUNTIME=1"));
+		if (Target.Configuration != UnrealTargetConfiguration.Shipping && !bLeanMobileLaunch)
 		{
 			DynamicallyLoadedModuleNames.AddRange(new string[] {
 				"ProfileVisualizer",

@@ -248,6 +248,9 @@ public:
 	float ClipmapDistributionBase = 0.0f;
 	float CachedLightingPreExposure = 0.0f;
 	int32 ProbeOffsetMode = 0;
+	// Start at 1 so RadianceCache trace amortization runs on the opposite alternating phase from SurfaceCache lighting.
+	uint32 TraceSkipCounter = 1;
+	uint32 PersistentWarmupFrames = 0;
 
 	/** Clipmaps of probe indexes, used to lookup the probe index for a world space position. */
 	TRefCountPtr<IPooledRenderTarget> RadianceProbeIndirectionTexture;

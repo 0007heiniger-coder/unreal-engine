@@ -150,6 +150,7 @@ class FLumenRadianceCacheHardwareRayTracing : public FLumenHardwareRayTracingSha
 		}
 
 		return DoesPlatformSupportLumenGI(Parameters.Platform)
+			&& LumenHardwareRayTracing::ShouldCompileLumenHardwareRayTracingShaders(Parameters.Platform)
 			&& FLumenHardwareRayTracingShaderBase::ShouldCompilePermutation(Parameters, ShaderDispatchType);
 	}
 		

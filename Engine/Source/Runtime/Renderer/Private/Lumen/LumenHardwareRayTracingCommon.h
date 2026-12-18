@@ -42,6 +42,7 @@ namespace LumenHardwareRayTracing
 
 	bool IsInlineSupported(EShaderPlatform ShaderPlatform);
 	bool IsRayGenSupported(EShaderPlatform ShaderPlatform, bool bSupportsSimplifiedMaterialMode = false);
+	bool ShouldCompileLumenHardwareRayTracingShaders(EShaderPlatform ShaderPlatform);
 	float GetFarFieldBias();
 	EAvoidSelfIntersectionsMode GetAvoidSelfIntersectionsMode();
 

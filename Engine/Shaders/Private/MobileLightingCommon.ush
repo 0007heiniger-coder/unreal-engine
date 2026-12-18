@@ -466,6 +466,11 @@ half3 GetImageBasedReflectionLighting_Mobile(
 
 		half ReflectionCaptureBrightness = MobileReflectionCapture.Params.w;
 		SpecularIBL = SpecularIBL * ReflectionCaptureBrightness;
+#if DIFFUSE_FROM_CAPTURE
+		half DiffuseMip = max(0.0h, ResolvedView.ReflectionCubemapMaxMip - 3.0h);
+		OutDiffuseIBL.rgb = MobileReflectionCapture.Texture.SampleLevel(MobileReflectionCapture.TextureSampler, NormalVector, DiffuseMip).rgb * ReflectionCaptureBrightness;
+		OutDiffuseIBL.a = 0.0h;
+#endif
 	}
 
 	if (bNormalize)

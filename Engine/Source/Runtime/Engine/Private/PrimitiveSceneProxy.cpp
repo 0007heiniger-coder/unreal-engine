@@ -25,6 +25,7 @@
 #include "NaniteSceneProxy.h" // TODO: PROG_RASTER
 #include "ComponentRecreateRenderStateContext.h"
 #include "DataDrivenShaderPlatformInfo.h"
+#include "ShaderPlatformCachedIniValue.h"
 #include "PrimitiveUniformShaderParametersBuilder.h"
 #include "InstanceDataSceneProxy.h"
 #include "GameFramework/ActorPrimitiveColorHandler.h"
@@ -1702,8 +1703,10 @@ void FPrimitiveSceneProxy::UpdateVisibleInLumenScene()
 	// Must match the conditions of Lumen::UseHardwareRayTracing().
 	// Uses the scene's shader platform so previewed platforms with ray tracing disabled in project settings get software ray tracing scene rules.
 	const EShaderPlatform ShaderPlatform = GetScene().GetShaderPlatform();
+	static FShaderPlatformCachedIniValue<int32> LumenHWRTAllowCompileIni(TEXT("r.Lumen.HardwareRayTracing.AllowCompile"));
 	bLumenUsesHardwareRayTracing = IsRayTracingEnabled(ShaderPlatform)
 		&& CanUseInlineRayTracing(ShaderPlatform)
+		&& LumenHWRTAllowCompileIni.Get(ShaderPlatform) != 0
 		&& LumenUseHardwareRayTracingCVar->GetValueOnAnyThread() != 0;
 #endif
 

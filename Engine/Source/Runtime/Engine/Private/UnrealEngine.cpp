@@ -182,7 +182,9 @@ UnrealEngine.cpp: Implements the UEngine class and helpers.
 #include "RayTracingVisualizationData.h"
 #include "VT/VirtualTextureVisualizationData.h"
 #include "Misc/HotReloadInterface.h"
+#if UE_WITH_APP_FRAMEWORK
 #include "Widgets/Testing/STestSuite.h"
+#endif
 #include "Engine/DemoNetDriver.h"
 #include "Widgets/Images/SThrobber.h"
 #include "Engine/TextureCube.h"
@@ -2673,13 +2675,13 @@ void UEngine::Init(IEngineLoop* InEngineLoop)
 		FSlateApplication& CurrentSlateApp = FSlateApplication::Get();
 		CurrentSlateApp.InitializeSound( TSharedRef<FSlateSoundDevice>( new FSlateSoundDevice() ) );
 
-#if !UE_BUILD_SHIPPING
+#if !UE_BUILD_SHIPPING && UE_WITH_APP_FRAMEWORK
 		// Create test windows (if we were asked to do that)
 		if( FParse::Param( FCommandLine::Get(), TEXT("SlateDebug") ) )
 		{
 			RestoreSlateTestSuite();
 		}
-#endif // #if !UE_BUILD_SHIPPING
+#endif // #if !UE_BUILD_SHIPPING && UE_WITH_APP_FRAMEWORK
 	}
 
 	// Assign thumbnail compressor/decompressor

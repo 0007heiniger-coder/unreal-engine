@@ -235,12 +235,13 @@ void GetSkyLighting(half3 SkyLightColor, half3 WorldNormal, bool bEvaluateBackfa
 #endif
 }
 
-void GetPrecomputedIndirectLightingAndSkyLight(VTPageTableResult LightmapVTPageTableResult, FVertexFactoryInterpolantsVSToPS Interpolants, bool bEvaluateBackface, half3 DiffuseDir, half3 SkyLightColor, out half3 OutDiffuseIndirectLighting, out half3 OutSubsurfaceIndirectLighting, out half OutIndirectIrradiance, out half3 OutWaterDiffuseIndirectLuminance)
+void GetPrecomputedIndirectLightingAndSkyLight(VTPageTableResult LightmapVTPageTableResult, FVertexFactoryInterpolantsVSToPS Interpolants, bool bEvaluateBackface, half3 DiffuseDir, half3 SkyLightColor, out half3 OutDiffuseIndirectLighting, out half3 OutSubsurfaceIndirectLighting, out half OutIndirectIrradiance, out half3 OutWaterDiffuseIndirectLuminance, out half3 OutSkyDiffuseLighting)
 {
 	//To keep IndirectLightingCache conherence with PC, initialize the OutIndirectIrradiance to zero.
 	OutIndirectIrradiance = 0;
 	OutDiffuseIndirectLighting = 0;
 	OutSubsurfaceIndirectLighting = 0;
+	OutSkyDiffuseLighting = 0;
 
 	// Indirect Diffuse
 #if LQ_TEXTURE_LIGHTMAP
@@ -300,6 +301,7 @@ void GetPrecomputedIndirectLightingAndSkyLight(VTPageTableResult LightmapVTPageT
 	half3 SkySubsurfaceLighting;
 	GetSkyLighting(SkyLightColor, DiffuseDir, bEvaluateBackface, SkyDiffuseLighting, SkySubsurfaceLighting, OutWaterDiffuseIndirectLuminance);
 
+	OutSkyDiffuseLighting = SkyDiffuseLighting;
 	OutDiffuseIndirectLighting += SkyDiffuseLighting;
 	OutSubsurfaceIndirectLighting += SkySubsurfaceLighting;
 
@@ -868,7 +870,8 @@ void Main(
 
 		const bool bEvaluateBackface = GetShadingModelRequiresBackfaceLighting(GBuffer.ShadingModelID);
 
-		GetPrecomputedIndirectLightingAndSkyLight(LightmapVTPageTableResult, Interpolants, bEvaluateBackface, DiffuseDir, ResolvedView.SkyLightColor.rgb, DiffuseIndirectLighting, SubsurfaceIndirectLighting, IndirectIrradiance, WaterDiffuseIndirectLuminance);
+		half3 UnusedSkyDiffuseLighting = 0;
+		GetPrecomputedIndirectLightingAndSkyLight(LightmapVTPageTableResult, Interpolants, bEvaluateBackface, DiffuseDir, ResolvedView.SkyLightColor.rgb, DiffuseIndirectLighting, SubsurfaceIndirectLighting, IndirectIrradiance, WaterDiffuseIndirectLuminance, UnusedSkyDiffuseLighting);
 
 		// Apply MaterialAO since we don't have the DiffuseIndirectComposite pass on mobile deferred.
 		IndirectIrradiance *= GBuffer.GBufferAO;
@@ -1053,12 +1056,18 @@ void Main(
 
 	const bool bEvaluateBackface = GetShadingModelRequiresBackfaceLighting(GBuffer.ShadingModelID);
 
-	GetPrecomputedIndirectLightingAndSkyLight(LightmapVTPageTableResult, Interpolants, bEvaluateBackface, DiffuseDir, ResolvedView.SkyLightColor.rgb, DiffuseIndirectLighting, SubsurfaceIndirectLighting, IndirectIrradiance, WaterDiffuseIndirectLuminance);
+	half3 SkyDiffuseLighting = 0;
+	GetPrecomputedIndirectLightingAndSkyLight(LightmapVTPageTableResult, Interpolants, bEvaluateBackface, DiffuseDir, ResolvedView.SkyLightColor.rgb, DiffuseIndirectLighting, SubsurfaceIndirectLighting, IndirectIrradiance, WaterDiffuseIndirectLuminance, SkyDiffuseLighting);
 
 	// Apply MaterialAO since we don't have the DiffuseIndirectComposite pass on mobile deferred.
 	IndirectIrradiance *= GBuffer.GBufferAO;
 
-	half3 DiffuseColor = (DiffuseIndirectLighting * DiffuseColorForIndirect + SubsurfaceIndirectLighting * SubsurfaceColor) * AOMultiBounce(GBuffer.BaseColor, ShadingOcclusion.DiffOcclusion);
+	half3 DiffuseAO = AOMultiBounce(GBuffer.BaseColor, ShadingOcclusion.DiffOcclusion);
+	half3 DiffuseColor = (DiffuseIndirectLighting * DiffuseColorForIndirect + SubsurfaceIndirectLighting * SubsurfaceColor) * DiffuseAO;
+#if !MOBILE_USE_GBUFFER && DIFFUSE_FROM_CAPTURE
+	half3 SkyDiffuseColor = (SkyDiffuseLighting * DiffuseColorForIndirect) * DiffuseAO;
+	half3 PrecomputedDiffuseColor = DiffuseColor - SkyDiffuseColor;
+#endif
 
 #if MATERIAL_SHADINGMODEL_SINGLELAYERWATER
 	// Fade out diffuse as this will be handled by the single scattering lighting in water material.
@@ -1066,11 +1075,20 @@ void Main(
 	// We also keep the SpecularColor for sun/water interactions.
 	GBuffer.DiffuseColor *= BaseMaterialCoverageOverWater;
 	DiffuseColor *= BaseMaterialCoverageOverWater;
+#if !MOBILE_USE_GBUFFER && DIFFUSE_FROM_CAPTURE
+	SkyDiffuseColor *= BaseMaterialCoverageOverWater;
+	PrecomputedDiffuseColor *= BaseMaterialCoverageOverWater;
+#endif
 	DiffuseColorForIndirect *= BaseMaterialCoverageOverWater;
 #endif
 
 	FLightAccumulator DirectLighting = (FLightAccumulator)0;
+#if MOBILE_USE_GBUFFER || !DIFFUSE_FROM_CAPTURE
 	LightAccumulator_AddSplit(DirectLighting, DiffuseColor, 0.0f, DiffuseColor, 1.0f, false);
+#else
+	// Keep baked lightmaps / ILC / subsurface intact regardless of capture diffuse scaling; only dynamic sky diffuse is attenuated by SkyDiffuseScale.
+	LightAccumulator_AddSplit(DirectLighting, PrecomputedDiffuseColor, 0.0f, PrecomputedDiffuseColor, 1.0f, false);
+#endif
 
 	GBuffer.PrecomputedShadowFactors = GetPrimaryPrecomputedShadowMask(LightmapVTPageTableResult, Interpolants, MaterialParameters);
 
@@ -1094,9 +1112,10 @@ void Main(
 	float2 LocalPosition = SvPosition.xy - ResolvedView.ViewRectMin.xy;
 	uint GridIndex = ComputeLightGridCellIndex(uint2(LocalPosition.x, LocalPosition.y), SvPosition.w, EyeIndex);
 
+	half SkyDiffuseScale = 1.0h;
 #if MATERIALBLENDING_MASKED || MATERIALBLENDING_SOLID || TRANSLUCENCY_LIGHTING_SURFACE_FORWARDSHADING || TRANSLUCENCY_LIGHTING_SURFACE_LIGHTINGVOLUME || MATERIAL_SHADINGMODEL_SINGLELAYERWATER
-	// Reflection IBL
-	AccumulateReflection(GBuffer
+	// Reflection IBL (also computes diffuse bounce from runtime capture cubemap low mip when DIFFUSE_FROM_CAPTURE=1)
+	SkyDiffuseScale = AccumulateReflection(GBuffer
 		, SvPosition
 		, CameraVector
 		, MaterialParameters.WorldPosition_CamRelative
@@ -1104,6 +1123,9 @@ void Main(
 		, IndirectIrradiance
 		, GridIndex
 		, DirectLighting);
+#endif
+#if !MOBILE_USE_GBUFFER && DIFFUSE_FROM_CAPTURE
+	LightAccumulator_AddSplit(DirectLighting, SkyDiffuseColor * SkyDiffuseScale, 0.0f, SkyDiffuseColor * SkyDiffuseScale, 1.0f, false);
 #endif
 
 	// Local lights

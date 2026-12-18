@@ -344,6 +344,7 @@ protected:
 	
 	// how much memory is allocated for this texture
 	uint64 TotalTextureSize;
+	bool bTrackGlobalTextureStats = false;
 	
 #if PLATFORM_SUPPORTS_BINDLESS_RENDERING
 	FRHIDescriptorHandle 	BindlessHandle;

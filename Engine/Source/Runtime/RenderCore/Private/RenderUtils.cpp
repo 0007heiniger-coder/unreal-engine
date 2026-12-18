@@ -1644,8 +1644,26 @@ bool UseNaniteBindlessRasterization(EShaderPlatform Platform)
 	return BindlessConfigSupportsNanite(Platform) && FShaderPlatformConfig::GetEnableNaniteBindlessRasterization(Platform);
 }
 
+static TAutoConsoleVariable<int32> CVarNaniteAllowTessellation(
+	TEXT("r.Nanite.AllowTessellation"),
+	1,
+	TEXT("Whether to compile Nanite tessellation shaders (PatchSplit, Tessellation raster permutations). Set to 0 in mobile project INI when displacement/tessellation is unused."),
+	ECVF_ReadOnly | ECVF_RenderThreadSafe
+);
+
+bool NaniteTessellationSupported(EShaderPlatform Platform)
+{
+	static FShaderPlatformCachedIniValue<int32> AllowTessellationIni(TEXT("r.Nanite.AllowTessellation"));
+	return AllowTessellationIni.Get(Platform) != 0;
+}
+
 bool UseNaniteTessellation()
 {
+	if (!NaniteTessellationSupported(GMaxRHIShaderPlatform))
+	{
+		return false;
+	}
+
 	// Nanite tessellation (ClusterRasterize bCanDice / NaniteDice / PatchRasterize) assumes WaveGetLaneCount() >= 32
 	// and deadlocks at GroupMemoryBarrierWithGroupSync on wave-4/8/16 mobile GPUs (e.g., Mali Valhall/Bifrost).
 	if (NaniteUsesVisBufferAtomics32(GMaxRHIShaderPlatform) && GRHIMinimumWaveSize > 0 && GRHIMinimumWaveSize < 32)

@@ -168,12 +168,26 @@ static TAutoConsoleVariable<float> CVarLumenHardwareRayTracingSurfaceCacheSampli
 	ECVF_Scalability | ECVF_RenderThreadSafe
 );
 
+static TAutoConsoleVariable<int32> CVarLumenHardwareRayTracingAllowCompile(
+	TEXT("r.Lumen.HardwareRayTracing.AllowCompile"),
+	1,
+	TEXT("Whether to compile Lumen Hardware Ray Tracing shaders (separate from MegaLights inline HW-RT). Set to 0 in mobile project INI when using Software Lumen to save ~8-14 MiB of shaders."),
+	ECVF_ReadOnly | ECVF_RenderThreadSafe
+);
+
+bool LumenHardwareRayTracing::ShouldCompileLumenHardwareRayTracingShaders(EShaderPlatform ShaderPlatform)
+{
+	static FShaderPlatformCachedIniValue<int32> AllowCompileIni(TEXT("r.Lumen.HardwareRayTracing.AllowCompile"));
+	return AllowCompileIni.Get(ShaderPlatform) != 0;
+}
+
 // Keep FPrimitiveSceneProxy::UpdateVisibleInLumenScene() in sync with the conditions here
 bool Lumen::UseHardwareRayTracing(const FSceneViewFamily& ViewFamily)
 {
 #if RHI_RAYTRACING
 	return IsRayTracingEnabled(ViewFamily.GetShaderPlatform())
 		&& LumenHardwareRayTracing::IsInlineSupported(ViewFamily.GetShaderPlatform())
+		&& LumenHardwareRayTracing::ShouldCompileLumenHardwareRayTracingShaders(ViewFamily.GetShaderPlatform())
 		&& CVarLumenUseHardwareRayTracing.GetValueOnAnyThread() != 0
 		&& ViewFamily.Views[0]->IsRayTracingAllowedForView();
 #else

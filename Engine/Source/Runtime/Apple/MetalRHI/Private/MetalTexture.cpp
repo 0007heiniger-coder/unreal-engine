@@ -779,9 +779,15 @@ FMetalSurface::FMetalSurface(FMetalDevice& MetalDevice, FMetalTextureCreateDesc 
 		TotalTextureSize += CreateDesc.Extent.X * CreateDesc.Extent.Y;
 	}
 	
-	// track memory usage
-	const bool bOnlyStreamableTexturesInTexturePool = false;
-	UE::RHICore::UpdateGlobalTextureStats(GetDesc(), TotalTextureSize, bOnlyStreamableTexturesInTexturePool, true);
+	// track memory usage (skip actually heap-placed transient textures and zero-RAM memoryless targets, matching VulkanRHI)
+	const bool bIsMemorylessTexture = (Texture && Texture->storageMode() == MTL::StorageModeMemoryless);
+	const bool bPlacedOnTransientHeap = bInTransient && (InPlacementHeap != nullptr) && (Texture && Texture->heap() != nullptr);
+	bTrackGlobalTextureStats = !bIsMemorylessTexture && !bPlacedOnTransientHeap;
+	if (bTrackGlobalTextureStats)
+	{
+		const bool bOnlyStreamableTexturesInTexturePool = false;
+		UE::RHICore::UpdateGlobalTextureStats(GetDesc(), TotalTextureSize, bOnlyStreamableTexturesInTexturePool, true);
+	}
 
 #if PLATFORM_SUPPORTS_BINDLESS_RENDERING
 	if (IsMetalBindlessEnabled())
@@ -807,6 +813,7 @@ FMetalExternalSurface::FMetalExternalSurface(FMetalDevice& MetalDevice, MTLTextu
 	// calculate size of the texture
 	TotalTextureSize = GetMemorySize();
 	
+	bTrackGlobalTextureStats = true;
 	const bool bOnlyStreamableTexturesInTexturePool = false;
 	UE::RHICore::UpdateGlobalTextureStats(GetDesc(), TotalTextureSize, bOnlyStreamableTexturesInTexturePool, true);
 	
@@ -912,14 +919,17 @@ FMetalSurface::~FMetalSurface()
     Texture.reset();
 	
 	// track memory usage
-	FMetalDeferredStats* DeferredStats = new FMetalDeferredStats;
-    DeferredStats->Dimension = GetDesc().Dimension;
-    DeferredStats->Flags = GetDesc().Flags;
-    DeferredStats->TextureSize = TotalTextureSize;
-    
-	FMetalDynamicRHI::Get().DeferredDelete([DeferredStats]() {
-        delete DeferredStats;
-    });
+	if (bTrackGlobalTextureStats)
+	{
+		FMetalDeferredStats* DeferredStats = new FMetalDeferredStats;
+		DeferredStats->Dimension = GetDesc().Dimension;
+		DeferredStats->Flags = GetDesc().Flags;
+		DeferredStats->TextureSize = TotalTextureSize;
+		
+		FMetalDynamicRHI::Get().DeferredDelete([DeferredStats]() {
+			delete DeferredStats;
+		});
+	}
 
 #if PLATFORM_SUPPORTS_BINDLESS_RENDERING
 	if(IsMetalBindlessEnabled())

@@ -232,6 +232,14 @@ TAutoConsoleVariable<int32> CVarMaxPhysicalPages(
 	ECVF_Scalability | ECVF_RenderThreadSafe
 );
 
+TAutoConsoleVariable<int32> CVarMaxPhysicalPagesMobile(
+	TEXT("r.Shadow.Virtual.MaxPhysicalPagesMobile"),
+	-1,
+	TEXT("Optional tight-RAM mobile safety cap on VSM physical pages (desktop and >6GB phones uncapped).\n")
+	TEXT("-1 = auto cap on iOS/Android by physical RAM (512 on <= 4 GB, 1024 on 6 GB, uncapped on > 6 GB and desktop), 0 = uncapped, >0 = explicit cap."),
+	ECVF_Scalability | ECVF_RenderThreadSafe
+);
+
 TAutoConsoleVariable<int32> CVarBuildDynamicHZB(
 	TEXT("r.Shadow.Virtual.DynamicHZB"),
 	0,
@@ -1105,7 +1113,20 @@ void FVirtualShadowMapArray::Initialize(
 		// NOTE: Row size in pages has to be POT since we use mask & shift in place of integer ops
 		// NOTE: This assumes GetMax2DTextureDimension() is a power of two on supported platforms
 		// Note: If prefiltered distant is enabled, then we must leave space for borders for the filtered page pool (currently 1:1)
-		const int32 CapMaxPhysicalPages = FMath::Clamp(CVarMaxPhysicalPages.GetValueOnRenderThread(), GetPhysicalPageCountDeviceMin(), GetPhysicalPageCountDeviceMax(IsPrefilteredDistantEnabled()));
+		int32 RequestedMaxPhysicalPages = CVarMaxPhysicalPages.GetValueOnRenderThread();
+#if PLATFORM_IOS || PLATFORM_ANDROID
+		int32 MobileMaxPages = CVarMaxPhysicalPagesMobile.GetValueOnRenderThread();
+		if (MobileMaxPages < 0)
+		{
+			const uint32 TotalPhysicalGB = FPlatformMemory::GetConstants().TotalPhysicalGB;
+			MobileMaxPages = (TotalPhysicalGB > 0 && TotalPhysicalGB <= 4) ? 512 : ((TotalPhysicalGB > 0 && TotalPhysicalGB <= 6) ? 1024 : 0);
+		}
+		if (MobileMaxPages > 0)
+		{
+			RequestedMaxPhysicalPages = FMath::Min(RequestedMaxPhysicalPages, MobileMaxPages);
+		}
+#endif
+		const int32 CapMaxPhysicalPages = FMath::Clamp(RequestedMaxPhysicalPages, GetPhysicalPageCountDeviceMin(), GetPhysicalPageCountDeviceMax(IsPrefilteredDistantEnabled()));
 		const uint32 MaxDim = GetMax2DTextureDimension();
 		const uint32 MaxPagesY = FMath::Max<uint32>(1u, MaxDim / FVirtualShadowMap::PageSize);
 		const uint32 WidthDivisor = IsPrefilteredDistantEnabled() ? 2u : 1u;

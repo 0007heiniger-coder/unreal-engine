@@ -451,10 +451,11 @@ class FDenoiserSpatialCS : public FGlobalShader
 			return false;
 		}
 
-		// Non-additive write-only fallback is only needed on non-SM6 Vulkan Android platforms lacking TypedUAVLoad on SceneColor
+		// Non-additive write-only fallback is needed on mobile SM5 platforms lacking TypedUAVLoad on R11G11B10 SceneColor
 		if (!PermutationVector.Get<FAdditiveWriteToSceneColor>()
 			&& EMegaLightsInput(PermutationVector.Get<FInputType>()) != EMegaLightsInput::FrontLayerTranslucency
-			&& !IsVulkanMobileSM5Platform(Parameters.Platform))
+			&& !IsVulkanMobileSM5Platform(Parameters.Platform)
+			&& !IsMetalMobileSM5Platform(Parameters.Platform))
 		{
 			return false;
 		}
@@ -641,7 +642,7 @@ void FMegaLightsViewContext::DenoiseLighting(FRDGTextureRef OutputColorTarget, E
 	{
 		const bool bCanTypedLoadSceneColor = (InputType == EMegaLightsInput::FrontLayerTranslucency)
 			|| (InputType == EMegaLightsInput::HairStrands)
-			|| !IsVulkanMobileSM5Platform(View.GetShaderPlatform())
+			|| (!IsVulkanMobileSM5Platform(View.GetShaderPlatform()) && !IsMetalMobileSM5Platform(View.GetShaderPlatform()))
 			|| UE::PixelFormat::HasCapabilities(OutputColorTarget->Desc.Format, EPixelFormatCapabilities::TypedUAVLoad);
 		const bool bNeedsAdditiveCompositePass = !bCanTypedLoadSceneColor && (InputType != EMegaLightsInput::FrontLayerTranslucency);
 

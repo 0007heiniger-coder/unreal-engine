@@ -54,7 +54,10 @@ public class Engine : ModuleRules
 			}
 		);
 
-		if (Target.Configuration != UnrealTargetConfiguration.Shipping || Target.bCompileAgainstEditor)
+		bool bUseLeanMobileRuntimeEngine = (Target.Platform == UnrealTargetPlatform.Android || Target.Platform == UnrealTargetPlatform.IOS)
+			&& (Target.GlobalDefinitions.Contains("UE_MOBILE_LEAN_RUNTIME=1") || Target.GlobalDefinitions.Contains("UE_ANDROID_LEAN_RUNTIME=1"));
+
+		if ((Target.Configuration != UnrealTargetConfiguration.Shipping && !bUseLeanMobileRuntimeEngine) || Target.bCompileAgainstEditor)
 		{
 			PrivateIncludePathModuleNames.AddRange(
 				new string[] {
@@ -150,11 +153,13 @@ public class Engine : ModuleRules
 			}
 		);
 
+		bool bIncludeAppFramework = !bUseLeanMobileRuntimeEngine || Target.bCompileAgainstEditor;
+		PrivateDefinitions.Add(bIncludeAppFramework ? "UE_WITH_APP_FRAMEWORK=1" : "UE_WITH_APP_FRAMEWORK=0");
+
 		PrivateDependencyModuleNames.AddRange(
 			new string[] {
 				"AnimationCore",
 				"AutoRTFM",
-				"AppFramework",
 				"BandwidthMeasurementTool",
 				"BuildSettings",
 				"Networking",
@@ -179,6 +184,10 @@ public class Engine : ModuleRules
 				"DownlinkBandwidthManager",
 			}
 		);
+		if (bIncludeAppFramework)
+		{
+			PrivateDependencyModuleNames.Add("AppFramework");
+		}
 
 		if (Target.bBuildWithEditorOnlyData && Target.bBuildEditor)
 		{

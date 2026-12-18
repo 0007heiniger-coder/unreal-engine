@@ -868,8 +868,6 @@ void FVulkanDynamicRHI::SelectDevice()
 	}
 
 	GRHIPersistentThreadGroupCount = 1440; // TODO: Revisit based on vendor/adapter/perf query
-
-	GRHIGlobals.SupportsTimestampRenderQueries = FVulkanPlatform::SupportsTimestampRenderQueries() && (Device->GetLimits().timestampPeriod > 0.0f);
 }
 
 void FVulkanDynamicRHI::InitInstance()
@@ -886,6 +884,19 @@ void FVulkanDynamicRHI::InitInstance()
 		GRHISupportsAsyncTextureCreation = false;
 
 		Device->InitGPU();
+
+		// Compute timestamp query support after Device->InitGPU() populates GraphicsQueue & QueueFamilyProps,
+		// and before FVulkanPlatform::SupportsDynamicResolution() reads GRHIGlobals.SupportsTimestampRenderQueries.
+		const FVulkanQueue* GfxQueue = Device->GetGraphicsQueue();
+		const bool bHasValidTimestampBits = GfxQueue && Device->GetQueueFamilyProps().IsValidIndex(GfxQueue->GetFamilyIndex())
+			&& (Device->GetQueueFamilyProps()[GfxQueue->GetFamilyIndex()].timestampValidBits > 0);
+		// Older Android Vulkan 1.1 drivers (e.g. Mali-G78 1.1.177 on Galaxy S21) stall/deadlock in vkGetQueryPoolResults;
+		// require Vulkan 1.3+ on Android before enabling timestamp render queries for GPU-timed Dynamic Resolution.
+		const bool bAndroidTimestampApiSafe = !PLATFORM_ANDROID || (Device->GetDeviceProperties().apiVersion >= VK_MAKE_VERSION(1, 3, 0));
+		GRHIGlobals.SupportsTimestampRenderQueries = FVulkanPlatform::SupportsTimestampRenderQueries()
+			&& bAndroidTimestampApiSafe
+			&& (Device->GetLimits().timestampPeriod > 0.0f)
+			&& bHasValidTimestampBits;
 
 #if VULKAN_HAS_DEBUGGING_ENABLED
 		if (GRenderDocFound)

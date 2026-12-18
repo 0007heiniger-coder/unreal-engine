@@ -40,12 +40,13 @@ FMetalTransientHeap::~FMetalTransientHeap()
 		{
 			// Defer releasing the MTL::Heap until all in-flight GPU command buffers complete
 			// (critical when command buffers use retainedReferences = 0 on iOS).
+			// Do NOT call setPurgeableState(PurgeableStateEmpty) here: derived ~FMetalTransientHeap()
+			// runs before base ~FRHITransientHeap() releases child placed textures/buffers, so purging
+			// the heap early can decommit backing pages while child textures/bindless slots are still live
+			// (triggering kIOGPUCommandBufferCallbackErrorHang on iOS 26 / A19 Pro). ARC frees the heap
+			// cleanly as soon as the deferred release and all child references drop.
 			FMetalDynamicRHI::Get().DeferredDelete([OldHeap = MoveTemp(Heap)]() mutable
 			{
-				if (OldHeap && GMetalResourcePurgeOnDelete)
-				{
-					OldHeap->setPurgeableState(MTL::PurgeableStateEmpty);
-				}
 				OldHeap.reset();
 			});
 		}
@@ -61,8 +62,10 @@ FMetalTransientHeapCache* FMetalTransientHeapCache::Create(FMetalDevice& InDevic
 	FRHITransientHeapCache::FInitializer Initializer = FRHITransientHeapCache::FInitializer::CreateDefault();
 
 #if PLATFORM_IOS
-	// Keep individual mobile heaps compact (16 MiB) so iOS Jetsam does not see huge committed spikes.
+	// Keep individual mobile heaps compact (16 MiB) with safe 16-frame GC latency so alternating-frame
+	// Lumen passes never thrash or recreate heaps while still reclaiming memory within ~0.25-0.5s after transitions.
 	Initializer.MinimumHeapSize = 16 * 1024 * 1024;
+	Initializer.GarbageCollectLatency = FMath::Min(Initializer.GarbageCollectLatency, 16u);
 #else
 	Initializer.MinimumHeapSize = 32 * 1024 * 1024;
 #endif

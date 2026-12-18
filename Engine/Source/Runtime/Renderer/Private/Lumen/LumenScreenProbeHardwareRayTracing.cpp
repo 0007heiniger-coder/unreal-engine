@@ -176,6 +176,7 @@ class FLumenScreenProbeGatherHardwareRayTracing : public FLumenHardwareRayTracin
 		}
 
 		return DoesPlatformSupportLumenGI(Parameters.Platform)
+			&& LumenHardwareRayTracing::ShouldCompileLumenHardwareRayTracingShaders(Parameters.Platform)
 			&& FLumenHardwareRayTracingShaderBase::ShouldCompilePermutation(Parameters, ShaderDispatchType);
 	}
 

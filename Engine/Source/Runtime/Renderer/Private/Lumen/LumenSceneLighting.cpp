@@ -23,6 +23,13 @@ static TAutoConsoleVariable<int32> CVarLumenSceneLightingForceFullUpdate(
 	ECVF_RenderThreadSafe
 );
 
+static TAutoConsoleVariable<int32> CVarLumenSceneLightingUpdateInterval(
+	TEXT("r.LumenScene.Lighting.UpdateInterval"),
+	1,
+	TEXT("Update Lumen Surface Cache direct lighting and radiosity every N frames once warmed up (default 1 = every frame; 2 = alternating frames on mobile for zero-flicker amortization)."),
+	ECVF_Scalability | ECVF_RenderThreadSafe
+);
+
 int32 GLumenSceneLightingFeedback = 1;
 FAutoConsoleVariableRef CVarLumenSceneLightingFeedback(
 	TEXT("r.LumenScene.Lighting.Feedback"),
@@ -137,6 +144,36 @@ bool LumenSceneLighting::UseAsyncCompute(const FViewFamilyInfo& ViewFamily)
 	return Lumen::UseAsyncCompute(ViewFamily) && CVarLumenSceneLightingAsyncCompute.GetValueOnRenderThread() != 0;
 }
 
+static bool ShouldSkipLumenSceneLightingThisFrame(FLumenSceneData& LumenSceneData, const FLumenCardRenderer& LumenCardRenderer)
+{
+	const int32 UpdateInterval = FMath::Max(CVarLumenSceneLightingUpdateInterval.GetValueOnRenderThread(), 1);
+	if (UpdateInterval <= 1 || CVarLumenSceneLightingForceFullUpdate.GetValueOnRenderThread() != 0)
+	{
+		LumenSceneData.SurfaceCacheLightingSkipCounter = 0;
+		return false;
+	}
+
+	if (!LumenSceneData.bFinalLightingAtlasContentsValid
+		|| LumenSceneData.bDebugClearAllCachedState
+		|| LumenCardRenderer.bPropagateGlobalLightingChange
+		|| LumenSceneData.SurfaceCacheWarmupFrames < 8u)
+	{
+		LumenSceneData.SurfaceCacheLightingSkipCounter = 0;
+		return false;
+	}
+
+	// Per-scene skip counter (immune to SceneCapture even/odd frame aliasing).
+	// Starts at 0 -> updates on first post-warmup frame, skips (Interval - 1) frames, then updates again.
+	if (LumenSceneData.SurfaceCacheLightingSkipCounter + 1u < static_cast<uint32>(UpdateInterval))
+	{
+		++LumenSceneData.SurfaceCacheLightingSkipCounter;
+		return true;
+	}
+
+	LumenSceneData.SurfaceCacheLightingSkipCounter = 0;
+	return false;
+}
+
 DECLARE_GPU_STAT(LumenSceneLighting);
 
 void FDeferredShadingSceneRenderer::RenderLumenSceneLighting(
@@ -160,6 +197,12 @@ void FDeferredShadingSceneRenderer::RenderLumenSceneLighting(
 	// Surface cache lighting is replaced by the world cache lighting pass
 	if (bAnyLumenActive && !LumenWorldCache::IsEnabled(ViewFamily))
 	{
+		if (ShouldSkipLumenSceneLightingThisFrame(LumenSceneData, LumenCardRenderer))
+		{
+			// Join any in-flight light gather task so it never outlives Views / FrameTemporaries.
+			LumenSceneDirectLighting::WaitForGatherTask(DirectLightingTaskData);
+			return;
+		}
 		TRACE_CPUPROFILER_EVENT_SCOPE(RenderLumenSceneLighting);
 		QUICK_SCOPE_CYCLE_COUNTER(RenderLumenSceneLighting);
 		RDG_EVENT_SCOPE_STAT(GraphBuilder, LumenSceneLighting, "LumenSceneLighting%s", LumenCardRenderer.bPropagateGlobalLightingChange ? TEXT(" PROPAGATE GLOBAL CHANGE!") : TEXT(""));
@@ -225,6 +268,7 @@ void FDeferredShadingSceneRenderer::RenderLumenSceneLighting(
 			ComputePassFlags);
 
 		LumenSceneData.bFinalLightingAtlasContentsValid = true;
+		++LumenSceneData.SurfaceCacheWarmupFrames;
 
 		GraphBuilder.FlushSetupQueue();
 	}

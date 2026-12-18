@@ -1133,6 +1133,18 @@ class FScreenProbeIntegrateCS : public FGlobalShader
 		{
 			return false;
 		}
+		const bool bIsMobileTarget = IsAndroidPlatform(Parameters.Platform)
+			|| IsMetalMobilePlatform(Parameters.Platform)
+			|| IsMetalMobileSM5Platform(Parameters.Platform)
+			|| IsMetalMobileSM6Platform(Parameters.Platform);
+		if (bIsMobileTarget && !EnumHasAllFlags(Parameters.Flags, EShaderPermutationFlags::HasEditorOnlyData))
+		{
+			if (!PermutationVector.Get<FStochasticProbeInterpolation>()
+				|| PermutationVector.Get<FTileClassificationMode>() == (uint32)EScreenProbeIntegrateTileClassification::Num)
+			{
+				return false;
+			}
+		}
 		return DoesPlatformSupportLumenGI(Parameters.Platform);
 	}
 
@@ -1462,7 +1474,17 @@ void InterpolateAndIntegrate(
 	const bool bApplyShortRangeAO = LumenScreenProbeGather::UseShortRangeAmbientOcclusion(View.Family->EngineShowFlags, View.FinalPostProcessSettings.LumenAmbientOcclusionIntensity)
 		&& ScreenSpaceBentNormalParameters.ShortRangeAOTexture != SystemTextures.Black 
 		&& LumenShortRangeAO::ShouldApplyDuringIntegration();
-	const bool bUseTileClassification = GLumenScreenProbeIntegrationTileClassification != 0 && LumenScreenProbeGather::GetDiffuseIntegralMethod() != 2;
+	const bool bForceCookedMobileIntegrate =
+#if !WITH_EDITORONLY_DATA
+		(IsAndroidPlatform(View.GetShaderPlatform())
+			|| IsMetalMobilePlatform(View.GetShaderPlatform())
+			|| IsMetalMobileSM5Platform(View.GetShaderPlatform())
+			|| IsMetalMobileSM6Platform(View.GetShaderPlatform()));
+#else
+		false;
+#endif
+	const bool bUseTileClassification = bForceCookedMobileIntegrate || (GLumenScreenProbeIntegrationTileClassification != 0 && LumenScreenProbeGather::GetDiffuseIntegralMethod() != 2);
+	const bool bStochasticProbeInterpolation = bForceCookedMobileIntegrate || (GLumenScreenProbeStochasticInterpolation != 0);
 	const bool bSupportBackfaceDiffuse = BackfaceDiffuseIndirect != nullptr;
 	const int32 IntegrateDownsampleFactor = LumenScreenProbeGather::GetIntegrateDownsampleFactor(View);
 	const FIntPoint IntegrateBufferSize = FIntPoint::DivideAndRoundUp(SceneTextures.Config.Extent, IntegrateDownsampleFactor);
@@ -1657,7 +1679,7 @@ void InterpolateAndIntegrate(
 				PermutationVector.Set< FScreenProbeIntegrateCS::FShortRangeAO >(bApplyShortRangeAO);
 				PermutationVector.Set< FScreenProbeIntegrateCS::FShortRangeAOBentNormal >(bApplyShortRangeAO && LumenShortRangeAO::UseBentNormal());
 				PermutationVector.Set< FScreenProbeIntegrateCS::FProbeIrradianceFormat >(LumenScreenProbeGather::GetScreenProbeIrradianceFormat(View.Family->EngineShowFlags, View.FinalPostProcessSettings.LumenAmbientOcclusionIntensity));
-				PermutationVector.Set< FScreenProbeIntegrateCS::FStochasticProbeInterpolation >(GLumenScreenProbeStochasticInterpolation != 0);
+				PermutationVector.Set< FScreenProbeIntegrateCS::FStochasticProbeInterpolation >(bStochasticProbeInterpolation);
 				PermutationVector.Set< FScreenProbeIntegrateCS::FSupportBackfaceDiffuse >(bSupportBackfaceDiffuse);
 				PermutationVector.Set< FScreenProbeIntegrateCS::FIntegrateDownsampleFactor >(IntegrateDownsampleFactor);
 				PermutationVector.Set< FScreenProbeIntegrateCS::FScreenProbeExtraAO >(GatherParameters.ScreenProbeExtraAOWithBorder != nullptr);
@@ -1729,7 +1751,7 @@ void InterpolateAndIntegrate(
 			PermutationVector.Set< FScreenProbeIntegrateCS::FShortRangeAO >(bApplyShortRangeAO);
 			PermutationVector.Set< FScreenProbeIntegrateCS::FShortRangeAOBentNormal >(bApplyShortRangeAO&& LumenShortRangeAO::UseBentNormal());
 			PermutationVector.Set< FScreenProbeIntegrateCS::FProbeIrradianceFormat >(LumenScreenProbeGather::GetScreenProbeIrradianceFormat(View.Family->EngineShowFlags, View.FinalPostProcessSettings.LumenAmbientOcclusionIntensity));
-			PermutationVector.Set< FScreenProbeIntegrateCS::FStochasticProbeInterpolation >(GLumenScreenProbeStochasticInterpolation != 0);
+			PermutationVector.Set< FScreenProbeIntegrateCS::FStochasticProbeInterpolation >(bStochasticProbeInterpolation);
 			PermutationVector.Set< FScreenProbeIntegrateCS::FSupportBackfaceDiffuse >(bSupportBackfaceDiffuse);
 			PermutationVector.Set< FScreenProbeIntegrateCS::FIntegrateDownsampleFactor >(IntegrateDownsampleFactor);
 			PermutationVector.Set< FScreenProbeIntegrateCS::FScreenProbeExtraAO >(GatherParameters.ScreenProbeExtraAOWithBorder != nullptr);

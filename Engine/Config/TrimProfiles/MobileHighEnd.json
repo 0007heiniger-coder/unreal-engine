@@ -21,6 +21,7 @@
 	"bCompileWithAccessibilitySupport": false,
 	"OptimizationLevel": "Speed",
 	"bIdenticalCodeFolding": true,
+	"bNoStaticDestructors": true,
 	"bWithGCBarrier": false,
 	"OptimizeForSizeModules": [
 		"Json",
@@ -69,17 +70,17 @@
 		"SessionServices",
 		"HeadMountedDisplay",
 		"MRMesh",
-		"SynthBenchmark"
+		"SynthBenchmark",
+		"MovieScene",
+		"MovieSceneTracks",
+		"Landscape"
 	],
 	"OptimizeForSizeAndSpeedModules": [
 		"Slate",
 		"SlateRHIRenderer",
 		"UMG",
-		"MovieScene",
-		"MovieSceneTracks",
 		"NavigationSystem",
 		"AIModule",
-		"Landscape",
 		"Foliage",
 		"GeometryCore",
 		"MeshDescription",
@@ -92,6 +93,7 @@
 		"UE_PACK_FUOBJECT_ITEM=1",
 		"UE_MOBILE_LEAN_AUDIO_DECODERS=1",
 		"UE_MOBILE_LEAN_RUNTIME=1",
+		"UE_WITH_CVAR_HELP_TEXT=0",
 		"LIBSAMPLERATE_WITHOUT_SINC=1",
 		"UE_MB3_MAX_CACHED_OS_FREES_BYTE_LIMIT=8388608"
 	],
@@ -112,12 +114,12 @@
 				"AndroidMedia",
 				"AndroidMoviePlayer"
 			],
+			"GlobalDefinitions": [
+				"UE_ANDROID_NO_UNWIND_TABLES=1"
+			],
 			"Shipping": {
 				"bAllowLTCG": true,
-				"bPreferThinLTO": true,
-				"GlobalDefinitions": [
-					"UE_ANDROID_NO_UNWIND_TABLES=1"
-				]
+				"bPreferThinLTO": true
 			}
 		},
 		"IOS": {

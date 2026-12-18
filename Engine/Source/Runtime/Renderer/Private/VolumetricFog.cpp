@@ -117,6 +117,13 @@ FAutoConsoleVariableRef CVarVolumetricFogDepthDistributionScale(
 	ECVF_Scalability | ECVF_RenderThreadSafe
 	);
 
+static TAutoConsoleVariable<int32> CVarVolumetricFogUbershaderOnly(
+	TEXT("r.VolumetricFog.UbershaderOnly"),
+	0,
+	TEXT("When 1, compile only the VolumetricFogLightScattering ubershader permutation (289 -> 1 perm) while preserving full feature parity."),
+	ECVF_ReadOnly | ECVF_RenderThreadSafe
+	);
+
 int32 GVolumetricFogGridPixelSize = 16;
 FAutoConsoleVariableRef CVarVolumetricFogGridPixelSize(
 	TEXT("r.VolumetricFog.GridPixelSize"),
@@ -1334,8 +1341,18 @@ class FVolumetricFogLightScatteringCS : public FGlobalShader
 		return FIntVector(4, 4, 4);
 	}
 
+	static bool IsVolumetricFogUbershaderOnly(EShaderPlatform ShaderPlatform)
+	{
+		static FShaderPlatformCachedIniValue<int32> UbershaderOnlyIni(TEXT("r.VolumetricFog.UbershaderOnly"));
+		return UbershaderOnlyIni.Get(ShaderPlatform) != 0 && PlatformSupportsVolumetricFogUbershader(ShaderPlatform);
+	}
+
 	static FPermutationDomain RemapPermutation(FPermutationDomain PermutationVector, EShaderPlatform ShaderPlatform)
 	{
+		if (IsVolumetricFogUbershaderOnly(ShaderPlatform))
+		{
+			PermutationVector.Set<FUbershader>(true);
+		}
 
 		if (!FDataDrivenShaderPlatformInfo::GetSupportsLumenGI(ShaderPlatform))
 		{
@@ -1368,7 +1385,7 @@ class FVolumetricFogLightScatteringCS : public FGlobalShader
 			PermutationVector.Set<FDistanceFieldSkyOcclusion>(DoesPlatformSupportDistanceFieldAO(ShaderPlatform));
 			PermutationVector.Set<FLumenGI>(FDataDrivenShaderPlatformInfo::GetSupportsLumenGI(ShaderPlatform));
 			PermutationVector.Set<FVirtualShadowMap>(DoesPlatformSupportVirtualShadowMaps(ShaderPlatform));
-			PermutationVector.Set<FRaytracedShadowsVolume>(RHISupportsRayTracingShaders(ShaderPlatform));
+			PermutationVector.Set<FRaytracedShadowsVolume>(ShouldCompileRayTracingShadersForProject(ShaderPlatform));
 			PermutationVector.Set<FSampleLightFunctionAtlas>(true);
 			PermutationVector.Set<FMegaLights>(MegaLights::ShouldCompileShaders(ShaderPlatform));
 			PermutationVector.Set<FLightSoftFading>(true);
@@ -1394,12 +1411,17 @@ class FVolumetricFogLightScatteringCS : public FGlobalShader
 				GetIfSupported<FMegaLights>(PermutationVector, MegaLights::ShouldCompileShaders(Parameters.Platform)) &&
 				GetIfSupported<FVirtualShadowMap>(PermutationVector, DoesPlatformSupportVirtualShadowMaps(Parameters.Platform)) &&
 				GetIfSupported<FDistanceFieldSkyOcclusion>(PermutationVector, DoesPlatformSupportDistanceFieldAO(Parameters.Platform)) &&
-				GetIfSupported<FRaytracedShadowsVolume>(PermutationVector, RHISupportsRayTracingShaders(Parameters.Platform)) &&
+				GetIfSupported<FRaytracedShadowsVolume>(PermutationVector, ShouldCompileRayTracingShadersForProject(Parameters.Platform)) &&
 				PermutationVector.Get<FTemporalReprojection>() &&
 				PermutationVector.Get<FSampleLightFunctionAtlas>() &&
 				PermutationVector.Get<FLightSoftFading>() &&
 				PermutationVector.Get<FSuperSampling>()	&& 
 				PlatformSupportsVolumetricFogUbershader(Parameters.Platform);
+		}
+
+		if (IsVolumetricFogUbershaderOnly(Parameters.Platform))
+		{
+			return false;
 		}
 		
 		if (RemapPermutation(PermutationVector, Parameters.Platform) != PermutationVector)

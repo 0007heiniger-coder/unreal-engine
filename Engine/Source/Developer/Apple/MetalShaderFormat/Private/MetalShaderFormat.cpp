@@ -131,9 +131,9 @@ public:
 			}
 		}
 
-		// Read bindless configuration directly from config using the shader format name
-		// TODO: Replace this in 5.9+ to enable for all platforms
-		if (ShaderPlatform == SP_METAL_SM6 || ShaderPlatform == SP_METAL_SM6_IOS)
+		// Include IR version in DDC key for Metal Shader Converter (bindless) shader platforms (SM6, SM6_IOS, bindless SM5_IOS).
+		// Avoid querying FDataDrivenShaderPlatformInfo here because ShaderCompileWorker calls GetVersion() without DDPI initialized.
+		if (ShaderPlatform == SP_METAL_SM6 || ShaderPlatform == SP_METAL_SM6_IOS || ShaderPlatform == SP_METAL_SM5_IOS)
 		{
 			Result = HashCombine(Result, GetTypeHash(IR_VERSION_MAJOR));
 			Result = HashCombine(Result, GetTypeHash(IR_VERSION_MINOR));

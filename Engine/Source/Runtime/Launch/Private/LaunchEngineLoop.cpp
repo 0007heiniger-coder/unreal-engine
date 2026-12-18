@@ -4697,7 +4697,7 @@ bool FEngineLoop::LoadStartupCoreModules()
 		FModuleManager::Get().LoadModule("SlateCore");
 		FModuleManager::Get().LoadModule("Slate");
 
-#if !UE_BUILD_SHIPPING
+#if !UE_BUILD_SHIPPING && !(defined(UE_MOBILE_LEAN_RUNTIME) && UE_MOBILE_LEAN_RUNTIME) && !(defined(UE_ANDROID_LEAN_RUNTIME) && UE_ANDROID_LEAN_RUNTIME)
 		// Need to load up the SlateReflector module to initialize the WidgetSnapshotService
 		FModuleManager::Get().LoadModule("SlateReflector");
 #endif // !UE_BUILD_SHIPPING

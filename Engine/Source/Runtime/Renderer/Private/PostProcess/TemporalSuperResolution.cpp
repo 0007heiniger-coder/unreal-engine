@@ -1925,6 +1925,14 @@ FTSRPassConfig GetTSRMainPassConfig(const FViewInfo& View)
 
 	PassConfig.HistoryRejectionSampleCount = CVarTSRHistoryRejectionSampleCount.GetValueOnRenderThread();
 	PassConfig.HistoryScreenPercentage = CVarTSRHistorySP.GetValueOnRenderThread();
+#if PLATFORM_IOS || PLATFORM_ANDROID
+	// On <=4 GB mobile devices (e.g. 4 GB iPhone 12/13 with ~2.09 GB Jetsam ceiling), cap TSR history to 100% native
+	// display resolution to prevent 4x supersampled (200%) history allocations from triggering OOM kills; 6-8 GB+ & Desktop uncapped.
+	if (PassConfig.HistoryScreenPercentage > 100.0f && FPlatformMemory::GetConstants().TotalPhysicalGB <= 4)
+	{
+		PassConfig.HistoryScreenPercentage = 100.0f;
+	}
+#endif
 	PassConfig.HistorySampleCount = CVarTSRHistorySampleCount.GetValueOnRenderThread();
 	PassConfig.HistoryUpdateQuality = CVarTSRHistoryUpdateQuality.GetValueOnRenderThread();
 	PassConfig.HistoryR11G11B10 = CVarTSRR11G11B10History.GetValueOnRenderThread();
@@ -2024,8 +2032,9 @@ FDefaultTemporalUpscaler::FOutputs AddTemporalSuperResolutionPasses(
 
 	bool bIsSeparateTranslucyTexturesValid = PassInputs.PostDOFTranslucencyResources.IsValid();
 
-	EPixelFormat ColorFormat = bSupportsAlpha ? PF_FloatRGBA : PF_FloatR11G11B10;
-	EPixelFormat HistoryColorFormat = (PassConfig.HistoryR11G11B10 != 0 && !bSupportsAlpha) ? PF_FloatR11G11B10 : PF_FloatRGBA;
+	const bool bSupportsR11G11B10UAV = UE::PixelFormat::HasCapabilities(PF_FloatR11G11B10, EPixelFormatCapabilities::UAV);
+	EPixelFormat ColorFormat = (bSupportsAlpha || !bSupportsR11G11B10UAV) ? PF_FloatRGBA : PF_FloatR11G11B10;
+	EPixelFormat HistoryColorFormat = (PassConfig.HistoryR11G11B10 != 0 && !bSupportsAlpha && bSupportsR11G11B10UAV) ? PF_FloatR11G11B10 : PF_FloatRGBA;
 
 	int32 RejectionAntiAliasingQuality = FMath::Clamp(PassConfig.RejectionAntiAliasingQuality, 1, 2);
 	if (UpdateHistoryQuality == FTSRUpdateHistoryCS::EQuality::Low)
@@ -2658,7 +2667,7 @@ FDefaultTemporalUpscaler::FOutputs AddTemporalSuperResolutionPasses(
 			{
 				FRDGTextureDesc Desc = FRDGTextureDesc::Create2D(
 					InputExtent,
-					bIsOrthoProjection ? PF_A32B32G32R32F : PF_FloatR11G11B10,
+					bIsOrthoProjection ? PF_A32B32G32R32F : (bSupportsR11G11B10UAV ? PF_FloatR11G11B10 : PF_FloatRGBA),
 					FClearValueBinding::None,
 					GFastVRamConfig.VelocityFlat | TexCreate_ShaderResource | TexCreate_UAV);
 
@@ -3495,7 +3504,7 @@ FDefaultTemporalUpscaler::FOutputs AddTemporalSuperResolutionPasses(
 		}
 		else
 		{
-			PassParameters->SceneColorOutputMip1 = CreateDummyUAVArray(GraphBuilder, PF_FloatR11G11B10);
+			PassParameters->SceneColorOutputMip1 = CreateDummyUAVArray(GraphBuilder, ColorFormat);
 		}
 		PassParameters->DebugOutput = CreateDebugUAV(HistoryExtent, TEXT("Debug.TSR.UpdateHistory"));
 
@@ -3584,7 +3593,7 @@ FDefaultTemporalUpscaler::FOutputs AddTemporalSuperResolutionPasses(
 		}
 		else
 		{
-			PassParameters->SceneColorOutputMip1 = CreateDummyUAV(GraphBuilder, PF_FloatR11G11B10);
+			PassParameters->SceneColorOutputMip1 = CreateDummyUAV(GraphBuilder, ColorFormat);
 		}
 		PassParameters->DebugOutput = CreateDebugUAV(OutputExtent, TEXT("Debug.TSR.ResolveHistory"));
 

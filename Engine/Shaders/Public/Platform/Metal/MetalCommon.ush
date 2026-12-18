@@ -33,7 +33,7 @@ SamplerState MetalStaticTrilinearClampedSampler   : register(s5, space1000);
 
 #endif // PLATFORM_SUPPORTS_STATIC_SAMPLERS
 
-#if METAL_SM6_PROFILE == 1
+#if METAL_SM6_PROFILE == 1 || (METAL_SM5_IOS_TVOS_PROFILE == 1 && COMPILER_METAL_SHADER_CONVERTER)
     #define PLATFORM_SUPPORTS_SM6_0_WAVE_OPERATIONS 1
 #endif
 

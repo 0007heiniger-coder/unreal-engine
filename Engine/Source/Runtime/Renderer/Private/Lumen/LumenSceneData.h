@@ -1187,6 +1187,8 @@ public:
 	FLumenGlobalLightingState GlobalLightingState;
 
 	bool bFinalLightingAtlasContentsValid;
+	uint32 SurfaceCacheLightingSkipCounter = 0;
+	uint32 SurfaceCacheWarmupFrames = 0;
 	int32 NumMeshCardsToAdd = 0;
 	int32 NumLockedCardsToUpdate = 0;
 	int32 NumHiResPagesToAdd = 0;

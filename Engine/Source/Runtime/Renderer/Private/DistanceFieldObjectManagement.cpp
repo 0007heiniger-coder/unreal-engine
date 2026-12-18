@@ -14,6 +14,7 @@
 #include "GlobalShader.h"
 #include "DeferredShadingRenderer.h"
 #include "ScenePrivate.h"
+#include "SceneViewState.h"
 #include "SceneProxies/SkyLightSceneProxy.h"
 #include "DistanceFieldAtlas.h"
 #include "DistanceFieldLightingShared.h"
@@ -996,8 +997,36 @@ void PrepareDistanceFieldScene(FRDGBuilder& GraphBuilder, FRDGExternalAccessQueu
 	const bool bShouldPrepareHeightFieldScene = ShouldPrepareHeightFieldScene(SceneUpdateInputs);
 	const bool bShouldPrepareDistanceFieldScene = ShouldPrepareDistanceFieldScene(SceneUpdateInputs);
 
+#if PLATFORM_IOS || PLATFORM_ANDROID
+	auto ReleaseUnusedMobileGDFResources = [&SceneUpdateInputs](const TSet<FPersistentGlobalDistanceFieldData*>& ActiveDataSet)
+	{
+		constexpr uint32 kMobileGDFUnusedFramesBeforeRelease = 120u;
+		TSet<FPersistentGlobalDistanceFieldData*> VisitedInactive;
+		SceneUpdateInputs.ForEachView([&](const FSceneRenderer*, FViewInfo& View)
+		{
+			if (!View.bStatePrevViewInfoIsReadOnly && View.ViewState && View.ViewState->GlobalDistanceFieldData.IsValid())
+			{
+				FPersistentGlobalDistanceFieldData* GDFData = View.ViewState->GlobalDistanceFieldData.GetReference();
+				if (GDFData->PageAtlasTexture.IsValid() && !ActiveDataSet.Contains(GDFData) && !VisitedInactive.Contains(GDFData))
+				{
+					VisitedInactive.Add(GDFData);
+					if (++GDFData->UnusedFrameCount >= kMobileGDFUnusedFramesBeforeRelease)
+					{
+						GDFData->SafeReleaseResources();
+					}
+				}
+			}
+			return true;
+		});
+	};
+#endif
+
 	if (!bShouldPrepareDistanceFieldScene && !bShouldPrepareHeightFieldScene)
 	{
+#if PLATFORM_IOS || PLATFORM_ANDROID
+		TSet<FPersistentGlobalDistanceFieldData*> EmptyActiveSet;
+		ReleaseUnusedMobileGDFResources(EmptyActiveSet);
+#endif
 		return;
 	}
 
@@ -1036,10 +1065,21 @@ void PrepareDistanceFieldScene(FRDGBuilder& GraphBuilder, FRDGExternalAccessQueu
 
 		DistanceFieldSceneData.UpdateDistanceFieldAtlas(GraphBuilder, ExternalAccessQueue, SceneUpdateInputs, DistanceFieldAssetAdds, DistanceFieldAssetRemoves);
 
+#if PLATFORM_IOS || PLATFORM_ANDROID
+		TSet<FPersistentGlobalDistanceFieldData*> ActiveGDFDataSet;
+#endif
 		SceneUpdateInputs.ForEachView([&] (const FSceneRenderer* Renderer, FViewInfo& View)
 		{
 			if (ShouldPrepareGlobalDistanceField(Renderer))
 			{
+#if PLATFORM_IOS || PLATFORM_ANDROID
+				if (View.ViewState && View.ViewState->GlobalDistanceFieldData.IsValid())
+				{
+					FPersistentGlobalDistanceFieldData* GDFData = View.ViewState->GlobalDistanceFieldData.GetReference();
+					GDFData->UnusedFrameCount = 0;
+					ActiveGDFDataSet.Add(GDFData);
+				}
+#endif
 				RDG_GPU_MASK_SCOPE(GraphBuilder, View.GPUMask);
 
 				float OcclusionMaxDistance = Scene->DefaultMaxDistanceFieldOcclusionDistance;
@@ -1056,5 +1096,15 @@ void PrepareDistanceFieldScene(FRDGBuilder& GraphBuilder, FRDGExternalAccessQueu
 			}
 			return true;
 		});
+#if PLATFORM_IOS || PLATFORM_ANDROID
+		ReleaseUnusedMobileGDFResources(ActiveGDFDataSet);
+#endif
 	}
+#if PLATFORM_IOS || PLATFORM_ANDROID
+	else
+	{
+		TSet<FPersistentGlobalDistanceFieldData*> EmptyActiveSet;
+		ReleaseUnusedMobileGDFResources(EmptyActiveSet);
+	}
+#endif
 }

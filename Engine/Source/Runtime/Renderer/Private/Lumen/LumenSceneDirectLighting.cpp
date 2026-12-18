@@ -2313,6 +2313,14 @@ static void AddLumenSceneDirectLightingStatsPass(
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
 
+void LumenSceneDirectLighting::WaitForGatherTask(const FLumenDirectLightingTaskData* LightingTaskData)
+{
+	if (LightingTaskData)
+	{
+		LightingTaskData->Task.Wait();
+	}
+}
+
 void FDeferredShadingSceneRenderer::RenderDirectLightingForLumenScene(
 	FRDGBuilder& GraphBuilder,
 	const FLumenSceneFrameTemporaries& FrameTemporaries,

@@ -25,6 +25,9 @@ mkdir -p "$FRAMEWORK_DIR"
 # Copy the dylib as the framework binary (no extension - Apple framework convention)
 cp "$DYLIB_PATH" "${FRAMEWORK_DIR}/${FRAMEWORK_NAME}"
 
+# Strip ~287K non-exported local symbols (~10 MiB uncomp / ~3.5 MiB IPA) while preserving all exported IR* API symbols
+strip -x "${FRAMEWORK_DIR}/${FRAMEWORK_NAME}"
+
 # Fix the install name to match the framework path
 # Without this, the dynamic linker won't find the library at runtime
 install_name_tool -id "@rpath/${FRAMEWORK_DIR}/${FRAMEWORK_NAME}" "${FRAMEWORK_DIR}/${FRAMEWORK_NAME}"

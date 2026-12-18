@@ -243,6 +243,13 @@ void TraceLumenHardwareRayTracedDirectLightingShadows(
 	FRDGBufferUAVRef ShadowMaskTilesUAV,
 	ERDGPassFlags ComputePassFlags);
 
+struct FLumenDirectLightingTaskData;
+
+namespace LumenSceneDirectLighting
+{
+	void WaitForGatherTask(const FLumenDirectLightingTaskData* LightingTaskData);
+}
+
 // Return debug information of the cards pointing by the mouse cursor
 FRDGBufferSRVRef TraceLumenHardwareRayTracedDebug(
 	FRDGBuilder& GraphBuilder,

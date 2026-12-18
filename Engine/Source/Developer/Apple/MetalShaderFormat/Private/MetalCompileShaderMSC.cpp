@@ -1550,9 +1550,10 @@ void FMetalCompileShaderMSC::DoCompileMetalShader(
 		IRCompilerSetMinimumGPUFamily(CompilerInstance, IRGPUFamilyMetal3);
 		if (FMetalCompilerToolchain::Get()->IsMobile((EShaderPlatform)Input.Target.Platform))
 		{
-			// METAL_SM6_IOS requires Metal 3.2 (iOS 18.0) for globally coherent texture atomics (e.g. TSR DilateVelocityCS),
-			// matching the runtime @available(iOS 18.0, *) gate in MetalRHI.cpp.
-			const char* IOSDeploymentTarget = ((EShaderPlatform)Input.Target.Platform == SP_METAL_SM6_IOS) ? "18.0.0" : "17.0.0";
+			// METAL_SM6_IOS and bindless METAL_SM5_IOS require Metal 3.2 (iOS 18.0) for globally coherent 32-bit/64-bit texture atomics
+			// (e.g. Nanite TWOPASS32 VisBuffer atomics and TSR DilateVelocityCS), matching the runtime @available(iOS 18.0, *) gate in MetalRHI.cpp.
+			const EShaderPlatform TargetPlatform = (EShaderPlatform)Input.Target.Platform;
+			const char* IOSDeploymentTarget = (TargetPlatform == SP_METAL_SM6_IOS || TargetPlatform == SP_METAL_SM5_IOS) ? "18.0.0" : "17.0.0";
 			IRCompilerSetMinimumDeploymentTarget(CompilerInstance, IROperatingSystem_iOS, IOSDeploymentTarget);
 		}
 		else

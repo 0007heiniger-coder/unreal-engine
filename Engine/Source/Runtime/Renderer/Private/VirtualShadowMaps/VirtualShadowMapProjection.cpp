@@ -503,6 +503,29 @@ class FVirtualShadowMapProjectionCS : public FVirtualShadowMapGlobalShader
 			return false;
 		}
 
+		// Strip HairStrands permutations when hair strands are disabled for this shader platform.
+		if (PermutationVector.Get<FHairStrandsDim>() && !IsHairStrandsSupported(EHairStrandsShaderType::All, Parameters.Platform))
+		{
+			return false;
+		}
+
+		const bool bIsMobileTarget = IsAndroidPlatform(Parameters.Platform)
+			|| IsMetalMobilePlatform(Parameters.Platform)
+			|| IsMetalMobileSM5Platform(Parameters.Platform)
+			|| IsMetalMobileSM6Platform(Parameters.Platform);
+
+		// Strip debug visualization output permutations in cooked mobile builds (desktop cooked Dev/Test untouched).
+		if (PermutationVector.Get<FVisualizeOutputDim>() && bIsMobileTarget && !EnumHasAllFlags(Parameters.Flags, EShaderPermutationFlags::HasEditorOnlyData))
+		{
+			return false;
+		}
+
+		// On mobile platforms (SM5/SM6/ES3.1), use the dynamic SMRT sample-count permutation (-1) to avoid 3x static sample-count shader duplication.
+		if (bIsMobileTarget && PermutationVector.Get<FSMRTStaticSampleCount>() != -1)
+		{
+			return false;
+		}
+
 		return DoesPlatformSupportVirtualShadowMaps(Parameters.Platform);
 	}
 
@@ -769,11 +792,23 @@ static bool RenderVirtualShadowMapProjectionCommon(
 	// If the requested samples per ray matches one of our static permutations, pick that one
 	// Otherwise use the dynamic samples per ray permutation (-1).
 	const int SamplesPerRay = (bDirectionalLight ? VirtualShadowMapArray.UniformParameters.SMRTSamplesPerRayDirectional : VirtualShadowMapArray.UniformParameters.SMRTSamplesPerRayLocal);
-	const int StaticSamplesPerRay = UE::ShaderPermutationUtils::DoesDimensionContainValue<FVirtualShadowMapProjectionCS::FSMRTStaticSampleCount>(SamplesPerRay) ? SamplesPerRay : -1;
+	const bool bIsMobileTarget = IsAndroidPlatform(View.GetShaderPlatform())
+		|| IsMetalMobilePlatform(View.GetShaderPlatform())
+		|| IsMetalMobileSM5Platform(View.GetShaderPlatform())
+		|| IsMetalMobileSM6Platform(View.GetShaderPlatform());
+	const int StaticSamplesPerRay = bIsMobileTarget
+		? -1
+		: (UE::ShaderPermutationUtils::DoesDimensionContainValue<FVirtualShadowMapProjectionCS::FSMRTStaticSampleCount>(SamplesPerRay) ? SamplesPerRay : -1);
 	const float ExtrapolateMaxSlope = (bDirectionalLight ? VirtualShadowMapArray.UniformParameters.SMRTExtrapolateMaxSlopeDirectional : VirtualShadowMapArray.UniformParameters.SMRTExtrapolateMaxSlopeLocal);
 	const bool bSMRTExtrapolateSlope = ExtrapolateMaxSlope > 0.0f;
 	// SMRT-only dims are collapsed for PCSS by RemapPermutation.
 	const bool bPCSSProjection = bDirectionalLight && IsVirtualShadowMapPCSSDirectionalEnabled();
+#if !WITH_EDITORONLY_DATA
+	if (bIsMobileTarget)
+	{
+		bDebugOutput = false;
+	}
+#endif
 
 	FVirtualShadowMapProjectionCS::FPermutationDomain PermutationVector;
 	PermutationVector.Set< FVirtualShadowMapProjectionCS::FDirectionalLightDim >( bDirectionalLight );

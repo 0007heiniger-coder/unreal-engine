@@ -1018,8 +1018,13 @@ class FDeferredLightPS : public FGlobalShader
 	{
 		FPermutationDomain PermutationVector(Parameters.PermutationId);
 
-		// Build FVisualizeCullingDim permutation only for a restricted number of case, as they don't impact the 'estimated cost' of lighting
+		// Strip FVisualizeCullingDim on cooked mobile platforms only (preserves desktop lightcomplexity diagnostic in cooked Dev/Test)
+		const bool bIsMobileTarget = IsAndroidPlatform(Parameters.Platform)
+			|| IsMetalMobilePlatform(Parameters.Platform)
+			|| IsMetalMobileSM5Platform(Parameters.Platform)
+			|| IsMetalMobileSM6Platform(Parameters.Platform);
 		if (PermutationVector.Get< FVisualizeCullingDim >() && (
+			(bIsMobileTarget && !EnumHasAllFlags(Parameters.Flags, EShaderPermutationFlags::HasEditorOnlyData)) ||
 			PermutationVector.Get< FSourceTextureDim >() ||
 			PermutationVector.Get< FIESProfileDim >() ||
 			PermutationVector.Get< FLightFunctionAtlasDim >() ||
@@ -1252,6 +1257,14 @@ class FDeferredLightPS : public FGlobalShader
 		if (Substrate::IsSubstrateEnabled() && FDataDrivenShaderPlatformInfo::GetSupportsDxc(Parameters.Platform))
 		{
 			OutEnvironment.CompilerFlags.Add(CFLAG_ForceDXC);
+		}
+
+		// Enable native fp16 math on mobile SM5 platforms with guaranteed 16-bit real types (desktop Mac/PC untouched;
+		// excluded on METAL_SM6_IOS because Apple A19 Pro / iOS 26.6 Metal 4 hits kIOGPUCommandBufferCallbackErrorHang in non-fp16-audited deferred/Lumen shaders)
+		if ((IsMetalMobileSM5Platform(Parameters.Platform) || IsAndroidPlatform(Parameters.Platform))
+			&& FDataDrivenShaderPlatformInfo::GetSupportsRealTypes(Parameters.Platform) == ERHIFeatureSupport::RuntimeGuaranteed)
+		{
+			OutEnvironment.CompilerFlags.Add(CFLAG_AllowRealTypes);
 		}
 	}
 
@@ -3359,11 +3372,17 @@ static void RenderLight(
 			PassParameters->SubstrateTileSpectialComplex = Substrate::SetTileParameters(GraphBuilder, View, ESubstrateTileType::EComplexSpecial);
 		}
 
+		const bool bVisualizeLightCulling =
+#if !WITH_EDITORONLY_DATA && (PLATFORM_IOS || PLATFORM_ANDROID)
+			false;
+#else
+			View.Family->EngineShowFlags.VisualizeLightCulling != 0;
+#endif
 		FDeferredLightPS::FPermutationDomain PermutationVector;
 		PermutationVector.Set< FDeferredLightPS::FTransmissionDim >(bTransmission);
 		PermutationVector.Set< FDeferredLightPS::FHairLighting>(0);
 		PermutationVector.Set< FDeferredLightPS::FLightingChannelsDim >(View.bUsesLightingChannels);
-		PermutationVector.Set< FDeferredLightPS::FVisualizeCullingDim >(View.Family->EngineShowFlags.VisualizeLightCulling);
+		PermutationVector.Set< FDeferredLightPS::FVisualizeCullingDim >(bVisualizeLightCulling);
 		PermutationVector.Set< FDeferredLightPS::FVirtualShadowMapMask >(bUseVirtualShadowMapMask);
 		PermutationVector.Set< Substrate::FSubstrateTileType >(0);
 		PermutationVector.Set< FDeferredLightPS::FHairComplexTransmittance >(bNeedComplexTransmittanceSupport);
@@ -3906,11 +3925,17 @@ static void InternalRenderSimpleLightsStandardDeferred(
 
 	const bool bNeedComplexTransmittanceSupport = (View.HairCardsMeshElements.Num() > 0 || IsHairComplexTransmittanceEnabled(View.GetShaderPlatform())) && FDeferredLightPS::SupportsHairComplexTransmittance(View.GetShaderPlatform());
 
+	const bool bVisualizeLightCulling =
+#if !WITH_EDITORONLY_DATA && (PLATFORM_IOS || PLATFORM_ANDROID)
+		false;
+#else
+		View.Family->EngineShowFlags.VisualizeLightCulling != 0;
+#endif
 	FDeferredLightPS::FPermutationDomain PermutationVector;
 	PermutationVector.Set< FDeferredLightPS::FSourceShapeDim >(ELightSourceShape::Capsule);
 	PermutationVector.Set< FDeferredLightPS::FIESProfileDim >(false);
 	PermutationVector.Set< FDeferredLightPS::FLightFunctionAtlasDim>(false);
-	PermutationVector.Set< FDeferredLightPS::FVisualizeCullingDim >(View.Family->EngineShowFlags.VisualizeLightCulling);
+	PermutationVector.Set< FDeferredLightPS::FVisualizeCullingDim >(bVisualizeLightCulling);
 	PermutationVector.Set< FDeferredLightPS::FLightingChannelsDim >(false);
 	PermutationVector.Set< FDeferredLightPS::FAnistropicMaterials >(false);
 	PermutationVector.Set< FDeferredLightPS::FTransmissionDim >(false);

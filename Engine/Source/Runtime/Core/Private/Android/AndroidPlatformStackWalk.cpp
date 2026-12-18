@@ -23,7 +23,13 @@
 #include "Misc/OutputDevice.h"
 #include "Logging/LogMacros.h"
 
-#define HAS_LIBUNWIND PLATFORM_ANDROID_ARM64
+#if PLATFORM_ANDROID_ARM64 && (UE_BUILD_SHIPPING || UE_BUILD_TEST) && defined(UE_ANDROID_NO_UNWIND_TABLES) && UE_ANDROID_NO_UNWIND_TABLES
+	#define UE_ANDROID_USE_FP_STACKWALK 1
+	#define HAS_LIBUNWIND 0
+#else
+	#define UE_ANDROID_USE_FP_STACKWALK 0
+	#define HAS_LIBUNWIND PLATFORM_ANDROID_ARM64
+#endif
 
 #if HAS_LIBUNWIND
 #define UNW_LOCAL_ONLY
@@ -91,6 +97,10 @@ bool FAndroidPlatformStackWalk::InitStackWalking()
 	sigaction(SIGSEGV, &OldSigAction, nullptr);
 	sigprocmask(SIG_SETMASK, &OldSignalSet, nullptr);
 
+	StackWalkingInitialized = true;
+#elif UE_ANDROID_USE_FP_STACKWALK
+	// Frame-pointer walking is used instead of libunwind/.eh_frame when UE_ANDROID_NO_UNWIND_TABLES=1 in Shipping/Test.
+	DisableStackBacktracing = false;
 	StackWalkingInitialized = true;
 #endif
 	return true;
@@ -273,8 +283,8 @@ uint32 FAndroidPlatformStackWalk::CaptureStackBackTrace(uint64* BackTrace, uint3
 	{
 		return DefaultUnwindBacktrace();
 	}
-#elif PLATFORM_ANDROID_ARM64 && defined(UE_ANDROID_NO_UNWIND_TABLES) && UE_ANDROID_NO_UNWIND_TABLES
-	// Shipping build compiled with -fno-unwind-tables: use ARM64 x29 frame-pointer walker instead of .eh_frame libunwind
+#elif UE_ANDROID_USE_FP_STACKWALK
+	// Shipping/Test build compiled with -fno-unwind-tables: use ARM64 x29 frame-pointer walker instead of .eh_frame libunwind
 	(void)Context;
 	return CaptureStackBackTraceViaFramePointerWalking(BackTrace, MaxDepth);
 #elif HAS_LIBUNWIND
@@ -311,11 +321,19 @@ uint32 FAndroidPlatformStackWalk::CaptureStackBackTraceViaFramePointerWalking(ui
 	else
 	{
 		pthread_attr_t ThreadAttr;
-		pthread_getattr_np(pthread_self(), &ThreadAttr);
+		if (pthread_getattr_np(pthread_self(), &ThreadAttr) != 0)
+		{
+			return 0;
+		}
 
-		void* StackBase;
-		size_t StackSize;
-		pthread_attr_getstack(&ThreadAttr, &StackBase, &StackSize);
+		void* StackBase = nullptr;
+		size_t StackSize = 0;
+		const int GetStackResult = pthread_attr_getstack(&ThreadAttr, &StackBase, &StackSize);
+		pthread_attr_destroy(&ThreadAttr);
+		if (GetStackResult != 0 || StackBase == nullptr || StackSize == 0)
+		{
+			return 0;
+		}
 
 		StackTopPtr = (uint64)StackBase + StackSize;
 
@@ -342,20 +360,43 @@ uint32 FAndroidPlatformStackWalk::CaptureStackBackTraceViaFramePointerWalking(ui
 		}
 	};
 
-	StackFrame* FrameEnd = (StackFrame*)StackTopPtr;
+	const UPTRINT FrameEndAddr = static_cast<UPTRINT>(StackTopPtr);
 	StackFrame* FrameStart = (StackFrame*)__builtin_frame_address(0);
+	const UPTRINT FrameStartAddr = reinterpret_cast<UPTRINT>(FrameStart);
+	if (FrameStart == nullptr || FrameEndAddr < sizeof(StackFrame) || FrameStartAddr > FrameEndAddr - sizeof(StackFrame))
+	{
+		return 0;
+	}
 
 	uint32 NumStackFrames = 0;
-
-	for (StackFrame* CurrentFrame = FrameStart;
-		NumStackFrames < MaxDepth &&
-		CurrentFrame->NextFrame > FrameStart &&
-		CurrentFrame->NextFrame <= FrameEnd &&
-		((UPTRINT)CurrentFrame->NextFrame & (sizeof(StackFrame) - 1)) == 0 && // stop at unaligned frame
-		CurrentFrame->GetReturnPtr() != 0; // stop if function ptr is 0
-		CurrentFrame = CurrentFrame->NextFrame, NumStackFrames++)
+	StackFrame* CurrentFrame = FrameStart;
+	while (NumStackFrames < MaxDepth)
 	{
-		BackTrace[NumStackFrames] = CurrentFrame->GetReturnPtr();
+		const UPTRINT CurrentAddr = reinterpret_cast<UPTRINT>(CurrentFrame);
+		if (CurrentAddr < FrameStartAddr
+			|| CurrentAddr > FrameEndAddr - sizeof(StackFrame)
+			|| (CurrentAddr & (sizeof(void*) - 1)) != 0)
+		{
+			break;
+		}
+
+		const UPTRINT ReturnPtr = CurrentFrame->GetReturnPtr();
+		if (ReturnPtr == 0)
+		{
+			break;
+		}
+
+		BackTrace[NumStackFrames++] = ReturnPtr;
+
+		StackFrame* NextFrame = CurrentFrame->NextFrame;
+		const UPTRINT NextAddr = reinterpret_cast<UPTRINT>(NextFrame);
+		if (NextAddr <= CurrentAddr
+			|| NextAddr > FrameEndAddr - sizeof(StackFrame)
+			|| (NextAddr & (sizeof(void*) - 1)) != 0)
+		{
+			break;
+		}
+		CurrentFrame = NextFrame;
 	}
 
 	return NumStackFrames;

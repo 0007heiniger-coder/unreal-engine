@@ -237,6 +237,15 @@ void MobileBasePassModifyCompilationEnvironment(const FMaterialShaderPermutation
 	// the forward pixel shader samples the light function atlas (r.Mobile.LightFunctionAtlas; the MobileLightFunctionAtlas buffer)
 	OutEnvironment.SetDefine(TEXT("MOBILE_FORWARD_LIGHT_FUNCTION_ATLAS"),
 		!bDeferredShadingEnabled && LightFunctionAtlas::MobileForwardUsesLightFunctionAtlas(Parameters.Platform) ? 1u : 0u);
+
+	// Allow mobile Forward ES3.1 (TonemapSubpass=1) to receive dynamic diffuse bounce GI from timesliced runtime reflection captures
+	// without switching to Mobile Deferred Shading (zero extra shader permutations since r.Mobile.DiffuseFromCapture is ECVF_ReadOnly).
+	static FShaderPlatformCachedIniValue<bool> MobileDiffuseFromCaptureIni(TEXT("r.Mobile.DiffuseFromCapture"));
+	static FShaderPlatformCachedIniValue<int32> ReflectionCaptureRuntimeIni(TEXT("r.ReflectionCapture.Runtime"));
+	const bool bMobileForwardDiffuseFromCapture = !bDeferredShadingEnabled
+		&& MobileDiffuseFromCaptureIni.Get(Parameters.Platform)
+		&& (ReflectionCaptureRuntimeIni.Get(Parameters.Platform) != 0);
+	OutEnvironment.SetDefine(TEXT("DIFFUSE_FROM_CAPTURE"), bMobileForwardDiffuseFromCapture ? 1u : 0u);
 }
 
 template<typename LightMapPolicyType>

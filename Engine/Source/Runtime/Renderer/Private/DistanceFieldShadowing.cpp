@@ -42,6 +42,19 @@ FAutoConsoleVariableRef CVarDistanceFieldShadowing(
 	ECVF_Scalability | ECVF_RenderThreadSafe
 	);
 
+static TAutoConsoleVariable<int32> CVarDistanceFieldShadowingAllowCompile(
+	TEXT("r.DistanceFieldShadowing.AllowCompile"),
+	1,
+	TEXT("Whether to compile DistanceFieldShadowing shaders (separate from mesh distance fields used by Software Lumen). Set to 0 in mobile project INI when using VSM/CSM."),
+	ECVF_ReadOnly | ECVF_RenderThreadSafe
+	);
+
+static bool AllowDistanceFieldShadowingCompile(EShaderPlatform ShaderPlatform)
+{
+	static FShaderPlatformCachedIniValue<int32> AllowDFShadowCompileIni(TEXT("r.DistanceFieldShadowing.AllowCompile"));
+	return AllowDFShadowCompileIni.Get(ShaderPlatform) != 0;
+}
+
 int32 GDFShadowQuality = 3;
 FAutoConsoleVariableRef CVarDFShadowQuality(
 	TEXT("r.DFShadowQuality"),
@@ -350,6 +363,18 @@ class FDistanceFieldShadowingCS : public FGlobalShader
 			return false;
 		}
 
+		// r.DistanceFields.OffsetDataStructure is ECVF_ReadOnly; skip impossible offset structures per target platform (3x perm cut).
+		static FShaderPlatformCachedIniValue<int32> OffsetDataStructureIni(TEXT("r.DistanceFields.OffsetDataStructure"));
+		if (PermutationVector.Get<FOffsetDataStructure>() != OffsetDataStructureIni.Get(Parameters.Platform))
+		{
+			return false;
+		}
+
+		if (!AllowDistanceFieldShadowingCompile(Parameters.Platform))
+		{
+			return false;
+		}
+
 		return ShouldCompileDistanceFieldShaders(Parameters.Platform);
 	}
 
@@ -416,7 +441,7 @@ class FDistanceFieldShadowingUpsamplePS : public FGlobalShader
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
-		return ShouldCompileDistanceFieldShaders(Parameters.Platform);
+		return AllowDistanceFieldShadowingCompile(Parameters.Platform) && ShouldCompileDistanceFieldShaders(Parameters.Platform);
 	}
 
 	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
@@ -752,6 +777,7 @@ bool SupportsDistanceFieldShadows(ERHIFeatureLevel::Type FeatureLevel, EShaderPl
 {
 	return GDistanceFieldShadowing 
 		&& GetDFShadowQuality() > 0
+		&& AllowDistanceFieldShadowingCompile(ShaderPlatform)
 		&& ShouldCompileDistanceFieldShaders(ShaderPlatform);
 }
 
@@ -760,6 +786,7 @@ bool SupportsHeightFieldShadows(ERHIFeatureLevel::Type FeatureLevel, EShaderPlat
 	return GHeightFieldShadowing
 		&& GetHFShadowQuality() > 0
 		&& FeatureLevel >= ERHIFeatureLevel::SM5
+		&& AllowDistanceFieldShadowingCompile(ShaderPlatform)
 		&& ShouldCompileDistanceFieldShaders(ShaderPlatform);
 }
 

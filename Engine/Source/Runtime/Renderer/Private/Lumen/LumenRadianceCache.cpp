@@ -89,6 +89,13 @@ static TAutoConsoleVariable<int32> CVarLumenRadianceCacheForceUniformTraceTileLe
 	ECVF_Scalability | ECVF_RenderThreadSafe
 );
 
+static TAutoConsoleVariable<int32> CVarLumenRadianceCacheTraceInterval(
+	TEXT("r.Lumen.RadianceCache.TraceInterval"),
+	1,
+	TEXT("Trace Lumen Radiance Cache probes every N frames once warmed up (default 1 = every frame; 2 = alternating frames on mobile for zero-flicker amortization)."),
+	ECVF_Scalability | ECVF_RenderThreadSafe
+);
+
 float GLumenRadianceCacheSupersampleTileBRDFThreshold = .1f;
 FAutoConsoleVariableRef CVarLumenRadianceCacheSupersampleTileBRDFThreshold(
 	TEXT("r.Lumen.RadianceCache.SupersampleTileBRDFThreshold"),
@@ -1829,6 +1836,34 @@ void UpdateRadianceCaches(
 				&& RadianceCacheState.RadianceProbeIndirectionTexture->GetDesc().GetSize() == RadianceProbeIndirectionTextureSize
 				&& !bResizedHistoryState
 				&& !bPropagateGlobalLightingChange;
+
+			const int32 TraceInterval = FMath::Max(CVarLumenRadianceCacheTraceInterval.GetValueOnRenderThread(), 1);
+			if (!SetupOutputs.bPersistentCache)
+			{
+				RadianceCacheState.PersistentWarmupFrames = 0;
+				RadianceCacheState.TraceSkipCounter = 1;
+			}
+			else if (TraceInterval > 1)
+			{
+				if (RadianceCacheState.PersistentWarmupFrames < 8u)
+				{
+					++RadianceCacheState.PersistentWarmupFrames;
+					RadianceCacheState.TraceSkipCounter = 1;
+				}
+				else if (RadianceCacheState.TraceSkipCounter + 1u < static_cast<uint32>(TraceInterval))
+				{
+					++RadianceCacheState.TraceSkipCounter;
+					RadianceCacheParameters.RadianceCacheInputs.NumProbesToTraceBudget = 0;
+				}
+				else
+				{
+					RadianceCacheState.TraceSkipCounter = 0;
+				}
+			}
+			else
+			{
+				RadianceCacheState.TraceSkipCounter = 1;
+			}
 		}
 
 		const bool bLumenSceneLightingAsync = LumenSceneLighting::UseAsyncCompute(ViewFamily);

@@ -2,6 +2,8 @@
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
 #include "NaniteCullRaster.h"
+
+extern RENDERCORE_API bool NaniteTessellationSupported(EShaderPlatform Platform);
 #include "CoreMinimal.h"
 #include "DataDrivenShaderPlatformInfo.h"
 #include "NaniteVisualizationData.h"
@@ -1135,7 +1137,7 @@ class FInitVisiblePatchesArgsCS : public FNaniteGlobalShader
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
-		return FNaniteGlobalShader::ShouldCompilePermutation(Parameters);
+		return NaniteTessellationSupported(Parameters.Platform) && FNaniteGlobalShader::ShouldCompilePermutation(Parameters);
 	}
 
 	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
@@ -1209,6 +1211,11 @@ class FRasterBinBuild_CS : public FNaniteGlobalShader
 
 		// VSM is always multi-view
 		if (PermutationVector.Get<FVirtualTextureTargetDim>() && !PermutationVector.Get<FMultiViewDim>())
+		{
+			return false;
+		}
+
+		if (PermutationVector.Get<FPatches>() && !NaniteTessellationSupported(Parameters.Platform))
 		{
 			return false;
 		}
@@ -1313,6 +1320,11 @@ class FInitPatchSplitArgs_CS : public FNaniteGlobalShader
 		SHADER_PARAMETER_RDG_BUFFER_UAV( RWBuffer< uint >, OutPatchSplitArgs1 )
 	END_SHADER_PARAMETER_STRUCT()
 
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+	{
+		return NaniteTessellationSupported(Parameters.Platform) && FNaniteGlobalShader::ShouldCompilePermutation(Parameters);
+	}
+
 	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
 	{
 		FNaniteGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
@@ -1375,7 +1387,21 @@ class FPatchSplitCS : public FNaniteGlobalShader
 
 	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
 	{
+		if (!NaniteTessellationSupported(Parameters.Platform))
+		{
+			return false;
+		}
+
 		FPermutationDomain PermutationVector(Parameters.PermutationId);
+
+		const bool bIsMobileTarget = IsAndroidPlatform(Parameters.Platform)
+			|| IsMetalMobilePlatform(Parameters.Platform)
+			|| IsMetalMobileSM5Platform(Parameters.Platform)
+			|| IsMetalMobileSM6Platform(Parameters.Platform);
+		if (PermutationVector.Get<FWriteStatsDim>() && bIsMobileTarget && !EnumHasAllFlags(Parameters.Flags, EShaderPermutationFlags::HasEditorOnlyData))
+		{
+			return false;
+		}
 
 		if (PermutationVector.Get<FVirtualTextureTargetDim>() && !PermutationVector.Get<FMultiViewDim>())
 		{
@@ -1616,6 +1642,11 @@ class FMicropolyRasterizeCS : public FNaniteMaterialShader
 
 		if (PermutationVector.Get<FTessellationDim>())
 		{
+			if (!NaniteTessellationSupported(Parameters.Platform))
+			{
+				return false;
+			}
+
 			if (!PermutationVector.Get<FVertexProgrammableDim>())
 			{
 				// Tessellation implies vertex programmable (see FNaniteMaterialShader::IsVertexProgrammable)
@@ -6665,7 +6696,13 @@ void FRenderer::AddPass_PatchSplit(
 		Parameters.RWVisiblePatchesArgs		= GraphBuilder.CreateUAV( VisiblePatchesArgs );
 		Parameters.VisiblePatchesSize		= VisiblePatches->GetSize() / 16;
 
-		Parameters.OutStatsBuffer			= GNaniteShowStats != 0u ? StatsBufferSkipBarrierUAV : nullptr;
+		const bool bWritePatchSplitStats =
+#if !WITH_EDITORONLY_DATA && (PLATFORM_IOS || PLATFORM_ANDROID)
+			false;
+#else
+			GNaniteShowStats != 0u;
+#endif
+		Parameters.OutStatsBuffer			= bWritePatchSplitStats ? StatsBufferSkipBarrierUAV : nullptr;
 
 		if (VirtualShadowMapArray)
 		{
@@ -6678,7 +6715,7 @@ void FRenderer::AddPass_PatchSplit(
 		PermutationVector.Set< FPatchSplitCS::FVirtualTextureTargetDim >( IsUsingVirtualShadowMap() );
 		PermutationVector.Set< FPatchSplitCS::FSplineDeformDim >( NaniteSplineMeshesSupported() );
 		PermutationVector.Set< FPatchSplitCS::FSkinningDim >( NaniteSkinnedMeshesSupported() );
-		PermutationVector.Set< FPatchSplitCS::FWriteStatsDim >( GNaniteShowStats != 0u );
+		PermutationVector.Set< FPatchSplitCS::FWriteStatsDim >( bWritePatchSplitStats );
 
 		auto ComputeShader = SharedContext.ShaderMap->GetShader< FPatchSplitCS >( PermutationVector );
 		

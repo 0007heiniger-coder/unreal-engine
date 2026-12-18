@@ -333,5 +333,27 @@ struct FPersistentGlobalDistanceFieldData : public FRefCountedObject
 	TRefCountPtr<IPooledRenderTarget> PageTableLayerTextures[GDF_Num];
 	TRefCountPtr<IPooledRenderTarget> MipTexture;
 
+	uint32 UnusedFrameCount = 0;
+
+	void SafeReleaseResources()
+	{
+		PageFreeListAllocatorBuffer.SafeRelease();
+		PageFreeListBuffer.SafeRelease();
+		PageAtlasTexture.SafeRelease();
+		CoverageAtlasTexture.SafeRelease();
+		PageObjectGridBuffer.SafeRelease();
+		PageTableCombinedTexture.SafeRelease();
+		for (int32 CacheType = 0; CacheType < GDF_Num; ++CacheType)
+		{
+			PageTableLayerTextures[CacheType].SafeRelease();
+		}
+		MipTexture.SafeRelease();
+		UpdateFrame = 0;
+		bFirstFrame = true;
+		bInitializedOrigins = false;
+		bPendingReset = true;
+		UnusedFrameCount = 0;
+	}
+
 	uint64 GetGPUSizeBytes(bool bLogSizes) const;
 };

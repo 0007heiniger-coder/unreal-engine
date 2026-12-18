@@ -368,10 +368,18 @@ FMetalDynamicRHI::FMetalDynamicRHI(ERHIFeatureLevel::Type RequestedFeatureLevel)
 		ValidateTargetedRHIFeatureLevelExists(SM5Platform);
 		GMaxRHIShaderPlatform = SM5Platform;
 		GMaxRHIFeatureLevel   = ERHIFeatureLevel::SM5;
+		if (bSupportsBindless)
+		{
+			GRHIGlobals.SupportsNative16BitOps = true;
+		}
 	}
 	else if (bProjectSupportsMetal
 		&& (UE::RHICore::GetBindlessConfigurationOnStartup(ES31Platform) == ERHIBindlessConfiguration::Disabled || bSupportsBindless))
 	{
+		if (SM5Platform != SP_NumPlatforms && bProjectSupportsMetalMobileSM5 && bRequestedSM5 && !bForceES3_1 && bSupportsApple7SM5 && !bSupportsBindless)
+		{
+			UE_LOGF(LogMetal, Display, "Bindless METAL_SM5_IOS requires iOS 18.0+ with MetalShaderConverter; falling back to METAL_ES3_1_IOS.");
+		}
 		ValidateTargetedRHIFeatureLevelExists(ES31Platform);
 		GMaxRHIShaderPlatform = ES31Platform;
 		GMaxRHIFeatureLevel   = ERHIFeatureLevel::ES3_1;
@@ -515,7 +523,7 @@ FMetalDynamicRHI::FMetalDynamicRHI(ERHIFeatureLevel::Type RequestedFeatureLevel)
 	
 	if (GRHIGlobals.bSupportsBindless)
 	{
-		GRHISupportsWaveOperations = true;	
+		GRHISupportsWaveOperations = true;
 		Device->ForceHeapSupport();
 	}
 	
@@ -529,15 +537,6 @@ FMetalDynamicRHI::FMetalDynamicRHI(ERHIFeatureLevel::Type RequestedFeatureLevel)
 		GRHIPersistentThreadGroupCount = 1024;
 	
 		bSupportsPointLights = true;
-	}
-	else
-	{
-		IConsoleVariable* LumenLightingFormatCVar = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Lumen.LightingDataFormat"));
-		if (LumenLightingFormatCVar != nullptr)
-		{
-			// If we are not running on an SM6 compatible device we need to use an RGBA16 format for Lumen
-			LumenLightingFormatCVar->Set(1);
-		}
 	}
 	
 	GRHISupportsDynamicResolution = true;
@@ -1066,6 +1065,17 @@ FMetalDynamicRHI::FMetalDynamicRHI(ERHIFeatureLevel::Type RequestedFeatureLevel)
 		EnumRemoveFlags(GPixelFormats[PF_FloatRGB].Capabilities, EPixelFormatCapabilities::UAV);
 		EnumRemoveFlags(GPixelFormats[PF_FloatR11G11B10].Capabilities, EPixelFormatCapabilities::UAV);
 		EnumRemoveFlags(GPixelFormats[PF_R9G9B9EXP5].Capabilities, EPixelFormatCapabilities::UAV);
+	}
+
+	if (!bSupportsSM6 && !UE::PixelFormat::HasCapabilities(PF_FloatR11G11B10, EPixelFormatCapabilities::UAV))
+	{
+		IConsoleVariable* LumenLightingFormatCVar = IConsoleManager::Get().FindConsoleVariable(TEXT("r.Lumen.LightingDataFormat"));
+		if (LumenLightingFormatCVar != nullptr)
+		{
+			// Only force 64-bit PF_FloatRGBA Lumen lighting when write-only PF_FloatR11G11B10 UAVs are unsupported
+			// (IndirectLightingAtlas already promotes itself to PF_FloatRGBA independently when TypedUAVLoad is missing).
+			LumenLightingFormatCVar->Set(1);
+		}
 	}
 
 	auto AddTypedUAVSupport = [](EPixelFormat InPixelFormat)

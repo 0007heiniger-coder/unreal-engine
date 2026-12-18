@@ -260,9 +260,29 @@ namespace Lumen
 	}
 }
 
+static TAutoConsoleVariable<int32> CVarLumenSceneGlobalDFMaxResolutionMobile(
+	TEXT("r.LumenScene.GlobalSDF.MaxResolutionMobile"),
+	-1,
+	TEXT("Optional tight-RAM mobile safety cap on Lumen GlobalSDF clipmap resolution (desktop and >6GB phones uncapped). -1 = auto (<=6GB: 128, >6GB: uncapped), 0 = uncapped, >0 = explicit cap."),
+	ECVF_RenderThreadSafe
+);
+
 int32 Lumen::GetGlobalDFResolution()
 {
-	return GLumenSceneGlobalDFResolution;
+	int32 Res = GLumenSceneGlobalDFResolution;
+#if PLATFORM_IOS || PLATFORM_ANDROID
+	int32 MaxMobileRes = CVarLumenSceneGlobalDFMaxResolutionMobile.GetValueOnAnyThread();
+	if (MaxMobileRes < 0)
+	{
+		const uint64 TotalPhysicalGB = FPlatformMemory::GetConstants().TotalPhysicalGB;
+		MaxMobileRes = (TotalPhysicalGB > 0 && TotalPhysicalGB <= 6) ? 128 : 0;
+	}
+	if (MaxMobileRes > 0)
+	{
+		Res = FMath::Min(Res, MaxMobileRes);
+	}
+#endif
+	return Res;
 }
 
 float Lumen::GetGlobalDFClipmapExtent(int32 ClipmapIndex)
@@ -359,9 +379,30 @@ public:
 	}
 };
 
+static TAutoConsoleVariable<int32> CVarLumenSceneSurfaceCacheMaxAtlasSizeMobile(
+	TEXT("r.LumenScene.SurfaceCache.MaxAtlasSizeMobile"),
+	-1,
+	TEXT("Optional tight-RAM mobile safety cap on Lumen Surface Cache physical atlas size (desktop and >6GB phones uncapped).\n")
+	TEXT("-1 = auto cap on iOS/Android by physical RAM (2048 on <= 6 GB devices to avoid Jetsam/OOM; uncapped on > 6 GB and desktop), 0 = uncapped, >0 = explicit cap."),
+	ECVF_Scalability | ECVF_RenderThreadSafe
+);
+
 static FIntPoint GetDesiredPhysicalAtlasSizeInPages(float SurfaceCacheResolution)
 {
-	int32 AtlasSizeInPages = FMath::DivideAndRoundUp<uint32>(CVarLumenSceneSurfaceCacheAtlasSize.GetValueOnRenderThread(), Lumen::PhysicalPageSize);
+	int32 RequestedAtlasSize = CVarLumenSceneSurfaceCacheAtlasSize.GetValueOnRenderThread();
+#if PLATFORM_IOS || PLATFORM_ANDROID
+	int32 MobileMaxAtlasSize = CVarLumenSceneSurfaceCacheMaxAtlasSizeMobile.GetValueOnRenderThread();
+	if (MobileMaxAtlasSize < 0)
+	{
+		const uint32 TotalPhysicalGB = FPlatformMemory::GetConstants().TotalPhysicalGB;
+		MobileMaxAtlasSize = (TotalPhysicalGB > 0 && TotalPhysicalGB <= 6) ? 2048 : 0;
+	}
+	if (MobileMaxAtlasSize > 0)
+	{
+		RequestedAtlasSize = FMath::Min(RequestedAtlasSize, MobileMaxAtlasSize);
+	}
+#endif
+	int32 AtlasSizeInPages = FMath::DivideAndRoundUp<uint32>(RequestedAtlasSize, Lumen::PhysicalPageSize);
 	AtlasSizeInPages = AtlasSizeInPages * SurfaceCacheResolution;
 	AtlasSizeInPages = FMath::Clamp(AtlasSizeInPages, 1, 64);
 	return FIntPoint(AtlasSizeInPages, AtlasSizeInPages);
@@ -1564,6 +1605,9 @@ void FLumenSceneData::ReleaseAtlas()
 	RemoveAllMeshCards();
 
 	PhysicalAtlasSize = 0;
+	bFinalLightingAtlasContentsValid = false;
+	SurfaceCacheLightingSkipCounter = 0;
+	SurfaceCacheWarmupFrames = 0;
 
 	AlbedoAtlas.SafeRelease();
 	NormalAtlas.SafeRelease();
@@ -1649,6 +1693,9 @@ bool FLumenSceneData::UpdateAtlasSize()
 		PhysicalAtlasCompression = NewCompression;
 		CurrentLightingDataFormat = Lumen::GetLightingDataFormat();
 		CurrentCachedLightingPreExposure = Lumen::GetCachedLightingPreExposure();
+		bFinalLightingAtlasContentsValid = false;
+		SurfaceCacheLightingSkipCounter = 0;
+		SurfaceCacheWarmupFrames = 0;
 
 		return true;
 	}

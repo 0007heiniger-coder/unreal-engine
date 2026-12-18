@@ -101,6 +101,7 @@ class FLumenSceneDebugHardwareRayTracing : public FLumenHardwareRayTracingShader
 		}
 
 		return DoesPlatformSupportLumenGI(Parameters.Platform)
+			&& LumenHardwareRayTracing::ShouldCompileLumenHardwareRayTracingShaders(Parameters.Platform)
 			&& FLumenHardwareRayTracingShaderBase::ShouldCompilePermutation(Parameters, ShaderDispatchType);
 	}
 
@@ -170,6 +171,7 @@ class FLumenDirectLightingHardwareRayTracing : public FLumenHardwareRayTracingSh
 		}
 
 		return DoesPlatformSupportLumenGI(Parameters.Platform)
+			&& LumenHardwareRayTracing::ShouldCompileLumenHardwareRayTracingShaders(Parameters.Platform)
 			&& FLumenHardwareRayTracingShaderBase::ShouldCompilePermutation(Parameters, ShaderDispatchType);
 	}
 

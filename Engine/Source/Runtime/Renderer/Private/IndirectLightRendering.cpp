@@ -504,6 +504,11 @@ class FReflectionEnvironmentSkyLightingPS : public FGlobalShader
 		{
 			OutEnvironment.CompilerFlags.Add(CFLAG_ForceDXC);
 		}
+		if ((IsMetalMobileSM5Platform(Parameters.Platform) || IsAndroidPlatform(Parameters.Platform))
+			&& FDataDrivenShaderPlatformInfo::GetSupportsRealTypes(Parameters.Platform) == ERHIFeatureSupport::RuntimeGuaranteed)
+		{
+			OutEnvironment.CompilerFlags.Add(CFLAG_AllowRealTypes);
+		}
 	}
 
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
@@ -1208,9 +1213,33 @@ void FDeferredShadingSceneRenderer::RenderDiffuseIndirectAndAmbientOcclusion(
 			{
 				View.ViewState->Lumen.SafeRelease();
 			}
-			else if (!LumenWorldCache::IsEnabled(ViewFamily))
+			else
 			{
-				View.ViewState->Lumen.WorldCache.SafeRelease();
+				if (!LumenWorldCache::IsEnabled(ViewFamily))
+				{
+					View.ViewState->Lumen.WorldCache.SafeRelease();
+				}
+				if (!View.bStatePrevViewInfoIsReadOnly)
+				{
+					if (ViewPipelineState.ReflectionsMethod != EReflectionsMethod::Lumen)
+					{
+						View.ViewState->Lumen.ReflectionState.SafeRelease();
+						if (!RayTracedTranslucency::IsEnabled(View))
+						{
+							View.ViewState->Lumen.TranslucentReflectionState.SafeRelease();
+						}
+						View.ViewState->Lumen.WaterReflectionState.SafeRelease();
+					}
+					if (ViewPipelineState.DiffuseIndirectMethod != EDiffuseIndirectMethod::Lumen)
+					{
+						View.ViewState->Lumen.ScreenProbeGatherState.SafeRelease();
+						View.ViewState->Lumen.ReSTIRGatherState.SafeRelease();
+						if (!(ViewPipelineState.ReflectionsMethod == EReflectionsMethod::Lumen && LumenReflections::UseRadianceCache()))
+						{
+							View.ViewState->Lumen.RadianceCacheState.ReleaseTextures();
+						}
+					}
+				}
 			}
 
 			if (!LumenPT::IsEnabledForIndirectLighting(ViewFamily))

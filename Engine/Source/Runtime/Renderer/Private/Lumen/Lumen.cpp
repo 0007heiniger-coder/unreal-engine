@@ -122,7 +122,7 @@ EPixelFormat Lumen::GetLightingDataFormat()
 	}
 	else
 	{
-		return PF_FloatR11G11B10;
+		return UE::PixelFormat::HasCapabilities(PF_FloatR11G11B10, EPixelFormatCapabilities::UAV) ? PF_FloatR11G11B10 : PF_FloatRGBA;
 	}
 }
 

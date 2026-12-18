@@ -5,6 +5,7 @@
 #include "DataDrivenShaderPlatformInfo.h"
 #include "DeviceProfiles/DeviceProfile.h"
 #include "DeviceProfiles/DeviceProfileManager.h"
+#include "DynamicResolutionState.h"
 #include "Engine/Canvas.h"
 #include "Engine/Engine.h"
 #include "Engine/Font.h"
@@ -18,7 +19,9 @@
 #include "RHI.h"
 #include "RHIGlobals.h"
 #include "RHIStrings.h"
+#include "RenderTargetPool.h"
 #include "RenderUtils.h"
+#include "RenderingThread.h"
 #include "SceneManagement.h"
 
 #include <cstdio>
@@ -86,7 +89,9 @@ void AMobileParityBenchHUD::InitTierLadder()
 
 	const EShaderPlatform SP = GMaxRHIShaderPlatform;
 	const bool bSupportsLumen = DoesPlatformSupportLumenGI(SP);
-	const bool bSupportsNanite = FDataDrivenShaderPlatformInfo::GetSupportsNanite(SP) && NaniteAtomicsSupported(SP);
+	// Respect device-profile r.Nanite=0 safety overrides (e.g. Mali-G78 / Xclipse driver workarounds) captured before ApplyTier(0).
+	const bool bProfileAllowsNanite = (ReadCVarInt(TEXT("r.Nanite"), 1) != 0);
+	const bool bSupportsNanite = FDataDrivenShaderPlatformInfo::GetSupportsNanite(SP) && NaniteAtomicsSupported(SP) && bProfileAllowsNanite;
 	const bool bSupportsMegaLights = ShouldCompileMegaLightsShaders(SP);
 	const bool bSupportsInlineRT = GRHISupportsInlineRayTracing && GRHISupportsRayTracing;
 
@@ -134,6 +139,16 @@ void AMobileParityBenchHUD::InitTierLadder()
 				if (bSupportsNanite)
 				{
 					TierLadder.Add(MakeMLTier(TEXT("ML6_MegaLights_Lumen_Nanite_SP75"), 1, 2, 0, 1, 1, 75));
+				}
+				{
+					FMobileTierSpec T = MakeMLTier(
+						bSupportsNanite ? TEXT("ML7_MegaLights_DRS30_AllOn") : TEXT("ML7_MegaLights_DRS30_LumenAllOn"),
+						1, 2, 1, 1, bSupportsNanite ? 1 : 0, 75);
+					T.DynamicResMode = 2;
+					T.DynamicResBudgetMs = 33.3f;
+					T.DynamicResMinSP = 55.0f;
+					T.DynamicResMaxSP = 90.0f;
+					TierLadder.Add(T);
 				}
 			}
 		}
@@ -285,6 +300,39 @@ void AMobileParityBenchHUD::InitTierLadder()
 	AddTier(MakeLumenLow(TEXT("T5_Nanite_LumenLow_SP75"), 75, 1));
 	AddTier(MakeLumenMed(TEXT("T6_Nanite_LumenMed_SP75"), 75, 1, 1, 1));
 
+	// T8: Round 5 30 FPS Locked Everything-ON with GPU-timed Dynamic Resolution Scaling
+	// Placed before T7_FullEpic_SP100 so tight-RAM 4 GB phones always measure T8 before the final Desktop-Epic stress tier.
+	{
+		FMobileTierSpec T;
+		T.Name = bSupportsNanite ? TEXT("T8_DRS30_AllOn") : TEXT("T8_DRS30_LumenAllOn");
+		T.bRequiresLumen = true;
+		T.Nanite = bSupportsNanite ? 1 : 0;
+		T.GIQuality = 1;
+		T.ReflQuality = 1;
+		T.DGIMethod = 1;
+		T.ReflMethod = 1;
+		T.LumenDiffAllow = 1;
+		T.LumenReflAllow = 1;
+		T.FinalGatherMethod = 0;
+		T.SurfaceAtlasSize = 2048;
+		T.GlobalSDFRes = 252;
+		T.IFGGridRes = 64;
+		T.IFGProbeRes = 16;
+		T.IFGOccProbeRes = 16;
+		T.IFGAtlasProbes = 128;
+		T.IFGBudget = 100;
+		T.ShortRangeAO = 0;
+		T.VSM = 1;
+		T.TSRHistorySP = 100;
+		T.ScreenPct = 75;
+		T.SSRQuality = 0;
+		T.DynamicResMode = 2;
+		T.DynamicResBudgetMs = 33.3f;
+		T.DynamicResMinSP = 55.0f;
+		T.DynamicResMaxSP = 90.0f;
+		AddTier(T);
+	}
+
 	// T7: Full Epic Round-1 Reference (Nanite if supported + Lumen GI@3 + Refl + VSM + TSR 200%)
 	{
 		FMobileTierSpec T;
@@ -350,6 +398,22 @@ void AMobileParityBenchHUD::ApplyTier(int32 TierIndex)
 	SetCVarInt(TEXT("r.SSR.Quality"), T.SSRQuality);
 	SetCVarInt(TEXT("r.DistanceFieldAO"), T.DFAO);
 	SetCVarInt(TEXT("r.DistanceFieldShadowing"), T.DFShadow);
+	SetCVarInt(TEXT("r.DynamicRes.OperationMode"), T.DynamicResMode);
+	if (T.DynamicResMode != 0)
+	{
+		if (IConsoleVariable* BudgetCVar = IConsoleManager::Get().FindConsoleVariable(TEXT("r.DynamicRes.FrameTimeBudget")))
+		{
+			BudgetCVar->Set(T.DynamicResBudgetMs, ECVF_SetByConsole);
+		}
+		if (IConsoleVariable* MinSPCVar = IConsoleManager::Get().FindConsoleVariable(TEXT("r.DynamicRes.MinScreenPercentage")))
+		{
+			MinSPCVar->Set(T.DynamicResMinSP, ECVF_SetByConsole);
+		}
+		if (IConsoleVariable* MaxSPCVar = IConsoleManager::Get().FindConsoleVariable(TEXT("r.DynamicRes.MaxScreenPercentage")))
+		{
+			MaxSPCVar->Set(T.DynamicResMaxSP, ECVF_SetByConsole);
+		}
+	}
 	if (bMegaLightsBench)
 	{
 		SetCVarInt(TEXT("r.MegaLights.Allowed"), T.MegaLightsAllowed);
@@ -377,13 +441,18 @@ void AMobileParityBenchHUD::ApplyTier(int32 TierIndex)
 	TierSumMs = 0.0;
 	TierSumGpuMs = 0.0;
 	TierGpuSamples = 0;
+	TierSumDrsSP = 0.0;
+	TierMinDrsSP = 999.0f;
+	TierMaxDrsSP = 0.0f;
+	TierDrsSamples = 0;
+	TierFrameMsSamples.Reset();
 	TierMinMs = 999.0f;
 	TierMaxMs = 0.0f;
 	TierPeakMB = 0.0;
 
 	EmitParityLog(TEXT("UE_MOBILE_TIER_START"), FString::Printf(
-		TEXT("UE_MOBILE_TIER_START: Index=%d/%d Tier=%s Nanite=%d GI=%d Refl=%d VSM=%d MegaLights=%d MLSPP=%d SP=%d Build=%s"),
-		TierIndex + 1, TierLadder.Num(), *T.Name, T.Nanite, T.LumenDiffAllow, T.LumenReflAllow, T.VSM, T.MegaLightsAllowed, T.MegaLightsSamples, T.ScreenPct, GetBuildConfigTag()));
+		TEXT("UE_MOBILE_TIER_START: Index=%d/%d Tier=%s Nanite=%d GI=%d Refl=%d VSM=%d MegaLights=%d MLSPP=%d SP=%d DRS=%d Build=%s"),
+		TierIndex + 1, TierLadder.Num(), *T.Name, T.Nanite, T.LumenDiffAllow, T.LumenReflAllow, T.VSM, T.MegaLightsAllowed, T.MegaLightsSamples, T.ScreenPct, T.DynamicResMode, GetBuildConfigTag()));
 }
 
 void AMobileParityBenchHUD::UpdateAutoCycle(double Now, float FrameMs, float GpuMs, double UsedMB, double PeakUsedMB, int32 ResX, int32 ResY, bool bNaniteActive, bool bLumenGI)
@@ -409,6 +478,11 @@ void AMobileParityBenchHUD::UpdateAutoCycle(double Now, float FrameMs, float Gpu
 			TierSumMs = 0.0;
 			TierSumGpuMs = 0.0;
 			TierGpuSamples = 0;
+			TierSumDrsSP = 0.0;
+			TierMinDrsSP = 999.0f;
+			TierMaxDrsSP = 0.0f;
+			TierDrsSamples = 0;
+			TierFrameMsSamples.Reset();
 			TierMinMs = 999.0f;
 			TierMaxMs = 0.0f;
 			TierPeakMB = UsedMB;
@@ -418,10 +492,27 @@ void AMobileParityBenchHUD::UpdateAutoCycle(double Now, float FrameMs, float Gpu
 
 	++TierMeasureFrames;
 	TierSumMs += static_cast<double>(FrameMs);
+	TierFrameMsSamples.Add(FrameMs);
 	if (GpuMs > 0.01f)
 	{
 		TierSumGpuMs += static_cast<double>(GpuMs);
 		++TierGpuSamples;
+	}
+	if (GEngine)
+	{
+		FDynamicResolutionStateInfos DrsInfos;
+		GEngine->GetDynamicResolutionCurrentStateInfos(DrsInfos);
+		if (DrsInfos.Status == EDynamicResolutionStatus::Enabled || DrsInfos.Status == EDynamicResolutionStatus::DebugForceEnabled)
+		{
+			const float DrsSP = DrsInfos.ResolutionFractionApproximations[GDynamicPrimaryResolutionFraction] * 100.0f;
+			if (DrsSP > 1.0f)
+			{
+				TierSumDrsSP += static_cast<double>(DrsSP);
+				TierMinDrsSP = FMath::Min(TierMinDrsSP, DrsSP);
+				TierMaxDrsSP = FMath::Max(TierMaxDrsSP, DrsSP);
+				++TierDrsSamples;
+			}
+		}
 	}
 	TierMinMs = FMath::Min(TierMinMs, FrameMs);
 	TierMaxMs = FMath::Max(TierMaxMs, FrameMs);
@@ -437,6 +528,19 @@ void AMobileParityBenchHUD::UpdateAutoCycle(double Now, float FrameMs, float Gpu
 	const float AvgMs = static_cast<float>((ElapsedMeasure * 1000.0) / FMath::Max(1, TierMeasureFrames));
 	const float AvgFPS = 1000.0f / FMath::Max(0.01f, AvgMs);
 	const float AvgGpuMs = (TierGpuSamples > 0) ? static_cast<float>(TierSumGpuMs / TierGpuSamples) : 0.0f;
+	float P95Ms = TierMaxMs;
+	float P99Ms = TierMaxMs;
+	if (TierFrameMsSamples.Num() > 0)
+	{
+		TierFrameMsSamples.Sort();
+		const int32 LastIdx = TierFrameMsSamples.Num() - 1;
+		P95Ms = TierFrameMsSamples[FMath::Clamp(FMath::FloorToInt(LastIdx * 0.95f), 0, LastIdx)];
+		P99Ms = TierFrameMsSamples[FMath::Clamp(FMath::FloorToInt(LastIdx * 0.99f), 0, LastIdx)];
+	}
+	const bool bDrsSampled = (TierDrsSamples > 0);
+	const float AvgDrsSP = bDrsSampled ? static_cast<float>(TierSumDrsSP / TierDrsSamples) : static_cast<float>(T.ScreenPct);
+	const float MinDrsSP = bDrsSampled ? TierMinDrsSP : static_cast<float>(T.ScreenPct);
+	const float MaxDrsSP = bDrsSampled ? TierMaxDrsSP : static_cast<float>(T.ScreenPct);
 
 	UDeviceProfile* ActiveProfile = UDeviceProfileManager::Get().GetActiveProfile();
 	const FString ProfileName = ActiveProfile ? ActiveProfile->GetName() : TEXT("Unknown");
@@ -448,21 +552,28 @@ void AMobileParityBenchHUD::UpdateAutoCycle(double Now, float FrameMs, float Gpu
 	Res.AvgMs = AvgMs;
 	Res.MinMs = TierMinMs;
 	Res.MaxMs = TierMaxMs;
+	Res.P95Ms = P95Ms;
+	Res.P99Ms = P99Ms;
 	Res.AvgGpuMs = AvgGpuMs;
+	Res.AvgDrsSP = AvgDrsSP;
+	Res.MinDrsSP = MinDrsSP;
+	Res.MaxDrsSP = MaxDrsSP;
 	Res.UsedMB = UsedMB;
 	Res.PeakUsedMB = PeakUsedMB;
 	Res.ResX = ResX;
 	Res.ResY = ResY;
-	Res.ScreenPct = T.ScreenPct;
+	Res.ScreenPct = bDrsSampled ? FMath::RoundToInt(AvgDrsSP) : T.ScreenPct;
+	Res.DrsActive = bDrsSampled ? 1 : 0;
 	Res.NaniteActive = bNaniteActive ? 1 : 0;
 	Res.LumenGI = bLumenGI ? 1 : 0;
 	Res.LumenRefl = (bLumenGI && T.LumenReflAllow != 0) ? 1 : 0;
 	Res.VSM = T.VSM;
 	Res.MegaLights = T.MegaLightsAllowed;
 	Res.SummaryLine = FString::Printf(
-		TEXT("UE_MOBILE_TIER_RESULT: Tier=%s FPS=%.1f AvgMs=%.2f MinMs=%.2f MaxMs=%.2f GpuMs=%.2f UsedMB=%.1f TierPeakMB=%.1f PeakMB=%.1f Res=%dx%d SP=%d Nanite=%d LumenGI=%d LumenRefl=%d VSM=%d MegaLights=%d Build=%s Profile=%s ShaderPlatform=%s GPU=\"%s\""),
-		*Res.TierName, Res.AvgFPS, Res.AvgMs, Res.MinMs, Res.MaxMs, Res.AvgGpuMs,
+		TEXT("UE_MOBILE_TIER_RESULT: Tier=%s FPS=%.1f AvgMs=%.2f P95Ms=%.2f P99Ms=%.2f MinMs=%.2f MaxMs=%.2f GpuMs=%.2f UsedMB=%.1f TierPeakMB=%.1f PeakMB=%.1f Res=%dx%d SP=%d DrsActive=%d DrsAvgSP=%.1f DrsMinSP=%.1f DrsMaxSP=%.1f Nanite=%d LumenGI=%d LumenRefl=%d VSM=%d MegaLights=%d Build=%s Profile=%s ShaderPlatform=%s GPU=\"%s\""),
+		*Res.TierName, Res.AvgFPS, Res.AvgMs, Res.P95Ms, Res.P99Ms, Res.MinMs, Res.MaxMs, Res.AvgGpuMs,
 		Res.UsedMB, TierPeakMB, Res.PeakUsedMB, Res.ResX, Res.ResY, Res.ScreenPct,
+		Res.DrsActive, Res.AvgDrsSP, Res.MinDrsSP, Res.MaxDrsSP,
 		Res.NaniteActive, Res.LumenGI, Res.LumenRefl, Res.VSM, Res.MegaLights,
 		GetBuildConfigTag(), *ProfileName, *SPName, *GRHIAdapterName);
 
@@ -477,7 +588,7 @@ void AMobileParityBenchHUD::UpdateAutoCycle(double Now, float FrameMs, float Gpu
 	{
 		bTierCycleFinished = true;
 		// Select the highest-quality tier that achieved >= 30 FPS (preferring Lumen/Nanite tiers)
-		int32 Best30Idx = 0;
+		int32 Best30Idx = INDEX_NONE;
 		for (int32 i = 0; i < TierResults.Num(); ++i)
 		{
 			if (TierResults[i].AvgFPS >= 29.5f)
@@ -623,8 +734,8 @@ void AMobileParityBenchHUD::LogStartupCapabilities()
 		GetBuildConfigTag(), *ProfileName, *RHIName, *GPUName, *ShaderPlatformStr, *ShaderFormatStr, *FeatureLevelStr));
 
 	EmitParityLog(TEXT("UE_MOBILE_PARITY_CAPS"), FString::Printf(
-		TEXT("UE_MOBILE_PARITY_CAPS: [RHI] GRHISupportsPixelShaderUAVs=%d | GRHISupportsWaveOperations=%d | GRHISupportsScalarBlockLayout=%d"),
-		bPSUAVs, bWaveOps, bScalarBlock));
+		TEXT("UE_MOBILE_PARITY_CAPS: [RHI] GRHISupportsPixelShaderUAVs=%d | GRHISupportsWaveOperations=%d | GRHISupportsScalarBlockLayout=%d | GRHISupportsDynamicResolution=%d | SupportsNative16BitOps=%d"),
+		bPSUAVs, bWaveOps, bScalarBlock, GRHISupportsDynamicResolution ? 1 : 0, GRHIGlobals.SupportsNative16BitOps ? 1 : 0));
 
 	EmitParityLog(TEXT("UE_MOBILE_PARITY_CAPS"), FString::Printf(
 		TEXT("UE_MOBILE_PARITY_CAPS: [Features] GetSupportsNanite=%d | GetSupportsUInt64ImageAtomics=%d | GetSupportsNaniteVisBufferAtomics32=%d | NaniteUsesVisBufferAtomics32=%d | NaniteAtomicsSupported=%d | UseNanite=%d | DoesPlatformSupportLumenGI=%d | DoesPlatformSupportDistanceFields=%d | MegaLightsCompiled=%d | RHIRayTracing=%d | RHIInlineRT=%d | MegaLightsBench=%d"),
@@ -753,11 +864,11 @@ void AMobileParityBenchHUD::DrawHUD()
 		UFont* Font = GEngine ? GEngine->GetLargeFont() : nullptr;
 		const float Scale = 1.35f;
 		const float BoxW = FMath::Max(820.0f, Canvas->SizeX * 0.80f);
-		const float ExtraH = bAutoCycleTiers ? (42.0f + FMath::Min(TierResults.Num(), 14) * 24.0f) : 0.0f;
+		const float ExtraH = bAutoCycleTiers ? (42.0f + FMath::Min(TierResults.Num(), 15) * 24.0f) : 0.0f;
 		DrawRect(FLinearColor(0.0f, 0.0f, 0.0f, 0.68f), 20.0f, 20.0f, BoxW, 210.0f + ExtraH);
 
 		const FString HeaderStr = bAutoCycleTiers
-			? FString::Printf(TEXT("UE 5.9 Round 2 Auto-Tier Bench [%s] (%s %d/%d)"),
+			? FString::Printf(TEXT("UE 5.9 Round 5 Auto-Tier Bench [%s] (%s %d/%d)"),
 				GetBuildConfigTag(),
 				bTierCycleFinished ? TEXT("DONE") : (bInTierMeasure ? TEXT("MEAS") : TEXT("WARM")),
 				TierLadder.IsValidIndex(CurrentTierIndex) ? (CurrentTierIndex + 1) : 0,

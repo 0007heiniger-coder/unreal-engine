@@ -200,11 +200,16 @@ public class Core : ModuleRules
 		}
 		else if (Target.IsInPlatformGroup(UnrealPlatformGroup.Android))
 		{
+			bool bAndroidNoUnwindTables = (Target.Configuration == UnrealTargetConfiguration.Shipping || Target.Configuration == UnrealTargetConfiguration.Test)
+				&& Target.GlobalDefinitions.Contains("UE_ANDROID_NO_UNWIND_TABLES=1");
 			AddEngineThirdPartyPrivateStaticDependencies(Target,
 				"cxademangle",
-				"zlib",
-				"libunwind"
+				"zlib"
 				);
+			if (!bAndroidNoUnwindTables)
+			{
+				AddEngineThirdPartyPrivateStaticDependencies(Target, "libunwind");
+			}
 
 			if (Target.Configuration != UnrealTargetConfiguration.Shipping && Target.Type != TargetType.Program)
 			{

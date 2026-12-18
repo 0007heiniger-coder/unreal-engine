@@ -167,6 +167,10 @@ void GetSceneColorFormatAndCreateFlags(ERHIFeatureLevel::Type FeatureLevel, bool
 	const ETextureCreateFlags sRGBFlag = (bIsMobilePlatform && IsMobileColorsRGB()) ? TexCreate_SRGB : TexCreate_None;
 	if (FeatureLevel >= ERHIFeatureLevel::SM5 && NumSamples == 1)
 	{
+		if (!UE::PixelFormat::HasCapabilities(SceneColorFormat, EPixelFormatCapabilities::UAV))
+		{
+			SceneColorFormat = PF_FloatRGBA;
+		}
 		SceneColorCreateFlags |= TexCreate_UAV;
 	}
 	if (NumSamples > 1 && bMemorylessMSAA)
