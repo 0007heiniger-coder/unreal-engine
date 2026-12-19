@@ -291,14 +291,108 @@ float GlobalDistanceFieldSampleClipmap(float3 ClipmapVolumeUV, uint ClipmapIndex
 
 float3 GlobalDistanceFieldPageCentralDiff(float3 ClipmapVolumeUV, uint ClipmapIndex)
 {
-	float3 TexelOffset = 0.5f * GlobalVolumeTexelSize;
+	const float TexelOffset = 0.5f * GlobalVolumeTexelSize;
+	const float3 CenterUV = frac(ClipmapVolumeUV);
+	const float3 VolumePageUV = frac(CenterUV * GlobalDistanceFieldClipmapSizeInPages);
+	const float HalfTexelInPage = TexelOffset * (float)GlobalDistanceFieldClipmapSizeInPages;
+	const float Margin = HalfTexelInPage + 1e-4f;
+	const float MaxInterior = 1.0f - Margin;
+	const bool bInteriorX = (VolumePageUV.x > Margin) && (VolumePageUV.x < MaxInterior);
+	const bool bInteriorY = (VolumePageUV.y > Margin) && (VolumePageUV.y < MaxInterior);
+	const bool bInteriorZ = (VolumePageUV.z > Margin) && (VolumePageUV.z < MaxInterior);
 
-	float R = GlobalDistanceFieldSampleClipmap(ClipmapVolumeUV + float3(+TexelOffset.x, 0, 0), ClipmapIndex);
-	float L = GlobalDistanceFieldSampleClipmap(ClipmapVolumeUV + float3(-TexelOffset.x, 0, 0), ClipmapIndex);
-	float F = GlobalDistanceFieldSampleClipmap(ClipmapVolumeUV + float3(0, +TexelOffset.y, 0), ClipmapIndex);
-	float B = GlobalDistanceFieldSampleClipmap(ClipmapVolumeUV + float3(0, -TexelOffset.y, 0), ClipmapIndex);
-	float U = GlobalDistanceFieldSampleClipmap(ClipmapVolumeUV + float3(0, 0, +TexelOffset.z), ClipmapIndex);
-	float D = GlobalDistanceFieldSampleClipmap(ClipmapVolumeUV + float3(0, 0, -TexelOffset.z), ClipmapIndex);
+	// Fast path: most samples lie strictly inside the center page on all 3 axes (63% all-3, 85.7% per axis),
+	// so +/-0.5 texel stays inside the same atlas page without 6 separate 3D page-table loads.
+	if (bInteriorX || bInteriorY || bInteriorZ)
+	{
+		FGlobalDistanceFieldPage CenterPage = GetGlobalDistanceFieldPage(CenterUV, ClipmapIndex);
+		if (!CenterPage.bValid && bInteriorX && bInteriorY && bInteriorZ)
+		{
+			return float3(0.0f, 0.0f, 0.0f);
+		}
+
+		float3 CenterPageUV = float3(0.0f, 0.0f, 0.0f);
+		float3 AtlasHalfTexel = float3(0.0f, 0.0f, 0.0f);
+		if (CenterPage.bValid)
+		{
+			uint3 PageAtlasOffset = GlobalDistanceFieldPageLinearIndexToPageAtlasOffset(CenterPage);
+			float3 PageAtlasCoord = PageAtlasOffset * GLOBAL_DISTANCE_FIELD_PAGE_RESOLUTION_IN_ATLAS + VolumePageUV * GLOBAL_DISTANCE_FIELD_PAGE_RESOLUTION + 0.5f;
+			CenterPageUV = PageAtlasCoord * GlobalDistanceFieldInvPageAtlasSize;
+			AtlasHalfTexel = (HalfTexelInPage * GLOBAL_DISTANCE_FIELD_PAGE_RESOLUTION) * GlobalDistanceFieldInvPageAtlasSize;
+		}
+
+		float DiffX;
+		if (bInteriorX)
+		{
+			if (CenterPage.bValid)
+			{
+				float R = Texture3DSampleLevel(GlobalDistanceFieldPageAtlasTexture, GlobalDistanceFieldPageAtlasTextureSampler, CenterPageUV + float3(AtlasHalfTexel.x, 0.0f, 0.0f), 0).x;
+				float L = Texture3DSampleLevel(GlobalDistanceFieldPageAtlasTexture, GlobalDistanceFieldPageAtlasTextureSampler, CenterPageUV - float3(AtlasHalfTexel.x, 0.0f, 0.0f), 0).x;
+				DiffX = R - L;
+			}
+			else
+			{
+				DiffX = 0.0f;
+			}
+		}
+		else
+		{
+			float R = GlobalDistanceFieldSampleClipmap(ClipmapVolumeUV + float3(+TexelOffset, 0, 0), ClipmapIndex);
+			float L = GlobalDistanceFieldSampleClipmap(ClipmapVolumeUV + float3(-TexelOffset, 0, 0), ClipmapIndex);
+			DiffX = R - L;
+		}
+
+		float DiffY;
+		if (bInteriorY)
+		{
+			if (CenterPage.bValid)
+			{
+				float F = Texture3DSampleLevel(GlobalDistanceFieldPageAtlasTexture, GlobalDistanceFieldPageAtlasTextureSampler, CenterPageUV + float3(0.0f, AtlasHalfTexel.y, 0.0f), 0).x;
+				float B = Texture3DSampleLevel(GlobalDistanceFieldPageAtlasTexture, GlobalDistanceFieldPageAtlasTextureSampler, CenterPageUV - float3(0.0f, AtlasHalfTexel.y, 0.0f), 0).x;
+				DiffY = F - B;
+			}
+			else
+			{
+				DiffY = 0.0f;
+			}
+		}
+		else
+		{
+			float F = GlobalDistanceFieldSampleClipmap(ClipmapVolumeUV + float3(0, +TexelOffset, 0), ClipmapIndex);
+			float B = GlobalDistanceFieldSampleClipmap(ClipmapVolumeUV + float3(0, -TexelOffset, 0), ClipmapIndex);
+			DiffY = F - B;
+		}
+
+		float DiffZ;
+		if (bInteriorZ)
+		{
+			if (CenterPage.bValid)
+			{
+				float U = Texture3DSampleLevel(GlobalDistanceFieldPageAtlasTexture, GlobalDistanceFieldPageAtlasTextureSampler, CenterPageUV + float3(0.0f, 0.0f, AtlasHalfTexel.z), 0).x;
+				float D = Texture3DSampleLevel(GlobalDistanceFieldPageAtlasTexture, GlobalDistanceFieldPageAtlasTextureSampler, CenterPageUV - float3(0.0f, 0.0f, AtlasHalfTexel.z), 0).x;
+				DiffZ = U - D;
+			}
+			else
+			{
+				DiffZ = 0.0f;
+			}
+		}
+		else
+		{
+			float U = GlobalDistanceFieldSampleClipmap(ClipmapVolumeUV + float3(0, 0, +TexelOffset), ClipmapIndex);
+			float D = GlobalDistanceFieldSampleClipmap(ClipmapVolumeUV + float3(0, 0, -TexelOffset), ClipmapIndex);
+			DiffZ = U - D;
+		}
+
+		return float3(DiffX, DiffY, DiffZ);
+	}
+
+	float R = GlobalDistanceFieldSampleClipmap(ClipmapVolumeUV + float3(+TexelOffset, 0, 0), ClipmapIndex);
+	float L = GlobalDistanceFieldSampleClipmap(ClipmapVolumeUV + float3(-TexelOffset, 0, 0), ClipmapIndex);
+	float F = GlobalDistanceFieldSampleClipmap(ClipmapVolumeUV + float3(0, +TexelOffset, 0), ClipmapIndex);
+	float B = GlobalDistanceFieldSampleClipmap(ClipmapVolumeUV + float3(0, -TexelOffset, 0), ClipmapIndex);
+	float U = GlobalDistanceFieldSampleClipmap(ClipmapVolumeUV + float3(0, 0, +TexelOffset), ClipmapIndex);
+	float D = GlobalDistanceFieldSampleClipmap(ClipmapVolumeUV + float3(0, 0, -TexelOffset), ClipmapIndex);
 
 	return float3(R - L, F - B, U - D);
 }

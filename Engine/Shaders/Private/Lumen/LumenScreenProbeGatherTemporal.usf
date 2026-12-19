@@ -415,43 +415,55 @@ void ScreenProbeTemporalReprojectionCS(
 		float3 HistoryDiffuseIndirect;
 		float3 HistoryRoughSpecularIndirect;
 
-		// Diffuse
+		// Fast hardware bilinear path when all 4 bilateral history taps are valid on the primary closure.
+		// Replaces 6 separate Gather calls (R/G/B x 2) + 24 FMAs with 2 hardware bilinear texture samples.
+		BRANCH
+		if (ScreenCoord.ClosureIndex == 0 && all(VisibilityWeights == 1.0f))
 		{
-			const float4 R4 = DiffuseIndirectHistory.GatherRed(GlobalPointClampedSampler, float3(HistoryGatherUV, ScreenCoord.ClosureIndex)).wzxy;
-			const float4 G4 = DiffuseIndirectHistory.GatherGreen(GlobalPointClampedSampler, float3(HistoryGatherUV, ScreenCoord.ClosureIndex)).wzxy;
-			const float4 B4 = DiffuseIndirectHistory.GatherBlue(GlobalPointClampedSampler, float3(HistoryGatherUV, ScreenCoord.ClosureIndex)).wzxy;
-
-			const float3 HistoryDiffuseIndirect00 = float3(R4.x, G4.x, B4.x);
-			const float3 HistoryDiffuseIndirect10 = float3(R4.y, G4.y, B4.y);
-			const float3 HistoryDiffuseIndirect01 = float3(R4.z, G4.z, B4.z);
-			const float3 HistoryDiffuseIndirect11 = float3(R4.w, G4.w, B4.w);
-
-			// TODO: clear unused tiles at closures > 0 to INVALID_LIGHTING
-			if (ScreenCoord.ClosureIndex > 0)
+			const float2 HistoryBilinearUV = (BilinearFilterAtHistoryScreenUV.Origin + 0.5f + BilinearFilterAtHistoryScreenUV.Weights) * HistoryBufferSizeAndInvSize.zw;
+			HistoryDiffuseIndirect = DiffuseIndirectHistory.SampleLevel(GlobalBilinearClampedSampler, float3(HistoryBilinearUV, 0), 0).xyz * PrevSceneColorPreExposureCorrection;
+			HistoryRoughSpecularIndirect = RoughSpecularIndirectHistory.SampleLevel(GlobalBilinearClampedSampler, float3(HistoryBilinearUV, 0), 0).xyz * PrevSceneColorPreExposureCorrection;
+		}
+		else
+		{
+			// Diffuse
 			{
-				float4 ValidWeights = 0;
-				ValidWeights.x = all(HistoryDiffuseIndirect00 == INVALID_LIGHTING) ? 0.f : 1.f;
-				ValidWeights.y = all(HistoryDiffuseIndirect10 == INVALID_LIGHTING) ? 0.f : 1.f;
-				ValidWeights.z = all(HistoryDiffuseIndirect01 == INVALID_LIGHTING) ? 0.f : 1.f;
-				ValidWeights.w = all(HistoryDiffuseIndirect11 == INVALID_LIGHTING) ? 0.f : 1.f;
-				FinalWeights *= ValidWeights;
+				const float4 R4 = DiffuseIndirectHistory.GatherRed(GlobalPointClampedSampler, float3(HistoryGatherUV, ScreenCoord.ClosureIndex)).wzxy;
+				const float4 G4 = DiffuseIndirectHistory.GatherGreen(GlobalPointClampedSampler, float3(HistoryGatherUV, ScreenCoord.ClosureIndex)).wzxy;
+				const float4 B4 = DiffuseIndirectHistory.GatherBlue(GlobalPointClampedSampler, float3(HistoryGatherUV, ScreenCoord.ClosureIndex)).wzxy;
+
+				const float3 HistoryDiffuseIndirect00 = float3(R4.x, G4.x, B4.x);
+				const float3 HistoryDiffuseIndirect10 = float3(R4.y, G4.y, B4.y);
+				const float3 HistoryDiffuseIndirect01 = float3(R4.z, G4.z, B4.z);
+				const float3 HistoryDiffuseIndirect11 = float3(R4.w, G4.w, B4.w);
+
+				// TODO: clear unused tiles at closures > 0 to INVALID_LIGHTING
+				if (ScreenCoord.ClosureIndex > 0)
+				{
+					float4 ValidWeights = 0;
+					ValidWeights.x = all(HistoryDiffuseIndirect00 == INVALID_LIGHTING) ? 0.f : 1.f;
+					ValidWeights.y = all(HistoryDiffuseIndirect10 == INVALID_LIGHTING) ? 0.f : 1.f;
+					ValidWeights.z = all(HistoryDiffuseIndirect01 == INVALID_LIGHTING) ? 0.f : 1.f;
+					ValidWeights.w = all(HistoryDiffuseIndirect11 == INVALID_LIGHTING) ? 0.f : 1.f;
+					FinalWeights *= ValidWeights;
+				}
+
+				HistoryDiffuseIndirect = WeightedAverage(HistoryDiffuseIndirect00, HistoryDiffuseIndirect10, HistoryDiffuseIndirect01, HistoryDiffuseIndirect11, FinalWeights) * PrevSceneColorPreExposureCorrection;
 			}
 
-			HistoryDiffuseIndirect = WeightedAverage(HistoryDiffuseIndirect00, HistoryDiffuseIndirect10, HistoryDiffuseIndirect01, HistoryDiffuseIndirect11, FinalWeights) * PrevSceneColorPreExposureCorrection;
-		}
+			// Rough specular
+			{
+				const float4 R4 = RoughSpecularIndirectHistory.GatherRed(GlobalPointClampedSampler, float3(HistoryGatherUV, ScreenCoord.ClosureIndex)).wzxy;
+				const float4 G4 = RoughSpecularIndirectHistory.GatherGreen(GlobalPointClampedSampler, float3(HistoryGatherUV, ScreenCoord.ClosureIndex)).wzxy;
+				const float4 B4 = RoughSpecularIndirectHistory.GatherBlue(GlobalPointClampedSampler, float3(HistoryGatherUV, ScreenCoord.ClosureIndex)).wzxy;
 
-		// Rough specular
-		{
-			const float4 R4 = RoughSpecularIndirectHistory.GatherRed(GlobalPointClampedSampler, float3(HistoryGatherUV, ScreenCoord.ClosureIndex)).wzxy;
-			const float4 G4 = RoughSpecularIndirectHistory.GatherGreen(GlobalPointClampedSampler, float3(HistoryGatherUV, ScreenCoord.ClosureIndex)).wzxy;
-			const float4 B4 = RoughSpecularIndirectHistory.GatherBlue(GlobalPointClampedSampler, float3(HistoryGatherUV, ScreenCoord.ClosureIndex)).wzxy;
+				const float3 HistoryRoughSpecularIndirect00 = float3(R4.x, G4.x, B4.x);
+				const float3 HistoryRoughSpecularIndirect10 = float3(R4.y, G4.y, B4.y);
+				const float3 HistoryRoughSpecularIndirect01 = float3(R4.z, G4.z, B4.z);
+				const float3 HistoryRoughSpecularIndirect11 = float3(R4.w, G4.w, B4.w);
 
-			const float3 HistoryRoughSpecularIndirect00 = float3(R4.x, G4.x, B4.x);
-			const float3 HistoryRoughSpecularIndirect10 = float3(R4.y, G4.y, B4.y);
-			const float3 HistoryRoughSpecularIndirect01 = float3(R4.z, G4.z, B4.z);
-			const float3 HistoryRoughSpecularIndirect11 = float3(R4.w, G4.w, B4.w);
-
-			HistoryRoughSpecularIndirect = WeightedAverage(HistoryRoughSpecularIndirect00, HistoryRoughSpecularIndirect10, HistoryRoughSpecularIndirect01, HistoryRoughSpecularIndirect11, FinalWeights) * PrevSceneColorPreExposureCorrection;
+				HistoryRoughSpecularIndirect = WeightedAverage(HistoryRoughSpecularIndirect00, HistoryRoughSpecularIndirect10, HistoryRoughSpecularIndirect01, HistoryRoughSpecularIndirect11, FinalWeights) * PrevSceneColorPreExposureCorrection;
+			}
 		}
 
 		#if SHORT_RANGE_AO_MODE == 2

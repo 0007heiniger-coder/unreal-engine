@@ -9,6 +9,7 @@
 
 #include "RHITransition.h"
 #include "MetalFence.h"
+#include "MetalSubmission.h"
 
 //------------------------------------------------------------------------------
 
@@ -23,6 +24,7 @@ typedef TArray<FRHITransitionInfo, TInlineAllocator<4> > FMetalTransitionInfoArr
 #pragma mark - Metal RHI Resource Transition Data Class -
 
 class FMetalCommandEncoder;
+class FMetalRHICommandContext;
 class FMetalTransitionData
 {
 public:
@@ -40,8 +42,11 @@ public:
 	FMetalTransitionData(const FMetalTransitionData&)  = delete;
 	FMetalTransitionData(const FMetalTransitionData&&) = delete;
 
-	// Begin resource transitions.
-	void BeginResourceTransitions() const;
+	// Begin resource transitions (signals cross-pipeline sync points when needed).
+	void BeginResourceTransitions(FMetalRHICommandContext& Context) const;
+
+	// Wait on cross-pipeline sync points before ending transitions on the destination pipeline.
+	void WaitCrossPipelineSyncPoints(FMetalRHICommandContext& Context) const;
 
 	// End resource transitions.
 	void EndResourceTransitions(FMetalCommandEncoder& CurrentEncoder, MTL::BarrierScope& OutBarrierScope) const;
@@ -52,6 +57,8 @@ private:
 	ERHITransitionCreateFlags CreateFlags    = ERHITransitionCreateFlags::None;
 	bool                      bCrossPipeline   = false;
 	bool                      bHasAliasingInfo = false;
+	bool                      bHasSyncPoints   = false;
+	TRHIPipelineArray<FMetalSyncPointRef> SyncPoints;
 	FMetalTransitionInfoArray Infos            = {};
 	TRefCountPtr<FMetalFence> Fence          = nullptr;
 };

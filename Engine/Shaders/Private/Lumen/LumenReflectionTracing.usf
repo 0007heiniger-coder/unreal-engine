@@ -92,6 +92,8 @@ void ReflectionTraceScreenTexturesCS(
 
 		#if SUBSTRATE_GBUFFER_FORMAT==1
 			const float3 WorldNormal = SubstrateUnpackTopLayerData(Substrate.TopLayerTexture.Load(uint3(ScreenUV * View.BufferSizeAndInvSize.xy + 0.5, 0))).WorldNormal;
+		#elif !defined(GBUFFER_LAYOUT) || GBUFFER_LAYOUT == 0
+			const float3 WorldNormal = normalize(DecodeNormal(GBufferATexture.SampleLevel(GBufferATextureSampler, ScreenUV, 0).xyz));
 		#else
 			const float3 WorldNormal = GetGBufferDataFromSceneTextures(ScreenUV).WorldNormal;
 		#endif

@@ -461,6 +461,25 @@ public:
 	
 	bool bIsFirstLock = true;
 
+	// GPU-safe ring of shared dynamic backing buffers so frequent Lock(RLM_WriteOnly) updates
+	// (e.g. skeletal bone matrices) reuse backing buffers and linked typed-buffer MTLTexture views
+	// without per-frame CreatePooledBuffer / newTexture / DeferredDelete churn on RHIThread.
+	static constexpr uint32 DynamicRingCapacity = 4;
+	FMetalBufferPtr DynamicRingBuffers[DynamicRingCapacity];
+	uint32 DynamicRingLastUsedFrame[DynamicRingCapacity] = {};
+	uint32 DynamicRingCount = 0;
+	uint32 DynamicRingCursor = 0;
+	uint32 DynamicRingGeneration = 1;
+
+	bool CanUseDynamicRing() const
+	{
+		return Mode == MTL::StorageModeShared
+			&& Size > 0
+			&& Size <= (256u * 1024u)
+			&& !EnumHasAnyFlags(GetDesc().Usage, BUF_Static | BUF_AccelerationStructure);
+	}
+	void ReleaseDynamicRing();
+
 #if ENABLE_LOW_LEVEL_MEM_TRACKER || UE_MEMORY_TRACE_ENABLED
 	void UpdateAllocationTags(); 
 #endif
@@ -607,6 +626,22 @@ public:
 	
 	FMetalSurface* SurfaceOverride;
 #endif // PLATFORM_SUPPORTS_BINDLESS_RENDERING
+
+private:
+	struct FCachedTypedBufferView
+	{
+		const FMetalBuffer* BufferPtr = nullptr;
+		uint32 RingGeneration = 0;
+		uint32 BackingOffset = 0;
+		uint32 SizeInBytes = 0;
+		MTL::PixelFormat Format = MTL::PixelFormatInvalid;
+		MTLTexturePtr Texture;
+	};
+	static constexpr uint32 CachedTypedViewCapacity = 4;
+	FCachedTypedBufferView CachedTypedViews[CachedTypedViewCapacity];
+	uint32 CachedTypedViewCount = 0;
+	uint32 CachedTypedViewCursor = 0;
+	void ReleaseCachedTypedViews();
 };
 
 class FMetalUnorderedAccessView final : public FRHIUnorderedAccessView, public FMetalResourceViewBase

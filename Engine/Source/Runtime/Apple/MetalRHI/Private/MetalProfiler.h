@@ -61,6 +61,14 @@ DECLARE_DWORD_COUNTER_STAT_EXTERN(TEXT("Number Command Buffers Committed Per-Fra
 class FMetalRHICommandContext;
 class FMetalSyncPoint;
 
+// Defines a unique command queue type within a Metal Device.
+enum class EMetalQueueType : uint32
+{
+	Direct = 0,
+	AsyncCompute = 1,
+	Count,
+};
+
 #if WITH_RHI_BREADCRUMBS
 
 enum class EMetalBreadcrumbTrackerType : uint8
@@ -108,10 +116,10 @@ public:
 	{
 	}
 
-	inline TRefCountPtr<FMetalBreadcrumbInstance> GetBreadcrumbEvent(FRHIBreadcrumbNode* Node, bool bWithinRenderPass)
+	inline TRefCountPtr<FMetalBreadcrumbInstance> GetBreadcrumbEvent(EMetalQueueType QueueType, FRHIBreadcrumbNode* Node, bool bWithinRenderPass)
 	{
 		FScopeLock Lock(&Mutex);
-		TRefCountPtr<FMetalBreadcrumbInstance>& InstanceRef = CreatedBreadcrumbs.FindOrAdd(Node);
+		TRefCountPtr<FMetalBreadcrumbInstance>& InstanceRef = QueueStates[(uint32)QueueType].CreatedBreadcrumbs.FindOrAdd(Node);
 		if (!InstanceRef.IsValid())
 		{
 			InstanceRef = new FMetalBreadcrumbInstance;
@@ -121,22 +129,22 @@ public:
 		return InstanceRef;
 	}
 
-	inline void AddSample(FMetalCounterSamplePtr Sample)
+	inline void AddSample(EMetalQueueType QueueType, FMetalCounterSamplePtr Sample)
 	{
-		for (const TRefCountPtr<FMetalBreadcrumbInstance>& ActiveInstance : ActiveBreadcrumbs)
+		for (const TRefCountPtr<FMetalBreadcrumbInstance>& ActiveInstance : QueueStates[(uint32)QueueType].ActiveBreadcrumbs)
 		{
 			ActiveInstance->Samples.Add(Sample);
 		}
 	}
 
-	inline void OnBreadcrumbBegin(FMetalBreadcrumbInstance* InInstance)
+	inline void OnBreadcrumbBegin(EMetalQueueType QueueType, FMetalBreadcrumbInstance* InInstance)
 	{
-		ActiveBreadcrumbs.Add(InInstance);
+		QueueStates[(uint32)QueueType].ActiveBreadcrumbs.Add(InInstance);
 	}
 
-	inline void ResolveTopForCmdBuffer(FMetalCommandBuffer* CmdBuffer)
+	inline void ResolveTopForCmdBuffer(EMetalQueueType QueueType, FMetalCommandBuffer* CmdBuffer)
 	{
-		for (const TRefCountPtr<FMetalBreadcrumbInstance>& ActiveInstance : ActiveBreadcrumbs)
+		for (const TRefCountPtr<FMetalBreadcrumbInstance>& ActiveInstance : QueueStates[(uint32)QueueType].ActiveBreadcrumbs)
 		{
 			if (ActiveInstance->BeginCmdBuffer != CmdBuffer || ActiveInstance->bTopResolved)
 			{
@@ -166,7 +174,7 @@ public:
 		}
 	}
 
-	inline void OnBreadcrumbEnd(FMetalBreadcrumbInstance* InInstance)
+	inline void OnBreadcrumbEnd(EMetalQueueType QueueType, FMetalBreadcrumbInstance* InInstance)
 	{
 		uint64_t* Start = InInstance->bTopResolved ? nullptr : InInstance->TimestampTOP;
 		uint64_t* End   = InInstance->TimestampBOP;
@@ -200,17 +208,21 @@ public:
 		}
 		InInstance->bTopResolved = true;
 
-		ActiveBreadcrumbs.Remove(InInstance);
-		CreatedBreadcrumbs.Remove(InInstance->Node);
+		FQueueBreadcrumbState& State = QueueStates[(uint32)QueueType];
+		State.ActiveBreadcrumbs.Remove(InInstance);
+		State.CreatedBreadcrumbs.Remove(InInstance->Node);
 	}
 
 	// Resolves all the breadcrumbs added to the command buffer
 	void ResolveBreadcrumbTrackerStream(FMetalCommandBuffer* CmdBuffer);
 
 private:
-	TArray<TRefCountPtr<FMetalBreadcrumbInstance>> ActiveBreadcrumbs;
-
-	TMap<FRHIBreadcrumbNode*, TRefCountPtr<FMetalBreadcrumbInstance>> CreatedBreadcrumbs;
+	struct FQueueBreadcrumbState
+	{
+		TArray<TRefCountPtr<FMetalBreadcrumbInstance>> ActiveBreadcrumbs;
+		TMap<FRHIBreadcrumbNode*, TRefCountPtr<FMetalBreadcrumbInstance>> CreatedBreadcrumbs;
+	};
+	FQueueBreadcrumbState QueueStates[(uint32)EMetalQueueType::Count];
 
 	static FMetalBreadcrumbProfiler* Instance;
 	FCriticalSection Mutex;

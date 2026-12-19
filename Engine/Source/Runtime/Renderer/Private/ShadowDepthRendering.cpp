@@ -23,6 +23,7 @@
 #include "LightRendering.h"
 #include "LightSceneInfo.h"
 #include "LightSceneProxy.h"
+#include "LocalVertexFactory.h"
 #include "Logging/LogMacros.h"
 #include "MaterialDomain.h"
 #include "Materials/Material.h"
@@ -53,6 +54,7 @@
 #include "PSOPrecache.h"
 #include "PSOPrecacheMaterial.h"
 #include "ReadOnlyCVARCache.h"
+#include "RHIGPUReadback.h"
 #include "RenderCore.h"
 #include "RendererInterface.h"
 #include "RenderGraphBuilder.h"
@@ -126,7 +128,7 @@ static FAutoConsoleVariableRef CVarShadowOnePassPointLightUseCachedMDCs(
 
 DEFINE_GPU_DRAWCALL_STAT(ShadowDepths);
 
-IMPLEMENT_STATIC_UNIFORM_BUFFER_STRUCT(FShadowDepthPassUniformParameters, "ShadowDepthPass", SceneTextures);
+IMPLEMENT_STATIC_AND_SHADER_UNIFORM_BUFFER_STRUCT(FShadowDepthPassUniformParameters, "ShadowDepthPass", SceneTextures);
 IMPLEMENT_STATIC_UNIFORM_BUFFER_STRUCT(FMobileShadowDepthPassUniformParameters, "MobileShadowDepthPass", SceneTextures);
 
 template<bool bUsingVertexLayers = false>
@@ -972,6 +974,392 @@ public:
 
 IMPLEMENT_GLOBAL_SHADER(FScrollingShadowMaps2DPS, "/Engine/Private/CopyShadowMaps.usf", "Scrolling2DDepthPS", SF_Pixel);
 
+class FComputeCachedShadowMinDepthCubeCS : public FGlobalShader
+{
+public:
+	DECLARE_GLOBAL_SHADER(FComputeCachedShadowMinDepthCubeCS);
+	SHADER_USE_PARAMETER_STRUCT(FComputeCachedShadowMinDepthCubeCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_RDG_TEXTURE(TextureCube, ShadowDepthCubeTexture)
+		SHADER_PARAMETER_SAMPLER(SamplerState, ShadowDepthSampler)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<float>, OutMinDepthBuffer)
+		SHADER_PARAMETER(FIntPoint, ShadowMapExtent)
+		SHADER_PARAMETER(uint32, GridDim)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+	{
+		return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
+	}
+};
+
+IMPLEMENT_GLOBAL_SHADER(FComputeCachedShadowMinDepthCubeCS, "/Engine/Private/CopyShadowMaps.usf", "ComputeCachedShadowMinDepthCubeCS", SF_Compute);
+
+class FComputeCachedShadowMinDepth2DCS : public FGlobalShader
+{
+public:
+	DECLARE_GLOBAL_SHADER(FComputeCachedShadowMinDepth2DCS);
+	SHADER_USE_PARAMETER_STRUCT(FComputeCachedShadowMinDepth2DCS, FGlobalShader);
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, ShadowDepthTexture)
+		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<float>, OutMinDepthBuffer)
+		SHADER_PARAMETER(FIntPoint, ShadowMapExtent)
+		SHADER_PARAMETER(uint32, GridDim)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+	{
+		return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
+	}
+};
+
+IMPLEMENT_GLOBAL_SHADER(FComputeCachedShadowMinDepth2DCS, "/Engine/Private/CopyShadowMaps.usf", "ComputeCachedShadowMinDepth2DCS", SF_Compute);
+
+static TAutoConsoleVariable<int32> CVarShadowCachedStaticMinDepthCull(
+	TEXT("r.Shadow.CachedStaticMinDepthCull"),
+	1,
+	TEXT("Capture a compact coarse minimum-depth grid once per cached static non-directional shadow map and CPU-cull SDCM_MovablePrimitivesOnly casters strictly behind static occluders."),
+	ECVF_RenderThreadSafe);
+
+static void EnqueueCachedShadowStaticMinDepthCaptureIfNeeded(
+	FRDGBuilder& GraphBuilder,
+	FRDGExternalAccessQueue& ExternalAccessQueue,
+	FScene* Scene,
+	ERHIFeatureLevel::Type FeatureLevel,
+	const FProjectedShadowInfo* Shadow,
+	ERHIPipeline FinalPipelines)
+{
+	if (!CVarShadowCachedStaticMinDepthCull.GetValueOnRenderThread() || !Shadow || !Scene || FeatureLevel < ERHIFeatureLevel::SM5)
+	{
+		return;
+	}
+	if ((Shadow->CacheMode != SDCM_MovablePrimitivesOnly && Shadow->CacheMode != SDCM_StaticPrimitivesOnly) ||
+		!Shadow->bWholeSceneShadow ||
+		Shadow->IsWholeSceneDirectionalShadow() ||
+		Shadow->OverlappedUVOnCachedShadowMap.X >= 0.0f)
+	{
+		return;
+	}
+
+	FCSMSceneExtension& CSMExt = Scene->GetExtension<FCSMSceneExtension>();
+	if (CSMExt.GetCachedShadowMapData(Shadow->GetLightSceneInfo().Id, Shadow->GetCachedShadowMapIndex()) == nullptr)
+	{
+		return;
+	}
+	FCachedShadowMapData& CachedData = CSMExt.GetCachedShadowMapDataRef(Shadow->GetLightSceneInfo().Id, Shadow->GetCachedShadowMapIndex());
+	if (!CachedData.bCachedShadowMapHasPrimitives || !CachedData.ShadowMap.DepthTarget.IsValid() || CachedData.bStaticMinDepthReady)
+	{
+		return;
+	}
+	if (CachedData.bStaticMinDepthCaptureRequested)
+	{
+		if (CachedData.StaticMinDepthReadback.IsValid() && CachedData.StaticMinDepthReadback->IsReady())
+		{
+			const int32 ReadyGridDim = CachedData.bStaticMinDepthIsCubemap ? FCachedShadowMapData::StaticMinDepthCubeGridDim : FCachedShadowMapData::StaticMinDepth2DGridDim;
+			const int32 ReadyNumFloats = CachedData.bStaticMinDepthIsCubemap ? (6 * ReadyGridDim * ReadyGridDim) : (ReadyGridDim * ReadyGridDim);
+			const uint32 ReadyNumBytes = (uint32)ReadyNumFloats * sizeof(float);
+			const void* MappedPtr = CachedData.StaticMinDepthReadback->Lock(ReadyNumBytes);
+			if (MappedPtr)
+			{
+				CachedData.StaticMinDepthGrid.SetNumUninitialized(ReadyNumFloats);
+				FMemory::Memcpy(CachedData.StaticMinDepthGrid.GetData(), MappedPtr, ReadyNumBytes);
+				CachedData.StaticMinDepthReadback->Unlock();
+				CachedData.bStaticMinDepthReady = true;
+			}
+			CachedData.StaticMinDepthReadback.Reset();
+		}
+		return;
+	}
+
+	const FPooledRenderTargetDesc& Desc = CachedData.ShadowMap.DepthTarget->GetDesc();
+	const bool bIsCube = Shadow->bOnePassPointLightShadow;
+	if (bIsCube ? !Desc.IsCubemap() : !Desc.Is2DTexture())
+	{
+		return;
+	}
+
+	const uint32 GridDim = bIsCube ? (uint32)FCachedShadowMapData::StaticMinDepthCubeGridDim : (uint32)FCachedShadowMapData::StaticMinDepth2DGridDim;
+	if ((uint32)Desc.Extent.X < GridDim || (uint32)Desc.Extent.Y < GridDim)
+	{
+		return;
+	}
+
+	const uint32 NumFloats = bIsCube ? (6u * GridDim * GridDim) : (GridDim * GridDim);
+	FRDGTextureRef CachedDepthTex = GraphBuilder.RegisterExternalTexture(CachedData.ShadowMap.DepthTarget);
+	FRDGBufferRef MinDepthBuffer = GraphBuilder.CreateBuffer(
+		FRDGBufferDesc::CreateStructuredDesc(sizeof(float), NumFloats),
+		TEXT("CachedShadow.StaticMinDepth"));
+
+	FGlobalShaderMap* ShaderMap = GetGlobalShaderMap(FeatureLevel);
+	if (bIsCube)
+	{
+		TShaderMapRef<FComputeCachedShadowMinDepthCubeCS> ComputeShader(ShaderMap);
+		FComputeCachedShadowMinDepthCubeCS::FParameters* PassParams = GraphBuilder.AllocParameters<FComputeCachedShadowMinDepthCubeCS::FParameters>();
+		PassParams->ShadowDepthCubeTexture = CachedDepthTex;
+		PassParams->ShadowDepthSampler = TStaticSamplerState<SF_Point, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
+		PassParams->OutMinDepthBuffer = GraphBuilder.CreateUAV(MinDepthBuffer);
+		PassParams->ShadowMapExtent = Desc.Extent;
+		PassParams->GridDim = GridDim;
+		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CachedShadowMinDepthCube"), ComputeShader, PassParams, FIntVector(GridDim, GridDim, 6));
+	}
+	else
+	{
+		TShaderMapRef<FComputeCachedShadowMinDepth2DCS> ComputeShader(ShaderMap);
+		FComputeCachedShadowMinDepth2DCS::FParameters* PassParams = GraphBuilder.AllocParameters<FComputeCachedShadowMinDepth2DCS::FParameters>();
+		PassParams->ShadowDepthTexture = CachedDepthTex;
+		PassParams->OutMinDepthBuffer = GraphBuilder.CreateUAV(MinDepthBuffer);
+		PassParams->ShadowMapExtent = Desc.Extent;
+		PassParams->GridDim = GridDim;
+		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("CachedShadowMinDepth2D"), ComputeShader, PassParams, FIntVector(GridDim, GridDim, 1));
+	}
+
+	CachedData.StaticMinDepthReadback = MakeShared<FRHIGPUBufferReadback>(TEXT("CachedShadowStaticMinDepth"));
+	AddEnqueueCopyPass(GraphBuilder, CachedData.StaticMinDepthReadback.Get(), MinDepthBuffer, NumFloats * sizeof(float));
+	CachedData.StaticMinDepthResolution = Desc.Extent;
+	CachedData.bStaticMinDepthIsCubemap = bIsCube;
+	CachedData.bStaticMinDepthCaptureRequested = true;
+	CachedData.ShadowMap.DepthTarget = ConvertToExternalAccessTexture(GraphBuilder, ExternalAccessQueue, CachedDepthTex, ERHIAccess::SRVMask, FinalPipelines);
+}
+
+static TAutoConsoleVariable<int32> CVarShadowCopyCachedUseBlit(
+	TEXT("r.Shadow.CopyCachedShadowMapUseBlit"),
+	1,
+	TEXT("Use native hardware texture copy (RHICopyTexture / MTLBlitCommandEncoder) instead of a depth-writing pixel shader for 1:1 SDCM_MovablePrimitivesOnly cached shadow map copies."),
+	ECVF_RenderThreadSafe);
+
+static const TSet<const FProjectedShadowInfo*, DefaultKeyFuncs<const FProjectedShadowInfo*>, SceneRenderingSetAllocator>* GPreCopiedCachedShadowMaps = nullptr;
+
+bool GShadowDeferredCullingAlreadyStarted = false;
+void* GAsyncUnifiedShadowBlitState = nullptr;
+
+struct FAsyncUnifiedShadowBlitState
+{
+	TSet<const FProjectedShadowInfo*, DefaultKeyFuncs<const FProjectedShadowInfo*>, SceneRenderingSetAllocator> PreCopiedShadows;
+	TArray<FRDGTextureRef, SceneRenderingAllocator> RegisteredCubeTextures;
+	TBitArray<SceneRenderingBitArrayAllocator> DirectBoundCubeMask;
+};
+
+static TAutoConsoleVariable<int32> CVarShadowDirectBindEmptyCached(
+	TEXT("r.Shadow.DirectBindEmptyCached"),
+	1,
+	TEXT("Directly bind the cached static shadow map when an SDCM_MovablePrimitivesOnly shadow builds zero dynamic draw commands, skipping transient blit copies and empty render passes."),
+	ECVF_RenderThreadSafe);
+
+static bool TryDirectBindCachedShadowIfNoDraws(
+	FProjectedShadowInfo* Shadow,
+	FScene* Scene,
+	bool bNaniteEnabled)
+{
+	if (!CVarShadowDirectBindEmptyCached.GetValueOnRenderThread() || !Shadow || !Scene)
+	{
+		return false;
+	}
+	if (Shadow->CacheMode != SDCM_MovablePrimitivesOnly ||
+		!Shadow->bWholeSceneShadow ||
+		Shadow->IsWholeSceneDirectionalShadow() ||
+		Shadow->OverlappedUVOnCachedShadowMap.X >= 0.0f ||
+		(bNaniteEnabled && Shadow->bNaniteGeometry))
+	{
+		return false;
+	}
+
+	const FCachedShadowMapData* CachedData = Scene->GetExtension<FCSMSceneExtension>().GetCachedShadowMapData(
+		Shadow->GetLightSceneInfo().Id, Shadow->GetCachedShadowMapIndex());
+	if (!CachedData || !CachedData->bCachedShadowMapHasPrimitives || !CachedData->ShadowMap.DepthTarget.IsValid())
+	{
+		return false;
+	}
+
+	const FIntPoint ResolutionWithBorder(Shadow->ResolutionX + 2 * Shadow->BorderSize, Shadow->ResolutionY + 2 * Shadow->BorderSize);
+	const FPooledRenderTargetDesc& CachedDesc = CachedData->ShadowMap.DepthTarget->GetDesc();
+	if (CachedDesc.Extent != ResolutionWithBorder)
+	{
+		return false;
+	}
+	if (Shadow->bOnePassPointLightShadow ? !CachedDesc.IsCubemap() : !CachedDesc.Is2DTexture())
+	{
+		return false;
+	}
+
+	FParallelMeshDrawCommandPass& DepthPass = Shadow->GetShadowDepthPass();
+	DepthPass.WaitForSetupTask();
+	if (FInstanceCullingContext* CullingContext = DepthPass.GetInstanceCullingContext())
+	{
+		CullingContext->WaitForSetupTask();
+	}
+	if (!DepthPass.GetMeshDrawCommands().IsEmpty())
+	{
+		return false;
+	}
+
+	// Zero dynamic draw commands: project directly from the populated static cached shadow map.
+	Shadow->X = 0;
+	Shadow->Y = 0;
+	Shadow->RenderTargets.CopyReferencesFromRenderTargets(CachedData->ShadowMap);
+	return true;
+}
+
+struct FBatchedCachedShadowBlitEntry
+{
+	FRDGTextureRef SrcTexture = nullptr;
+	FRHICopyTextureInfo CopyInfo;
+};
+
+struct FBatchedMultiDestCachedShadowBlitEntry
+{
+	FRDGTextureRef SrcTexture = nullptr;
+	FRDGTextureRef DestTexture = nullptr;
+	FRHICopyTextureInfo CopyInfo;
+};
+
+BEGIN_SHADER_PARAMETER_STRUCT(FBatchCopyCachedShadowMapsParameters, )
+	RDG_TEXTURE_ACCESS_ARRAY(SrcTextures)
+	RDG_TEXTURE_ACCESS(DestTexture, ERHIAccess::CopyDest)
+END_SHADER_PARAMETER_STRUCT()
+
+BEGIN_SHADER_PARAMETER_STRUCT(FBatchCopyMultiDestCachedShadowMapsParameters, )
+	RDG_TEXTURE_ACCESS_ARRAY(SrcTextures)
+	RDG_TEXTURE_ACCESS_ARRAY(DestTextures)
+END_SHADER_PARAMETER_STRUCT()
+
+static TAutoConsoleVariable<int32> CVarShadowMergeAtlasPasses(
+	TEXT("r.Shadow.MergeAtlasPasses"),
+	1,
+	TEXT("Merge non-overlapping shadow depth passes targeting the same 2D shadow atlas into a single RDG raster pass (one Metal render encoder per atlas)."),
+	ECVF_RenderThreadSafe);
+
+static TAutoConsoleVariable<int32> CVarShadowMergeAtlasParallelPasses(
+	TEXT("r.Shadow.MergeAtlasParallelPasses"),
+	1,
+	TEXT("Also merge parallel shadow depth passes (e.g. CSM splits in Atlas0) into the single atlas raster pass when total shadow splits <= 8."),
+	ECVF_RenderThreadSafe);
+
+static constexpr int32 GMaxMergedAtlasShadows = 32;
+
+BEGIN_SHADER_PARAMETER_STRUCT(FMergedShadowDepthUniformSlot, )
+	SHADER_PARAMETER_RDG_UNIFORM_BUFFER(FShadowDepthPassUniformParameters, DeferredPassUniformBuffer)
+END_SHADER_PARAMETER_STRUCT()
+
+BEGIN_SHADER_PARAMETER_STRUCT(FMergedShadowDepthPassParameters, )
+	SHADER_PARAMETER_RDG_UNIFORM_BUFFER(FVirtualShadowMapUniformParameters, VirtualShadowMap)
+	SHADER_PARAMETER_STRUCT_INCLUDE(FInstanceCullingDrawParams, InstanceCullingDrawParams)
+	SHADER_PARAMETER_STRUCT_ARRAY(FMergedShadowDepthUniformSlot, ShadowPassUniformBuffers, [GMaxMergedAtlasShadows])
+	RENDER_TARGET_BINDING_SLOTS()
+END_SHADER_PARAMETER_STRUCT()
+
+static bool BuildBlitCopyCachedShadowMapInfo(
+	FRDGBuilder& GraphBuilder,
+	const FProjectedShadowInfo* Shadow,
+	const FSceneRenderer* SceneRenderer,
+	FRDGTextureRef DestDepthTexture,
+	FBatchedCachedShadowBlitEntry& OutEntry)
+{
+	if (!CVarShadowCopyCachedUseBlit.GetValueOnRenderThread() || !Shadow || !DestDepthTexture)
+	{
+		return false;
+	}
+	if (Shadow->CacheMode != SDCM_MovablePrimitivesOnly)
+	{
+		return false;
+	}
+
+	const FCachedShadowMapData& CachedShadowMapData = SceneRenderer->Scene->GetExtension<FCSMSceneExtension>().GetCachedShadowMapDataRef(Shadow->GetLightSceneInfo().Id, Shadow->GetCachedShadowMapIndex());
+	if (!CachedShadowMapData.bCachedShadowMapHasPrimitives || !CachedShadowMapData.ShadowMap.IsValid())
+	{
+		return false;
+	}
+
+	FRDGTextureRef SrcDepthTexture = GraphBuilder.RegisterExternalTexture(CachedShadowMapData.ShadowMap.DepthTarget);
+	const FRDGTextureDesc& SrcDesc = SrcDepthTexture->Desc;
+	const FRDGTextureDesc& DestDesc = DestDepthTexture->Desc;
+
+	if (SrcDesc.Format != DestDesc.Format || SrcDesc.NumSamples != DestDesc.NumSamples || SrcDesc.Dimension != DestDesc.Dimension)
+	{
+		return false;
+	}
+
+	const FIntPoint ResolutionWithBorder(Shadow->ResolutionX + 2 * Shadow->BorderSize, Shadow->ResolutionY + 2 * Shadow->BorderSize);
+	if (ResolutionWithBorder.X <= 0 || ResolutionWithBorder.Y <= 0)
+	{
+		return false;
+	}
+
+	FRHICopyTextureInfo CopyInfo;
+	CopyInfo.Size = FIntVector(ResolutionWithBorder.X, ResolutionWithBorder.Y, 1);
+	CopyInfo.SourcePosition = FIntVector::ZeroValue;
+
+	if (Shadow->bOnePassPointLightShadow)
+	{
+		if (!SrcDesc.IsTextureCube() || !DestDesc.IsTextureCube() || Shadow->X != 0 || Shadow->Y != 0 || Shadow->BorderSize != 0)
+		{
+			return false;
+		}
+		if (SrcDesc.Extent.X < ResolutionWithBorder.X || SrcDesc.Extent.Y < ResolutionWithBorder.Y ||
+			DestDesc.Extent.X < ResolutionWithBorder.X || DestDesc.Extent.Y < ResolutionWithBorder.Y)
+		{
+			return false;
+		}
+		CopyInfo.DestPosition = FIntVector::ZeroValue;
+		CopyInfo.NumSlices = 6;
+	}
+	else
+	{
+		if (!SrcDesc.IsTexture2D() || !DestDesc.IsTexture2D())
+		{
+			return false;
+		}
+		if (SrcDesc.Extent.X < ResolutionWithBorder.X || SrcDesc.Extent.Y < ResolutionWithBorder.Y ||
+			Shadow->X < 0 || Shadow->Y < 0 ||
+			Shadow->X + ResolutionWithBorder.X > DestDesc.Extent.X ||
+			Shadow->Y + ResolutionWithBorder.Y > DestDesc.Extent.Y)
+		{
+			return false;
+		}
+		if (Shadow->ShouldUseCSMScissorOptim())
+		{
+			// Pad ScissorRectOptim generously for PCF filter kernels + bilinear taps while skipping off-frustum static texels.
+			constexpr int32 Pad = 32;
+			const int32 MinX = FMath::Clamp(Shadow->ScissorRectOptim.Min.X - Pad, 0, ResolutionWithBorder.X);
+			const int32 MinY = FMath::Clamp(Shadow->ScissorRectOptim.Min.Y - Pad, 0, ResolutionWithBorder.Y);
+			const int32 MaxX = FMath::Clamp(Shadow->ScissorRectOptim.Max.X + Pad, 0, ResolutionWithBorder.X);
+			const int32 MaxY = FMath::Clamp(Shadow->ScissorRectOptim.Max.Y + Pad, 0, ResolutionWithBorder.Y);
+			if (MaxX > MinX && MaxY > MinY)
+			{
+				CopyInfo.SourcePosition = FIntVector(MinX, MinY, 0);
+				CopyInfo.DestPosition = FIntVector(Shadow->X + MinX, Shadow->Y + MinY, 0);
+				CopyInfo.Size = FIntVector(MaxX - MinX, MaxY - MinY, 1);
+				CopyInfo.NumSlices = 1;
+				OutEntry.SrcTexture = SrcDepthTexture;
+				OutEntry.CopyInfo = CopyInfo;
+				return true;
+			}
+		}
+		CopyInfo.DestPosition = FIntVector(Shadow->X, Shadow->Y, 0);
+		CopyInfo.NumSlices = 1;
+	}
+
+	OutEntry.SrcTexture = SrcDepthTexture;
+	OutEntry.CopyInfo = CopyInfo;
+	return true;
+}
+
+static bool TryBlitCopyCachedShadowMap(
+	FRDGBuilder& GraphBuilder,
+	const FProjectedShadowInfo* Shadow,
+	const FSceneRenderer* SceneRenderer,
+	FRDGTextureRef DestDepthTexture)
+{
+	FBatchedCachedShadowBlitEntry Entry;
+	if (!BuildBlitCopyCachedShadowMapInfo(GraphBuilder, Shadow, SceneRenderer, DestDepthTexture, Entry))
+	{
+		return false;
+	}
+	AddCopyTexturePass(GraphBuilder, Entry.SrcTexture, DestDepthTexture, Entry.CopyInfo);
+	return true;
+}
+
 void FProjectedShadowInfo::CopyCachedShadowMap(
 	FRDGBuilder& GraphBuilder,
 	const FViewInfo& View,
@@ -1306,7 +1694,8 @@ void FProjectedShadowInfo::RenderDepth(
 		ERenderTargetLoadAction::ENoAction,
 		FExclusiveDepthStencil::DepthWrite_StencilNop);
 
-	if (CacheMode == SDCM_MovablePrimitivesOnly || CacheMode == SDCM_CSMScrolling)
+	if ((CacheMode == SDCM_MovablePrimitivesOnly || CacheMode == SDCM_CSMScrolling)
+		&& !(GPreCopiedCachedShadowMaps && GPreCopiedCachedShadowMaps->Contains(this)))
 	{
 		// Copy in depths of static primitives before we render movable primitives.
 		FMeshPassProcessorRenderState DrawRenderState;
@@ -1872,11 +2261,39 @@ void FSceneRenderer::RenderShadowDepthMapAtlases(FRDGBuilder& GraphBuilder)
 	for (int32 AtlasIndex = 0; AtlasIndex < SortedShadowsForShadowDepthPass.ShadowMapAtlases.Num(); AtlasIndex++)
 	{
 		FSortedShadowMapAtlas& ShadowMapAtlas = SortedShadowsForShadowDepthPass.ShadowMapAtlases[AtlasIndex];
+
+		TArray<FProjectedShadowInfo*, SceneRenderingAllocator> ActiveAtlasShadows;
+		ActiveAtlasShadows.Reserve(ShadowMapAtlas.Shadows.Num());
+		for (FProjectedShadowInfo* ProjectedShadowInfo : ShadowMapAtlas.Shadows)
+		{
+			if (!TryDirectBindCachedShadowIfNoDraws(ProjectedShadowInfo, Scene, bNaniteEnabled))
+			{
+				ActiveAtlasShadows.Add(ProjectedShadowInfo);
+			}
+		}
+
+		// If every shadow in this atlas had zero dynamic draws and bound its cached static shadow map directly,
+		// skip registering, clearing, blitting, and transitioning the unused transient atlas completely.
+		if (ActiveAtlasShadows.IsEmpty() && !ShadowMapAtlas.Shadows.IsEmpty())
+		{
+			continue;
+		}
+
 		FRDGTextureRef AtlasDepthTexture = GraphBuilder.RegisterExternalTexture(ShadowMapAtlas.RenderTargets.DepthTarget);
 		const FIntPoint AtlasSize = AtlasDepthTexture->Desc.Extent;
 
 		// On mobile CSM atlas sampled only in pixel shaders
+		bool bAtlasHasVolumetricShadow = false;
+		for (const FProjectedShadowInfo* ProjectedShadowInfo : ShadowMapAtlas.Shadows)
+		{
+			if (ProjectedShadowInfo->GetLightSceneInfo().Proxy->CastsVolumetricShadow())
+			{
+				bAtlasHasVolumetricShadow = true;
+				break;
+			}
+		}
 		ERHIAccess AtlasDepthTextureAccessFinal = (IsMobilePlatform(ShaderPlatform) && !ShouldRenderVolumetricFog() ? ERHIAccess::SRVGraphics : ERHIAccess::SRVMask);
+		ERHIPipeline AtlasDepthTexturePipelinesFinal = (bAtlasHasVolumetricShadow && ShouldRenderVolumetricFog() && GSupportsEfficientAsyncCompute) ? ERHIPipeline::All : ERHIPipeline::Graphics;
 
 		// Check if we are using timesliced shadows for a runtime reflection capture
 		if (Views[0].IsRuntimeReflectionCapture())
@@ -1889,7 +2306,7 @@ void FSceneRenderer::RenderShadowDepthMapAtlases(FRDGBuilder& GraphBuilder)
 			else if (Scene->ReflectionSceneData.RuntimeCaptureShadows.TimesliceAtlasFrame)
 			{
 				// Timeslicing is active from a previous frame, and we don't need to render.  Make readable because AtlasDepthTexture is not tracked via RDG yet.
-				ShadowMapAtlas.RenderTargets.DepthTarget = ConvertToExternalAccessTexture(GraphBuilder, ExternalAccessQueue, AtlasDepthTexture, AtlasDepthTextureAccessFinal);
+				ShadowMapAtlas.RenderTargets.DepthTarget = ConvertToExternalAccessTexture(GraphBuilder, ExternalAccessQueue, AtlasDepthTexture, AtlasDepthTextureAccessFinal, AtlasDepthTexturePipelinesFinal);
 				continue;
 			}
 		}
@@ -1900,7 +2317,7 @@ void FSceneRenderer::RenderShadowDepthMapAtlases(FRDGBuilder& GraphBuilder)
 		TArray<FProjectedShadowInfo*, SceneRenderingAllocator> SerialShadowPasses;
 
 		// Gather our passes here to minimize switching render passes
-		for (FProjectedShadowInfo* ProjectedShadowInfo : ShadowMapAtlas.Shadows)
+		for (FProjectedShadowInfo* ProjectedShadowInfo : ActiveAtlasShadows)
 		{
 			if (IsParallelDispatchEnabled(ProjectedShadowInfo, ShaderPlatform))
 			{
@@ -1996,46 +2413,370 @@ void FSceneRenderer::RenderShadowDepthMapAtlases(FRDGBuilder& GraphBuilder)
 			}
 		}
 
-		if (bNeedsFullClear)
+		// Hoist all cached static shadow map blits for this atlas before the raster depth passes
+		// so hardware copy passes do not interrupt RDG raster pass merging across the atlas.
+		// If every shadow tile in the atlas will be overwritten via hardware blit from a populated
+		// cached static shadow map, skip the redundant full-atlas depth clear pass.
+		const bool bTryBlitCached = CVarShadowCopyCachedUseBlit.GetValueOnRenderThread() != 0;
+		bool bAllShadowsCoveredByBlit = bTryBlitCached && bNeedsFullClear && ActiveAtlasShadows.Num() > 0;
+		if (bAllShadowsCoveredByBlit)
+		{
+			FCSMSceneExtension& CSMExtForClear = Scene->GetExtension<FCSMSceneExtension>();
+			for (const FProjectedShadowInfo* ProjectedShadowInfo : ActiveAtlasShadows)
+			{
+				if (ProjectedShadowInfo->CacheMode != SDCM_MovablePrimitivesOnly)
+				{
+					bAllShadowsCoveredByBlit = false;
+					break;
+				}
+				const FCachedShadowMapData* CachedData = CSMExtForClear.GetCachedShadowMapData(
+					ProjectedShadowInfo->GetLightSceneInfo().Id, ProjectedShadowInfo->GetCachedShadowMapIndex());
+				if (!CachedData || !CachedData->bCachedShadowMapHasPrimitives || !CachedData->ShadowMap.DepthTarget.IsValid()
+					|| ProjectedShadowInfo->OverlappedUVOnCachedShadowMap.X >= 0.0f)
+				{
+					bAllShadowsCoveredByBlit = false;
+					break;
+				}
+				const FIntPoint SrcSize = CachedData->ShadowMap.DepthTarget->GetDesc().Extent;
+				const int32 DstExtentX = ProjectedShadowInfo->ResolutionX + ProjectedShadowInfo->BorderSize * 2;
+				const int32 DstExtentY = ProjectedShadowInfo->ResolutionY + ProjectedShadowInfo->BorderSize * 2;
+				if (SrcSize.X != DstExtentX || SrcSize.Y != DstExtentY)
+				{
+					bAllShadowsCoveredByBlit = false;
+					break;
+				}
+			}
+		}
+
+		if (bNeedsFullClear && !bAllShadowsCoveredByBlit)
 		{
 			AddClearShadowDepthPass(GraphBuilder, AtlasDepthTexture);
 		}
 
-		if (ParallelShadowPasses.Num() > 0)
+		TSet<const FProjectedShadowInfo*, DefaultKeyFuncs<const FProjectedShadowInfo*>, SceneRenderingSetAllocator> PreCopiedAtlasShadows;
+		if (bTryBlitCached)
 		{
-			for (FProjectedShadowInfo* ProjectedShadowInfo : ParallelShadowPasses)
-			{
-				RDG_GPU_MASK_SCOPE(GraphBuilder, GetGPUMaskForShadow(ProjectedShadowInfo));
-				SetLightEventForShadow(ProjectedShadowInfo);
+			// Batch all cached shadow blits targeting the same atlas into one RDG Copy pass (one Metal blit encoder, zero inter-split barriers).
+			auto* BatchedBlits = GraphBuilder.AllocObject<TArray<FBatchedCachedShadowBlitEntry, SceneRenderingAllocator>>();
+			BatchedBlits->Reserve(ActiveAtlasShadows.Num());
+			FRHIGPUMask CombinedGPUMask = FRHIGPUMask::All();
+			bool bUniformGPUMask = true;
+			bool bFirstMask = true;
 
-				const bool bParallelDispatch = true;
-				bool bDoCrossGPUCopy = false;
+			for (FProjectedShadowInfo* ProjectedShadowInfo : ActiveAtlasShadows)
+			{
+				if (ProjectedShadowInfo->CacheMode == SDCM_MovablePrimitivesOnly)
+				{
+					if (GPreCopiedCachedShadowMaps && GPreCopiedCachedShadowMaps->Contains(ProjectedShadowInfo))
+					{
+						PreCopiedAtlasShadows.Add(ProjectedShadowInfo);
+						continue;
+					}
+					FBatchedCachedShadowBlitEntry Entry;
+					if (BuildBlitCopyCachedShadowMapInfo(GraphBuilder, ProjectedShadowInfo, this, AtlasDepthTexture, Entry))
+					{
 #if WITH_MGPU
-				bDoCrossGPUCopy = IsShadowCached(ProjectedShadowInfo);
+						const FRHIGPUMask Mask = GetGPUMaskForShadow(ProjectedShadowInfo);
+						if (bFirstMask)
+						{
+							CombinedGPUMask = Mask;
+							bFirstMask = false;
+						}
+						else if (CombinedGPUMask != Mask)
+						{
+							bUniformGPUMask = false;
+						}
 #endif
-				ProjectedShadowInfo->RenderDepth(GraphBuilder, this, AtlasDepthTexture, bParallelDispatch, bDoCrossGPUCopy);
+						BatchedBlits->Add(Entry);
+						PreCopiedAtlasShadows.Add(ProjectedShadowInfo);
+					}
+				}
+			}
+
+			if (BatchedBlits->Num() == 1)
+			{
+				RDG_GPU_MASK_SCOPE(GraphBuilder, CombinedGPUMask);
+				AddCopyTexturePass(GraphBuilder, (*BatchedBlits)[0].SrcTexture, AtlasDepthTexture, (*BatchedBlits)[0].CopyInfo);
+			}
+			else if (BatchedBlits->Num() > 1 && bUniformGPUMask)
+			{
+				RDG_GPU_MASK_SCOPE(GraphBuilder, CombinedGPUMask);
+				auto* CopyParams = GraphBuilder.AllocParameters<FBatchCopyCachedShadowMapsParameters>();
+				CopyParams->DestTexture = AtlasDepthTexture;
+				TSet<FRDGTextureRef, DefaultKeyFuncs<FRDGTextureRef>, SceneRenderingSetAllocator> SeenSrc;
+				for (const FBatchedCachedShadowBlitEntry& Entry : *BatchedBlits)
+				{
+					bool bAlready = false;
+					SeenSrc.Add(Entry.SrcTexture, &bAlready);
+					if (!bAlready)
+					{
+						CopyParams->SrcTextures.Emplace(Entry.SrcTexture, ERHIAccess::CopySrc);
+					}
+				}
+				GraphBuilder.AddPass(
+					RDG_EVENT_NAME("CopyTextureBatch(CachedShadowDepthMap -> %s, Count=%d)", AtlasDepthTexture->Name, BatchedBlits->Num()),
+					CopyParams,
+					ERDGPassFlags::Copy,
+					[BatchedBlits, AtlasDepthTexture](FRDGAsyncTask, FRHICommandList& RHICmdList)
+				{
+					FRHITexture* DestRHI = AtlasDepthTexture->GetRHI();
+					for (const FBatchedCachedShadowBlitEntry& Entry : *BatchedBlits)
+					{
+						RHICmdList.CopyTexture(Entry.SrcTexture->GetRHI(), DestRHI, Entry.CopyInfo);
+					}
+				});
+			}
+			else if (BatchedBlits->Num() > 1)
+			{
+				int32 BlitIdx = 0;
+				for (FProjectedShadowInfo* ProjectedShadowInfo : ActiveAtlasShadows)
+				{
+					if (PreCopiedAtlasShadows.Contains(ProjectedShadowInfo))
+					{
+						RDG_GPU_MASK_SCOPE(GraphBuilder, GetGPUMaskForShadow(ProjectedShadowInfo));
+						AddCopyTexturePass(GraphBuilder, (*BatchedBlits)[BlitIdx].SrcTexture, AtlasDepthTexture, (*BatchedBlits)[BlitIdx].CopyInfo);
+						++BlitIdx;
+					}
+				}
 			}
 		}
 
-		EndLightEvent();
+		TGuardValue<const TSet<const FProjectedShadowInfo*, DefaultKeyFuncs<const FProjectedShadowInfo*>, SceneRenderingSetAllocator>*> PreCopiedGuard(
+			GPreCopiedCachedShadowMaps,
+			PreCopiedAtlasShadows.Num() > 0 ? &PreCopiedAtlasShadows : nullptr);
 
-		if (SerialShadowPasses.Num() > 0)
+		auto TryRenderMergedAtlasGroup = [&](TArrayView<FProjectedShadowInfo*> ShadowsToMerge) -> bool
 		{
-			for (FProjectedShadowInfo* ProjectedShadowInfo : SerialShadowPasses)
+			if (!CVarShadowMergeAtlasPasses.GetValueOnRenderThread() ||
+				ShadowsToMerge.Num() < 2 ||
+				GetFeatureLevelShadingPath(FeatureLevel) != EShadingPath::Deferred ||
+				CVarCSMShadowDepthReuse.GetValueOnRenderThread() != 0)
 			{
-				RDG_GPU_MASK_SCOPE(GraphBuilder, GetGPUMaskForShadow(ProjectedShadowInfo));
-				SetLightEventForShadow(ProjectedShadowInfo);
-
-				const bool bParallelDispatch = false;
-				bool bDoCrossGPUCopy = false;
-#if WITH_MGPU
-				bDoCrossGPUCopy = IsShadowCached(ProjectedShadowInfo);
-#endif
-				ProjectedShadowInfo->RenderDepth(GraphBuilder, this, AtlasDepthTexture, bParallelDispatch, bDoCrossGPUCopy);
+				return false;
 			}
+
+			FRHIGPUMask CombinedGPUMask = FRHIGPUMask::All();
+			for (int32 i = 0; i < ShadowsToMerge.Num(); ++i)
+			{
+				FProjectedShadowInfo* Shadow = ShadowsToMerge[i];
+				if (!Shadow || !Shadow->ShadowDepthView)
+				{
+					return false;
+				}
+				if ((Shadow->CacheMode == SDCM_MovablePrimitivesOnly || Shadow->CacheMode == SDCM_CSMScrolling) &&
+					!PreCopiedAtlasShadows.Contains(Shadow))
+				{
+					return false;
+				}
+#if WITH_MGPU
+				if (IsShadowCached(Shadow))
+				{
+					return false;
+				}
+				const FRHIGPUMask Mask = GetGPUMaskForShadow(Shadow);
+				if (i == 0)
+				{
+					CombinedGPUMask = Mask;
+				}
+				else if (CombinedGPUMask != Mask)
+				{
+					return false;
+				}
+#endif
+			}
+
+			struct FMergedAtlasShadowEntry
+			{
+				FProjectedShadowInfo* Shadow = nullptr;
+				TUniformBufferRef<FViewUniformShaderParameters> ViewUniformBuffer;
+				TRDGUniformBufferRef<FShadowDepthPassUniformParameters> DeferredPassUniformBuffer = nullptr;
+				FInstanceCullingDrawParams InstanceCullingDrawParams;
+			};
+
+			const bool bRequiresBorderClamp = !FProjectedShadowInfo::SupportsShadowStencilCulling(ShaderPlatform);
+			RDG_GPU_MASK_SCOPE(GraphBuilder, CombinedGPUMask);
+
+			for (int32 ChunkStart = 0; ChunkStart < ShadowsToMerge.Num(); ChunkStart += GMaxMergedAtlasShadows)
+			{
+				const int32 ChunkCount = FMath::Min(GMaxMergedAtlasShadows, ShadowsToMerge.Num() - ChunkStart);
+				if (ChunkCount == 1)
+				{
+					FProjectedShadowInfo* SingleShadow = ShadowsToMerge[ChunkStart];
+					SetLightEventForShadow(SingleShadow);
+					SingleShadow->RenderDepth(GraphBuilder, this, AtlasDepthTexture, false, false);
+					EndLightEvent();
+					continue;
+				}
+
+				auto* Entries = GraphBuilder.AllocObject<TArray<FMergedAtlasShadowEntry, SceneRenderingAllocator>>();
+				Entries->Reserve(ChunkCount);
+
+				FInstanceCullingDrawParams SharedCullingParams{};
+				bool bCanShareCullingBuffers = true;
+
+				for (int32 LocalIdx = 0; LocalIdx < ChunkCount; ++LocalIdx)
+				{
+					FProjectedShadowInfo* Shadow = ShadowsToMerge[ChunkStart + LocalIdx];
+					if (Shadow->DependentView)
+					{
+						extern TSet<IPersistentViewUniformBufferExtension*> PersistentViewUniformBufferExtensions;
+						for (IPersistentViewUniformBufferExtension* Extension : PersistentViewUniformBufferExtensions)
+						{
+							Extension->BeginRenderView(Shadow->DependentView);
+						}
+					}
+
+					FMergedAtlasShadowEntry& Entry = Entries->AddDefaulted_GetRef();
+					Entry.Shadow = Shadow;
+					Entry.ViewUniformBuffer = Shadow->ShadowDepthView->ViewUniformBuffer;
+
+					auto* ShadowDepthPassParameters = GraphBuilder.AllocParameters<FShadowDepthPassUniformParameters>();
+					SetupShadowDepthPassUniformBuffer(Shadow, GraphBuilder, *Shadow->ShadowDepthView, *ShadowDepthPassParameters);
+					Entry.DeferredPassUniformBuffer = GraphBuilder.CreateUniformBuffer(ShadowDepthPassParameters);
+
+					Shadow->GetShadowDepthPass().BuildRenderingCommands(GraphBuilder, Scene->GPUScene, Entry.InstanceCullingDrawParams);
+
+					auto MergeSharedHandle = [&bCanShareCullingBuffers](auto& SharedRef, const auto& EntryRef)
+					{
+						if (EntryRef)
+						{
+							if (!SharedRef)
+							{
+								SharedRef = EntryRef;
+							}
+							else if (SharedRef != EntryRef)
+							{
+								bCanShareCullingBuffers = false;
+							}
+						}
+					};
+					MergeSharedHandle(SharedCullingParams.DrawIndirectArgsBuffer, Entry.InstanceCullingDrawParams.DrawIndirectArgsBuffer);
+					MergeSharedHandle(SharedCullingParams.InstanceIdOffsetBuffer, Entry.InstanceCullingDrawParams.InstanceIdOffsetBuffer);
+					MergeSharedHandle(SharedCullingParams.InstanceCulling, Entry.InstanceCullingDrawParams.InstanceCulling);
+					MergeSharedHandle(SharedCullingParams.Scene, Entry.InstanceCullingDrawParams.Scene);
+				}
+
+				if (!bCanShareCullingBuffers)
+				{
+					// Fallback if immediate mode or heterogeneous non-deferred culling buffers are present.
+					for (const FMergedAtlasShadowEntry& Entry : *Entries)
+					{
+						FShadowDepthPassParameters* FallbackParams = GraphBuilder.AllocParameters<FShadowDepthPassParameters>();
+						FallbackParams->View = Entry.ViewUniformBuffer;
+						FallbackParams->DeferredPassUniformBuffer = Entry.DeferredPassUniformBuffer;
+						FallbackParams->VirtualShadowMap = VirtualShadowMapArray.GetUniformBuffer(0);
+						FallbackParams->InstanceCullingDrawParams = Entry.InstanceCullingDrawParams;
+						FallbackParams->RenderTargets.DepthStencil = FDepthStencilBinding(
+							AtlasDepthTexture,
+							ERenderTargetLoadAction::ELoad,
+							ERenderTargetLoadAction::ENoAction,
+							FExclusiveDepthStencil::DepthWrite_StencilNop);
+
+						GraphBuilder.AddPass(
+							RDG_EVENT_NAME("ShadowDepthPass"),
+							FallbackParams,
+							ERDGPassFlags::Raster,
+							[Shadow = Entry.Shadow, FallbackParams, bRequiresBorderClamp](FRDGAsyncTask, FRHICommandList& RHICmdList)
+						{
+							Shadow->SetStateForView(RHICmdList, bRequiresBorderClamp);
+							Shadow->GetShadowDepthPass().Draw(RHICmdList, &FallbackParams->InstanceCullingDrawParams);
+						});
+					}
+					continue;
+				}
+
+				FMergedShadowDepthPassParameters* PassParameters = GraphBuilder.AllocParameters<FMergedShadowDepthPassParameters>();
+				PassParameters->VirtualShadowMap = VirtualShadowMapArray.GetUniformBuffer(0);
+				PassParameters->InstanceCullingDrawParams = SharedCullingParams;
+				for (int32 LocalIdx = 0; LocalIdx < ChunkCount; ++LocalIdx)
+				{
+					PassParameters->ShadowPassUniformBuffers[LocalIdx].DeferredPassUniformBuffer = GetShaderBinding((*Entries)[LocalIdx].DeferredPassUniformBuffer);
+				}
+				PassParameters->RenderTargets.DepthStencil = FDepthStencilBinding(
+					AtlasDepthTexture,
+					ERenderTargetLoadAction::ELoad,
+					ERenderTargetLoadAction::ENoAction,
+					FExclusiveDepthStencil::DepthWrite_StencilNop);
+
+				GraphBuilder.AddPass(
+					RDG_EVENT_NAME("ShadowDepthAtlasMerged(Count=%d)", ChunkCount),
+					PassParameters,
+					ERDGPassFlags::Raster,
+					[Entries, PassParameters, bRequiresBorderClamp](FRDGAsyncTask, FRHICommandList& RHICmdList)
+				{
+					FRHIUniformBuffer* VsmRHI = PassParameters->VirtualShadowMap ? PassParameters->VirtualShadowMap->GetRHI() : nullptr;
+					for (const FMergedAtlasShadowEntry& Entry : *Entries)
+					{
+						FUniformBufferStaticBindings StaticBindings;
+						StaticBindings.TryAddUniformBuffer(Entry.ViewUniformBuffer.GetReference());
+						StaticBindings.TryAddUniformBuffer(Entry.DeferredPassUniformBuffer->GetRHI());
+						StaticBindings.TryAddUniformBuffer(VsmRHI);
+						StaticBindings.TryAddUniformBuffer(Entry.InstanceCullingDrawParams.InstanceCulling ? Entry.InstanceCullingDrawParams.InstanceCulling->GetRHI() : nullptr);
+						StaticBindings.TryAddUniformBuffer(Entry.InstanceCullingDrawParams.Scene ? Entry.InstanceCullingDrawParams.Scene->GetRHI() : nullptr);
+						RHICmdList.SetStaticUniformBuffers(StaticBindings);
+
+						Entry.Shadow->SetStateForView(RHICmdList, bRequiresBorderClamp);
+						Entry.Shadow->GetShadowDepthPass().Draw(RHICmdList, &Entry.InstanceCullingDrawParams);
+					}
+				});
+			}
+
+			return true;
+		};
+
+		const bool bMergeParallelToo =
+			CVarShadowMergeAtlasPasses.GetValueOnRenderThread() != 0 &&
+			CVarShadowMergeAtlasParallelPasses.GetValueOnRenderThread() != 0 &&
+			ParallelShadowPasses.Num() <= 8;
+
+		bool bMergedAllPasses = false;
+		if (bMergeParallelToo && (ParallelShadowPasses.Num() + SerialShadowPasses.Num()) >= 2)
+		{
+			TArray<FProjectedShadowInfo*, SceneRenderingAllocator> CombinedPasses;
+			CombinedPasses.Reserve(ParallelShadowPasses.Num() + SerialShadowPasses.Num());
+			CombinedPasses.Append(ParallelShadowPasses);
+			CombinedPasses.Append(SerialShadowPasses);
+			bMergedAllPasses = TryRenderMergedAtlasGroup(CombinedPasses);
 		}
 
-		EndLightEvent();
+		if (!bMergedAllPasses)
+		{
+			if (ParallelShadowPasses.Num() > 0)
+			{
+				for (FProjectedShadowInfo* ProjectedShadowInfo : ParallelShadowPasses)
+				{
+					RDG_GPU_MASK_SCOPE(GraphBuilder, GetGPUMaskForShadow(ProjectedShadowInfo));
+					SetLightEventForShadow(ProjectedShadowInfo);
+
+					const bool bParallelDispatch = true;
+					bool bDoCrossGPUCopy = false;
+#if WITH_MGPU
+					bDoCrossGPUCopy = IsShadowCached(ProjectedShadowInfo);
+#endif
+					ProjectedShadowInfo->RenderDepth(GraphBuilder, this, AtlasDepthTexture, bParallelDispatch, bDoCrossGPUCopy);
+				}
+			}
+
+			EndLightEvent();
+
+			if (SerialShadowPasses.Num() > 0 && !TryRenderMergedAtlasGroup(SerialShadowPasses))
+			{
+				for (FProjectedShadowInfo* ProjectedShadowInfo : SerialShadowPasses)
+				{
+					RDG_GPU_MASK_SCOPE(GraphBuilder, GetGPUMaskForShadow(ProjectedShadowInfo));
+					SetLightEventForShadow(ProjectedShadowInfo);
+
+					const bool bParallelDispatch = false;
+					bool bDoCrossGPUCopy = false;
+#if WITH_MGPU
+					bDoCrossGPUCopy = IsShadowCached(ProjectedShadowInfo);
+#endif
+					ProjectedShadowInfo->RenderDepth(GraphBuilder, this, AtlasDepthTexture, bParallelDispatch, bDoCrossGPUCopy);
+				}
+			}
+
+			EndLightEvent();
+		}
 
 		if (bNaniteEnabled)
 		{
@@ -2054,10 +2795,169 @@ void FSceneRenderer::RenderShadowDepthMapAtlases(FRDGBuilder& GraphBuilder)
 		#endif // SUPPORTS_VISUALIZE_TEXTURE
 
 		// Make readable because AtlasDepthTexture is not tracked via RDG yet
-		ShadowMapAtlas.RenderTargets.DepthTarget = ConvertToExternalAccessTexture(GraphBuilder, ExternalAccessQueue, AtlasDepthTexture, AtlasDepthTextureAccessFinal);
+		ShadowMapAtlas.RenderTargets.DepthTarget = ConvertToExternalAccessTexture(GraphBuilder, ExternalAccessQueue, AtlasDepthTexture, AtlasDepthTextureAccessFinal, AtlasDepthTexturePipelinesFinal);
 	}
 
 	ExternalAccessQueue.Submit(GraphBuilder);
+}
+
+static FAsyncUnifiedShadowBlitState* BuildAndScheduleUnifiedCachedShadowBlits(
+	FRDGBuilder& GraphBuilder,
+	FSceneRenderer& SceneRenderer,
+	bool bNaniteEnabled,
+	ERDGPassFlags CopyPassFlags)
+{
+	const int32 NumCubemaps = SceneRenderer.SortedShadowsForShadowDepthPass.ShadowMapCubemaps.Num();
+	const bool bTryUnifiedCachedBlit =
+		CVarShadowCopyCachedUseBlit.GetValueOnRenderThread() != 0 &&
+		CVarCSMShadowDepthReuse.GetValueOnRenderThread() == 0 &&
+		!SceneRenderer.Views.IsEmpty() && !SceneRenderer.Views[0].IsRuntimeReflectionCapture();
+
+	if (!bTryUnifiedCachedBlit)
+	{
+		return nullptr;
+	}
+
+	FAsyncUnifiedShadowBlitState* State = GraphBuilder.AllocObject<FAsyncUnifiedShadowBlitState>();
+	State->RegisteredCubeTextures.SetNumZeroed(NumCubemaps);
+	State->DirectBoundCubeMask.Init(false, NumCubemaps);
+
+	auto* UnifiedBlits = GraphBuilder.AllocObject<TArray<FBatchedMultiDestCachedShadowBlitEntry, SceneRenderingAllocator>>();
+	UnifiedBlits->Reserve(SceneRenderer.SortedShadowsForShadowDepthPass.ShadowMapAtlases.Num() * 4 + NumCubemaps);
+	FRHIGPUMask CombinedUnifiedGPUMask = FRHIGPUMask::All();
+	bool bUniformUnifiedGPUMask = true;
+	bool bFirstUnifiedMask = true;
+	FCSMSceneExtension& CSMExtUnified = SceneRenderer.Scene->GetExtension<FCSMSceneExtension>();
+
+	// 1. Collect all full-coverage atlas cached blits
+	for (int32 AtlasIndex = 0; AtlasIndex < SceneRenderer.SortedShadowsForShadowDepthPass.ShadowMapAtlases.Num(); ++AtlasIndex)
+	{
+		FSortedShadowMapAtlas& ShadowMapAtlas = SceneRenderer.SortedShadowsForShadowDepthPass.ShadowMapAtlases[AtlasIndex];
+		TArray<FProjectedShadowInfo*, SceneRenderingAllocator> ActiveAtlasShadows;
+		ActiveAtlasShadows.Reserve(ShadowMapAtlas.Shadows.Num());
+		for (FProjectedShadowInfo* ProjectedShadowInfo : ShadowMapAtlas.Shadows)
+		{
+			if (!TryDirectBindCachedShadowIfNoDraws(ProjectedShadowInfo, SceneRenderer.Scene, bNaniteEnabled))
+			{
+				ActiveAtlasShadows.Add(ProjectedShadowInfo);
+			}
+		}
+		if (ActiveAtlasShadows.IsEmpty())
+		{
+			continue;
+		}
+
+		bool bAllCovered = true;
+		for (const FProjectedShadowInfo* ProjectedShadowInfo : ActiveAtlasShadows)
+		{
+			if (ProjectedShadowInfo->CacheMode != SDCM_MovablePrimitivesOnly || ProjectedShadowInfo->OverlappedUVOnCachedShadowMap.X >= 0.0f)
+			{
+				bAllCovered = false;
+				break;
+			}
+			const FCachedShadowMapData* CachedData = CSMExtUnified.GetCachedShadowMapData(
+				ProjectedShadowInfo->GetLightSceneInfo().Id, ProjectedShadowInfo->GetCachedShadowMapIndex());
+			if (!CachedData || !CachedData->bCachedShadowMapHasPrimitives || !CachedData->ShadowMap.DepthTarget.IsValid())
+			{
+				bAllCovered = false;
+				break;
+			}
+			const FIntPoint SrcSize = CachedData->ShadowMap.DepthTarget->GetDesc().Extent;
+			const int32 DstExtentX = ProjectedShadowInfo->ResolutionX + ProjectedShadowInfo->BorderSize * 2;
+			const int32 DstExtentY = ProjectedShadowInfo->ResolutionY + ProjectedShadowInfo->BorderSize * 2;
+			if (SrcSize.X != DstExtentX || SrcSize.Y != DstExtentY)
+			{
+				bAllCovered = false;
+				break;
+			}
+		}
+		if (!bAllCovered)
+		{
+			continue;
+		}
+
+		FRDGTextureRef AtlasDepthTexture = GraphBuilder.RegisterExternalTexture(ShadowMapAtlas.RenderTargets.DepthTarget);
+		for (FProjectedShadowInfo* ProjectedShadowInfo : ActiveAtlasShadows)
+		{
+			FBatchedCachedShadowBlitEntry SingleEntry;
+			if (BuildBlitCopyCachedShadowMapInfo(GraphBuilder, ProjectedShadowInfo, &SceneRenderer, AtlasDepthTexture, SingleEntry))
+			{
+#if WITH_MGPU
+				const FRHIGPUMask Mask = SceneRenderer.GetGPUMaskForShadow(ProjectedShadowInfo);
+				if (bFirstUnifiedMask) { CombinedUnifiedGPUMask = Mask; bFirstUnifiedMask = false; }
+				else if (CombinedUnifiedGPUMask != Mask) { bUniformUnifiedGPUMask = false; }
+#endif
+				UnifiedBlits->Add(FBatchedMultiDestCachedShadowBlitEntry{ SingleEntry.SrcTexture, AtlasDepthTexture, SingleEntry.CopyInfo });
+				State->PreCopiedShadows.Add(ProjectedShadowInfo);
+			}
+		}
+	}
+
+	// 2. Collect all cubemap cached blits
+	for (int32 CubemapIndex = 0; CubemapIndex < NumCubemaps; ++CubemapIndex)
+	{
+		FSortedShadowMapAtlas& ShadowMap = SceneRenderer.SortedShadowsForShadowDepthPass.ShadowMapCubemaps[CubemapIndex];
+		check(ShadowMap.Shadows.Num() == 1);
+		FProjectedShadowInfo* ProjectedShadowInfo = ShadowMap.Shadows[0];
+		if (TryDirectBindCachedShadowIfNoDraws(ProjectedShadowInfo, SceneRenderer.Scene, bNaniteEnabled))
+		{
+			ShadowMap.RenderTargets.DepthTarget = ProjectedShadowInfo->RenderTargets.DepthTarget;
+			State->DirectBoundCubeMask[CubemapIndex] = true;
+			continue;
+		}
+		FRDGTextureRef ShadowDepthTexture = GraphBuilder.RegisterExternalTexture(ShadowMap.RenderTargets.DepthTarget);
+		State->RegisteredCubeTextures[CubemapIndex] = ShadowDepthTexture;
+		if (ProjectedShadowInfo->CacheMode == SDCM_MovablePrimitivesOnly)
+		{
+			FBatchedCachedShadowBlitEntry SingleEntry;
+			if (BuildBlitCopyCachedShadowMapInfo(GraphBuilder, ProjectedShadowInfo, &SceneRenderer, ShadowDepthTexture, SingleEntry))
+			{
+#if WITH_MGPU
+				const FRHIGPUMask Mask = SceneRenderer.GetGPUMaskForShadow(ProjectedShadowInfo);
+				if (bFirstUnifiedMask) { CombinedUnifiedGPUMask = Mask; bFirstUnifiedMask = false; }
+				else if (CombinedUnifiedGPUMask != Mask) { bUniformUnifiedGPUMask = false; }
+#endif
+				UnifiedBlits->Add(FBatchedMultiDestCachedShadowBlitEntry{ SingleEntry.SrcTexture, ShadowDepthTexture, SingleEntry.CopyInfo });
+				State->PreCopiedShadows.Add(ProjectedShadowInfo);
+			}
+		}
+	}
+
+	if (UnifiedBlits->Num() > 1 && bUniformUnifiedGPUMask)
+	{
+		RDG_GPU_MASK_SCOPE(GraphBuilder, CombinedUnifiedGPUMask);
+		auto* CopyParams = GraphBuilder.AllocParameters<FBatchCopyMultiDestCachedShadowMapsParameters>();
+		TSet<FRDGTextureRef, DefaultKeyFuncs<FRDGTextureRef>, SceneRenderingSetAllocator> SeenSrc;
+		TSet<FRDGTextureRef, DefaultKeyFuncs<FRDGTextureRef>, SceneRenderingSetAllocator> SeenDst;
+		for (const FBatchedMultiDestCachedShadowBlitEntry& Entry : *UnifiedBlits)
+		{
+			bool bAlreadySrc = false;
+			SeenSrc.Add(Entry.SrcTexture, &bAlreadySrc);
+			if (!bAlreadySrc) { CopyParams->SrcTextures.Emplace(Entry.SrcTexture, ERHIAccess::CopySrc); }
+			bool bAlreadyDst = false;
+			SeenDst.Add(Entry.DestTexture, &bAlreadyDst);
+			if (!bAlreadyDst) { CopyParams->DestTextures.Emplace(Entry.DestTexture, ERHIAccess::CopyDest); }
+		}
+		GraphBuilder.AddPass(
+			RDG_EVENT_NAME("CopyTextureBatch(CachedShadowDepthMap -> AllShadowMaps, Count=%d)", UnifiedBlits->Num()),
+			CopyParams,
+			CopyPassFlags,
+			[UnifiedBlits](FRDGAsyncTask, FRHICommandList& RHICmdList)
+		{
+			for (const FBatchedMultiDestCachedShadowBlitEntry& Entry : *UnifiedBlits)
+			{
+				RHICmdList.CopyTexture(Entry.SrcTexture->GetRHI(), Entry.DestTexture->GetRHI(), Entry.CopyInfo);
+			}
+		});
+		return State;
+	}
+
+	return nullptr;
+}
+
+void* PrepareUnifiedCachedShadowBlitsForAsyncOverlap(FRDGBuilder& GraphBuilder, FSceneRenderer& SceneRenderer, bool bNaniteEnabled)
+{
+	return BuildAndScheduleUnifiedCachedShadowBlits(GraphBuilder, SceneRenderer, bNaniteEnabled, ERDGPassFlags::Copy);
 }
 
 void FSceneRenderer::RenderShadowDepthMaps(FRDGBuilder& GraphBuilder, FDynamicShadowsTaskData* DynamicShadowsTaskData, FInstanceCullingManager &InstanceCullingManager, FRDGExternalAccessQueue& ExternalAccessQueue)
@@ -2092,7 +2992,10 @@ void FSceneRenderer::RenderShadowDepthMaps(FRDGBuilder& GraphBuilder, FDynamicSh
 	// Begin new deferred culling batching scope to catch shadow render passes, as there can use dynamic primitives that have not been uploaded before 
 	// the previous batching scope. Also flushes the culling views registered during the setup (in InitViewsAfterPrepass) that are referenced in the shadow view
 	// culling.
-	InstanceCullingManager.BeginDeferredCulling(GraphBuilder);
+	if (!GShadowDeferredCullingAlreadyStarted)
+	{
+		InstanceCullingManager.BeginDeferredCulling(GraphBuilder);
+	}
 
 	const bool bNaniteEnabled = 
 		UseNanite(ShaderPlatform) &&
@@ -2104,19 +3007,170 @@ void FSceneRenderer::RenderShadowDepthMaps(FRDGBuilder& GraphBuilder, FDynamicSh
 		ShadowSceneRenderer->RenderVirtualShadowMaps(GraphBuilder, bNaniteEnabled);
 	}
 
+	// Use pre-scheduled AsyncCompute unified blits if prepared before BasePass; otherwise hoist onto Graphics here.
+	const int32 NumCubemaps = SortedShadowsForShadowDepthPass.ShadowMapCubemaps.Num();
+	FAsyncUnifiedShadowBlitState* UnifiedBlitState = static_cast<FAsyncUnifiedShadowBlitState*>(GAsyncUnifiedShadowBlitState);
+	if (!UnifiedBlitState)
+	{
+		UnifiedBlitState = BuildAndScheduleUnifiedCachedShadowBlits(GraphBuilder, *this, bNaniteEnabled, ERDGPassFlags::Copy);
+	}
+
+	TArray<FRDGTextureRef, SceneRenderingAllocator> FallbackRegisteredCubeTextures;
+	TBitArray<SceneRenderingBitArrayAllocator> FallbackDirectBoundCubeMask;
+	if (!UnifiedBlitState)
+	{
+		FallbackRegisteredCubeTextures.SetNumZeroed(NumCubemaps);
+		FallbackDirectBoundCubeMask.Init(false, NumCubemaps);
+	}
+	TArray<FRDGTextureRef, SceneRenderingAllocator>& RegisteredCubeTextures = UnifiedBlitState ? UnifiedBlitState->RegisteredCubeTextures : FallbackRegisteredCubeTextures;
+	TBitArray<SceneRenderingBitArrayAllocator>& DirectBoundCubeMask = UnifiedBlitState ? UnifiedBlitState->DirectBoundCubeMask : FallbackDirectBoundCubeMask;
+
+	TGuardValue<const TSet<const FProjectedShadowInfo*, DefaultKeyFuncs<const FProjectedShadowInfo*>, SceneRenderingSetAllocator>*> UnifiedPreCopiedGuard(
+		GPreCopiedCachedShadowMaps,
+		(UnifiedBlitState && UnifiedBlitState->PreCopiedShadows.Num() > 0) ? &UnifiedBlitState->PreCopiedShadows : nullptr);
+
 	// Render non-VSM shadows
 	RenderShadowDepthMapAtlases(GraphBuilder);
 
 	const bool bUseGeometryShader = !GRHISupportsArrayIndexFromAnyShader;
 
-	for (int32 CubemapIndex = 0; CubemapIndex < SortedShadowsForShadowDepthPass.ShadowMapCubemaps.Num(); CubemapIndex++)
-	{
-		FSortedShadowMapAtlas& ShadowMap = SortedShadowsForShadowDepthPass.ShadowMapCubemaps[CubemapIndex];
-		FRDGTextureRef ShadowDepthTexture = GraphBuilder.RegisterExternalTexture(ShadowMap.RenderTargets.DepthTarget);
-		const FIntPoint TargetSize = ShadowDepthTexture->Desc.Extent;
+	TSet<const FProjectedShadowInfo*, DefaultKeyFuncs<const FProjectedShadowInfo*>, SceneRenderingSetAllocator> PreCopiedCubeShadows;
 
+	if (NumCubemaps > 0)
+	{
+		const bool bTryBlitCachedCubes = CVarShadowCopyCachedUseBlit.GetValueOnRenderThread() != 0;
+		auto* BatchedCubeBlits = GraphBuilder.AllocObject<TArray<FBatchedMultiDestCachedShadowBlitEntry, SceneRenderingAllocator>>();
+		BatchedCubeBlits->Reserve(NumCubemaps);
+		FRHIGPUMask CombinedCubeGPUMask = FRHIGPUMask::All();
+		bool bUniformCubeGPUMask = true;
+		bool bFirstCubeMask = true;
+
+		for (int32 CubemapIndex = 0; CubemapIndex < NumCubemaps; CubemapIndex++)
+		{
+			if (DirectBoundCubeMask[CubemapIndex])
+			{
+				continue;
+			}
+			FSortedShadowMapAtlas& ShadowMap = SortedShadowsForShadowDepthPass.ShadowMapCubemaps[CubemapIndex];
+			check(ShadowMap.Shadows.Num() == 1);
+			FProjectedShadowInfo* ProjectedShadowInfo = ShadowMap.Shadows[0];
+
+			// Zero dynamic draw commands: reuse the static cached cubemap directly without allocating/blitting a transient copy.
+			if (!RegisteredCubeTextures[CubemapIndex] && TryDirectBindCachedShadowIfNoDraws(ProjectedShadowInfo, Scene, bNaniteEnabled))
+			{
+				ShadowMap.RenderTargets.DepthTarget = ProjectedShadowInfo->RenderTargets.DepthTarget;
+				DirectBoundCubeMask[CubemapIndex] = true;
+				continue;
+			}
+
+			FRDGTextureRef ShadowDepthTexture = RegisteredCubeTextures[CubemapIndex] ? RegisteredCubeTextures[CubemapIndex] : GraphBuilder.RegisterExternalTexture(ShadowMap.RenderTargets.DepthTarget);
+			RegisteredCubeTextures[CubemapIndex] = ShadowDepthTexture;
+
+			if (bTryBlitCachedCubes && ProjectedShadowInfo->CacheMode == SDCM_MovablePrimitivesOnly)
+			{
+				if (GPreCopiedCachedShadowMaps && GPreCopiedCachedShadowMaps->Contains(ProjectedShadowInfo))
+				{
+					PreCopiedCubeShadows.Add(ProjectedShadowInfo);
+					continue;
+				}
+				FBatchedCachedShadowBlitEntry SingleEntry;
+				if (BuildBlitCopyCachedShadowMapInfo(GraphBuilder, ProjectedShadowInfo, this, ShadowDepthTexture, SingleEntry))
+				{
+#if WITH_MGPU
+					const FRHIGPUMask Mask = GetGPUMaskForShadow(ProjectedShadowInfo);
+					if (bFirstCubeMask)
+					{
+						CombinedCubeGPUMask = Mask;
+						bFirstCubeMask = false;
+					}
+					else if (CombinedCubeGPUMask != Mask)
+					{
+						bUniformCubeGPUMask = false;
+					}
+#endif
+					BatchedCubeBlits->Add(FBatchedMultiDestCachedShadowBlitEntry{ SingleEntry.SrcTexture, ShadowDepthTexture, SingleEntry.CopyInfo });
+					PreCopiedCubeShadows.Add(ProjectedShadowInfo);
+				}
+			}
+		}
+
+		// Execute all cached cubemap blits in one single RDG Copy pass (one Metal blit encoder) before cubemap raster passes.
+		if (BatchedCubeBlits->Num() == 1)
+		{
+			RDG_GPU_MASK_SCOPE(GraphBuilder, CombinedCubeGPUMask);
+			AddCopyTexturePass(GraphBuilder, (*BatchedCubeBlits)[0].SrcTexture, (*BatchedCubeBlits)[0].DestTexture, (*BatchedCubeBlits)[0].CopyInfo);
+		}
+		else if (BatchedCubeBlits->Num() > 1 && bUniformCubeGPUMask)
+		{
+			RDG_GPU_MASK_SCOPE(GraphBuilder, CombinedCubeGPUMask);
+			auto* CopyParams = GraphBuilder.AllocParameters<FBatchCopyMultiDestCachedShadowMapsParameters>();
+			TSet<FRDGTextureRef, DefaultKeyFuncs<FRDGTextureRef>, SceneRenderingSetAllocator> SeenSrc;
+			TSet<FRDGTextureRef, DefaultKeyFuncs<FRDGTextureRef>, SceneRenderingSetAllocator> SeenDst;
+			for (const FBatchedMultiDestCachedShadowBlitEntry& Entry : *BatchedCubeBlits)
+			{
+				bool bAlreadySrc = false;
+				SeenSrc.Add(Entry.SrcTexture, &bAlreadySrc);
+				if (!bAlreadySrc)
+				{
+					CopyParams->SrcTextures.Emplace(Entry.SrcTexture, ERHIAccess::CopySrc);
+				}
+				bool bAlreadyDst = false;
+				SeenDst.Add(Entry.DestTexture, &bAlreadyDst);
+				if (!bAlreadyDst)
+				{
+					CopyParams->DestTextures.Emplace(Entry.DestTexture, ERHIAccess::CopyDest);
+				}
+			}
+
+			GraphBuilder.AddPass(
+				RDG_EVENT_NAME("CopyTextureBatch(CachedCubeShadowDepth -> CubeShadowDepth, Count=%d)", BatchedCubeBlits->Num()),
+				CopyParams,
+				ERDGPassFlags::Copy,
+				[BatchedCubeBlits](FRDGAsyncTask, FRHICommandList& RHICmdList)
+			{
+				for (const FBatchedMultiDestCachedShadowBlitEntry& Entry : *BatchedCubeBlits)
+				{
+					RHICmdList.CopyTexture(Entry.SrcTexture->GetRHI(), Entry.DestTexture->GetRHI(), Entry.CopyInfo);
+				}
+			});
+		}
+		else if (BatchedCubeBlits->Num() > 1)
+		{
+			int32 BlitIdx = 0;
+			for (int32 CubemapIndex = 0; CubemapIndex < NumCubemaps; CubemapIndex++)
+			{
+				if (DirectBoundCubeMask[CubemapIndex])
+				{
+					continue;
+				}
+				FProjectedShadowInfo* ProjectedShadowInfo = SortedShadowsForShadowDepthPass.ShadowMapCubemaps[CubemapIndex].Shadows[0];
+				if (PreCopiedCubeShadows.Contains(ProjectedShadowInfo))
+				{
+					RDG_GPU_MASK_SCOPE(GraphBuilder, GetGPUMaskForShadow(ProjectedShadowInfo));
+					AddCopyTexturePass(GraphBuilder, (*BatchedCubeBlits)[BlitIdx].SrcTexture, (*BatchedCubeBlits)[BlitIdx].DestTexture, (*BatchedCubeBlits)[BlitIdx].CopyInfo);
+					++BlitIdx;
+				}
+			}
+		}
+	}
+
+	TGuardValue<const TSet<const FProjectedShadowInfo*, DefaultKeyFuncs<const FProjectedShadowInfo*>, SceneRenderingSetAllocator>*> PreCopiedCubeGuard(
+		GPreCopiedCachedShadowMaps,
+		PreCopiedCubeShadows.Num() > 0 ? &PreCopiedCubeShadows : nullptr);
+
+	for (int32 CubemapIndex = 0; CubemapIndex < NumCubemaps; CubemapIndex++)
+	{
+		if (DirectBoundCubeMask[CubemapIndex])
+		{
+			continue;
+		}
+
+		FSortedShadowMapAtlas& ShadowMap = SortedShadowsForShadowDepthPass.ShadowMapCubemaps[CubemapIndex];
 		check(ShadowMap.Shadows.Num() == 1);
 		FProjectedShadowInfo* ProjectedShadowInfo = ShadowMap.Shadows[0];
+
+		FRDGTextureRef ShadowDepthTexture = RegisteredCubeTextures[CubemapIndex];
+		const FIntPoint TargetSize = ShadowDepthTexture->Desc.Extent;
 		RDG_GPU_MASK_SCOPE(GraphBuilder, GetGPUMaskForShadow(ProjectedShadowInfo));
 
 		FString LightNameWithLevel;
@@ -2288,7 +3342,40 @@ void FSceneRenderer::RenderShadowDepthMaps(FRDGBuilder& GraphBuilder, FDynamicSh
 		}
 
 		// Make readable because ShadowDepthTexture is not tracked via RDG yet
-		ShadowMap.RenderTargets.DepthTarget = ConvertToExternalAccessTexture(GraphBuilder, ExternalAccessQueue, ShadowDepthTexture);
+		const bool bCubeHasVolumetricShadow = ProjectedShadowInfo->GetLightSceneInfo().Proxy->CastsVolumetricShadow();
+		const ERHIPipeline CubeShadowPipelinesFinal = (bCubeHasVolumetricShadow && ShouldRenderVolumetricFog() && GSupportsEfficientAsyncCompute) ? ERHIPipeline::All : ERHIPipeline::Graphics;
+		ShadowMap.RenderTargets.DepthTarget = ConvertToExternalAccessTexture(GraphBuilder, ExternalAccessQueue, ShadowDepthTexture, ERHIAccess::SRVMask, CubeShadowPipelinesFinal);
+	}
+
+	// Capture coarse static minimum-depth occlusion grids once per cached non-directional shadow map.
+	if (CVarShadowCachedStaticMinDepthCull.GetValueOnRenderThread() != 0)
+	{
+		const bool bCanUseAsyncShadowRead = ShouldRenderVolumetricFog() && GSupportsEfficientAsyncCompute;
+		for (const FSortedShadowMapAtlas& ShadowMapAtlas : SortedShadowsForShadowDepthPass.ShadowMapAtlases)
+		{
+			bool bAtlasHasVolumetricShadow = false;
+			for (const FProjectedShadowInfo* ProjectedShadowInfo : ShadowMapAtlas.Shadows)
+			{
+				if (ProjectedShadowInfo->GetLightSceneInfo().Proxy->CastsVolumetricShadow())
+				{
+					bAtlasHasVolumetricShadow = true;
+					break;
+				}
+			}
+			const ERHIPipeline AtlasPipelinesFinal = (bAtlasHasVolumetricShadow && bCanUseAsyncShadowRead) ? ERHIPipeline::All : ERHIPipeline::Graphics;
+			for (const FProjectedShadowInfo* ProjectedShadowInfo : ShadowMapAtlas.Shadows)
+			{
+				EnqueueCachedShadowStaticMinDepthCaptureIfNeeded(GraphBuilder, ExternalAccessQueue, Scene, FeatureLevel, ProjectedShadowInfo, AtlasPipelinesFinal);
+			}
+		}
+		for (const FSortedShadowMapAtlas& ShadowMapCube : SortedShadowsForShadowDepthPass.ShadowMapCubemaps)
+		{
+			for (const FProjectedShadowInfo* ProjectedShadowInfo : ShadowMapCube.Shadows)
+			{
+				const ERHIPipeline CubePipelinesFinal = (ProjectedShadowInfo->GetLightSceneInfo().Proxy->CastsVolumetricShadow() && bCanUseAsyncShadowRead) ? ERHIPipeline::All : ERHIPipeline::Graphics;
+				EnqueueCachedShadowStaticMinDepthCaptureIfNeeded(GraphBuilder, ExternalAccessQueue, Scene, FeatureLevel, ProjectedShadowInfo, CubePipelinesFinal);
+			}
+		}
 	}
 
 	if (SortedShadowsForShadowDepthPass.PreshadowCache.Shadows.Num() > 0)
@@ -2461,6 +3548,15 @@ bool FShadowDepthPassMeshProcessor::Process(
 	ERasterizerCullMode MeshCullMode)
 {
 	const FVertexFactory* VertexFactory = MeshBatch.VertexFactory;
+	bool bSupportsPositionAndNormalOnlyStream = VertexFactory->SupportsPositionAndNormalOnlyStream();
+	if (!bSupportsPositionAndNormalOnlyStream
+		&& VertexFactory->GetType() == &FLocalVertexFactory::StaticType
+		&& VertexFactory->SupportsManualVertexFetch(FeatureLevel))
+	{
+		const FLocalVertexFactory* LocalVF = static_cast<const FLocalVertexFactory*>(VertexFactory);
+		bSupportsPositionAndNormalOnlyStream = LocalVF->IsGPUSkinPassThrough()
+			&& LocalVF->GetDeclaration(EVertexInputStreamType::PositionAndNormalOnly) != nullptr;
+	}
 
 	TMeshProcessorShaders<
 		FShadowDepthVS,
@@ -2470,7 +3566,7 @@ bool FShadowDepthPassMeshProcessor::Process(
 		VertexFactory->GetType(),
 		FeatureLevel,
 		ShadowDepthType,
-		VertexFactory->SupportsPositionAndNormalOnlyStream(),
+		bSupportsPositionAndNormalOnlyStream,
 		MaterialResource.MaterialModifiesMeshPosition_RenderThread(),
 		ShadowDepthPassShaders.VertexShader,
 		ShadowDepthPassShaders.PixelShader))
@@ -2486,7 +3582,7 @@ bool FShadowDepthPassMeshProcessor::Process(
 	const bool bUseGpuSceneInstancing = VertexFactory->SupportsGPUScene(FeatureLevel);
 
 	const bool bUsePositionOnlyVS =
-		VertexFactory->SupportsPositionAndNormalOnlyStream()
+		bSupportsPositionAndNormalOnlyStream
 		&& MaterialResource.WritesEveryPixel(true, VertexFactory->SupportsNullPixelShader())
 		&& !MaterialResource.MaterialModifiesMeshPosition_RenderThread();
 
@@ -2494,8 +3590,41 @@ bool FShadowDepthPassMeshProcessor::Process(
 	const bool bPerformHostCubeFaceReplication = EnumHasAnyFlags(ShadowDepthType, EShadowDepthType::OnePassPoint) && !bUseGpuSceneInstancing;
 	const uint32 InstanceFactor = bPerformHostCubeFaceReplication ? 6 : 1;
 
+	uint32 ActiveCubeFaceMask = (1u << InstanceFactor) - 1u;
+	if (bPerformHostCubeFaceReplication && !EnumHasAnyFlags(ShadowDepthType, EShadowDepthType::VSM) && ViewIfDynamicMeshCommand && PrimitiveSceneProxy)
+	{
+		// Exact separating-plane test of the primitive AABB against each 90-degree cubemap face pyramid
+		// in light-centered coordinates (PreShadowTranslation == -LightOrigin).
+		const FBoxSphereBounds& Bounds = PrimitiveSceneProxy->GetBounds();
+		const FVector Center = Bounds.Origin + ViewIfDynamicMeshCommand->GetPreShadowTranslation();
+		const FVector Extent = Bounds.BoxExtent + FVector(2.0);
+		const FVector BoxMin = Center - Extent;
+		const FVector BoxMax = Center + Extent;
+
+		ActiveCubeFaceMask = 0u;
+		for (uint32 FaceIndex = 0; FaceIndex < 6; ++FaceIndex)
+		{
+			const int32 Axis = (int32)(FaceIndex >> 1);
+			const int32 Other1 = (Axis + 1) % 3;
+			const int32 Other2 = (Axis + 2) % 3;
+			const double MaxPrimary = (FaceIndex & 1u) ? BoxMax[Axis] : -BoxMin[Axis];
+			if (MaxPrimary >= 0.0
+				&& (MaxPrimary - BoxMin[Other1]) >= 0.0
+				&& (MaxPrimary + BoxMax[Other1]) >= 0.0
+				&& (MaxPrimary - BoxMin[Other2]) >= 0.0
+				&& (MaxPrimary + BoxMax[Other2]) >= 0.0)
+			{
+				ActiveCubeFaceMask |= (1u << FaceIndex);
+			}
+		}
+	}
+
 	for (uint32 i = 0; i < InstanceFactor; i++)
 	{
+		if ((ActiveCubeFaceMask & (1u << i)) == 0u)
+		{
+			continue;
+		}
 		ShaderElementData.LayerId = i;
 		ShaderElementData.bUseGpuSceneInstancing = bUseGpuSceneInstancing;
 

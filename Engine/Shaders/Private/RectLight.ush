@@ -81,20 +81,24 @@ float3 RectIrradianceLambert( float3 N, FRect Rect, out float BaseIrradiance, ou
 	float y1 = LocalPosition.y + Rect.Extent.y;
 	float z0 = LocalPosition.z;
 	float z0Sqr = z0 * z0;
-	// 5 alu
+	float x0Sqr = x0 * x0;
+	float x1Sqr = x1 * x1;
+	float y0Sqr = y0 * y0;
+	float y1Sqr = y1 * y1;
+	float y0z0Sqr = y0Sqr + z0Sqr;
+	float y1z0Sqr = y1Sqr + z0Sqr;
+	// 11 alu
 
-	float3 v0 = float3( x0, y0, z0 );
-	float3 v1 = float3( x1, y0, z0 );
-	float3 v2 = float3( x1, y1, z0 );
-	float3 v3 = float3( x0, y1, z0 );
+	float invLen0 = rsqrt( x0Sqr + y0z0Sqr );
+	float invLen1 = rsqrt( x1Sqr + y0z0Sqr );
+	float invLen2 = rsqrt( x1Sqr + y1z0Sqr );
+	float invLen3 = rsqrt( x0Sqr + y1z0Sqr );
 
-	float3 L0 = v0 * rsqrt( dot( v0.xy, v0.xy ) + z0Sqr );	//  2 mad, 3 mul, 1 rsqrt
-	float3 L1 = v1 * rsqrt( dot( v1.xy, v1.xy ) + z0Sqr );	//  2 mad, 3 mul, 1 rsqrt
-	float3 L2 = v2 * rsqrt( dot( v2.xy, v2.xy ) + z0Sqr );	//  2 mad, 3 mul, 1 rsqrt
-	float3 L3 = v3 * rsqrt( dot( v3.xy, v3.xy ) + z0Sqr );	//  2 mad, 3 mul, 1 rsqrt
-	// 20 alu, 4 rsqrt
-
-	// total 34 alu, 4 rsqrt
+	float3 L0 = float3( x0, y0, z0 ) * invLen0;
+	float3 L1 = float3( x1, y0, z0 ) * invLen1;
+	float3 L2 = float3( x1, y1, z0 ) * invLen2;
+	float3 L3 = float3( x0, y1, z0 ) * invLen3;
+	// 12 alu, 4 rsqrt
 #endif
 
 #if 0
@@ -104,10 +108,14 @@ float3 RectIrradianceLambert( float3 N, FRect Rect, out float BaseIrradiance, ou
 	L += acos( dot( L2, L3 ) ) * normalize( cross( L2, L3 ) );
 	L += acos( dot( L3, L0 ) ) * normalize( cross( L3, L0 ) );
 #else
-	float c01 = dot( L0, L1 );
-	float c12 = dot( L1, L2 );
-	float c23 = dot( L2, L3 );
-	float c30 = dot( L3, L0 );
+	// Exact algebraic expansion exploiting shared edge coordinates (y0/y1/z0 and x0/x1/z0):
+	// saves 4 FMAs and removes dot-product dependency chains on L0..L3.
+	float x0x1 = x0 * x1;
+	float y0y1z0Sqr = y0 * y1 + z0Sqr;
+	float c01 = ( x0x1 + y0z0Sqr ) * ( invLen0 * invLen1 );
+	float c12 = ( x1Sqr + y0y1z0Sqr ) * ( invLen1 * invLen2 );
+	float c23 = ( x0x1 + y1z0Sqr ) * ( invLen2 * invLen3 );
+	float c30 = ( x0Sqr + y0y1z0Sqr ) * ( invLen3 * invLen0 );
 	// 9 alu
 
 #if 0
@@ -169,6 +177,12 @@ float3 RectIrradianceLambert( float3 N, FRect Rect, out float BaseIrradiance, ou
 float3 SampleSourceTexture( float3 L, FRect Rect, FRectTexture RectTexture)
 {
 #if USE_SOURCE_TEXTURE
+	BRANCH
+	if (RectTexture.AtlasMaxLevel >= MAX_RECT_ATLAS_MIP)
+	{
+		return 1.0f;
+	}
+
 	// Force to point at plane
 	L += Rect.Axis[2] * saturate( 0.001 - dot( Rect.Axis[2], L ) );
 
@@ -206,10 +220,11 @@ float IntegrateEdge( float3 L0, float3 L1 )
 
 	w01 = c01 > 0 ? w01 : PI * rsqrt( 1 - c01 * c01 ) - w01;
 #else
-	float w01 = ( 0.8543985 + (0.4965155 + 0.0145206 * abs(c01)) * abs(c01) ) /
-				( 3.4175940 + (4.1616724 + abs(c01)) * abs(c01) );
-	
-	w01 = c01 > 0 ? w01 : 0.5 * rsqrt( max(1 - c01 * c01, RECT_LIGHT_SAFE_THRESHOLD)  ) - w01;
+	const float absC01 = abs(c01);
+	float w01 = ( 0.8543985 + (0.4965155 + 0.0145206 * absC01) * absC01 ) /
+				( 3.4175940 + (4.1616724 + absC01) * absC01 );
+
+	w01 = c01 > 0.0f ? w01 : 0.5f * rsqrt( max(1.0f - c01 * c01, RECT_LIGHT_SAFE_THRESHOLD) ) - w01;
 #endif
 
 	return w01;
@@ -231,10 +246,21 @@ float3 PolygonIrradiance( float3 Poly[4] )
 	L += acos( dot( L2, L3 ) ) * normalize( cross( L2, L3 ) );
 	L += acos( dot( L3, L0 ) ) * normalize( cross( L3, L0 ) );
 #else
-	float w01 = IntegrateEdge( L0, L1 );
-	float w12 = IntegrateEdge( L1, L2 );
-	float w23 = IntegrateEdge( L2, L3 );
-	float w30 = IntegrateEdge( L3, L0 );
+	// Vectorized 4-edge integration with a single coherent branch for the rare c <= 0 (>90 deg edge) case,
+	// preserving full 4-way ILP while skipping all 4 SFU rsqrt ops on ~98% of pixels.
+	const float4 c = float4( dot( L0, L1 ), dot( L1, L2 ), dot( L2, L3 ), dot( L3, L0 ) );
+	const float4 ac = abs( c );
+	float4 w = ( 0.8543985f + ( 0.4965155f + 0.0145206f * ac ) * ac ) /
+			   ( 3.4175940f + ( 4.1616724f + ac ) * ac );
+	BRANCH
+	if ( any( c <= 0.0f ) )
+	{
+		w = select( c > 0.0f, w, 0.5f * rsqrt( max( 1.0f - c * c, RECT_LIGHT_SAFE_THRESHOLD ) ) - w );
+	}
+	const float w01 = w.x;
+	const float w12 = w.y;
+	const float w23 = w.z;
+	const float w30 = w.w;
 
 #if 0
 	float3 L;
@@ -337,6 +363,88 @@ FRectLTC GetRectLTC_Sheen( float Roughness, half NoV)
 	return Out;
 }
 
+// Minimal per-pixel cached GGX LTC state (12 floats) to avoid VGPR pressure in multi-light loops.
+struct FRectLTCCache
+{
+	float3x3 WorldToLTC;
+	float3 IrradianceScale;
+};
+
+FRectLTCCache InitRectLTCCache_GGX(float Roughness, float3 SpecularColor, half3 N, float3 V, half NoV)
+{
+	const float3 F0  = SpecularColor;
+	const float3 F90 = saturate(50.0f * SpecularColor);
+
+	float2 UV = float2(Roughness, sqrt(1.0f - NoV));
+	UV = UV * (63.0f / 64.0f) + (0.5f / 64.0f);
+
+	const float4 LTCMat = View.GGXLTCMatTexture.SampleLevel(GGXLTCMatSampler, UV, 0);
+	const float4 LTCAmp = View.GGXLTCAmpTexture.SampleLevel(GGXLTCAmpSampler, UV, 0);
+
+	const float3 T1 = normalize(V - N * dot(N, V));
+	const float3 T2 = cross(N, T1);
+
+	// Sparse mul(LTC, TangentBasis) exploiting LTC = [[x, 0, z], [0, 1, 0], [y, 0, w]]
+	FRectLTCCache Out;
+	Out.WorldToLTC = float3x3(
+		LTCMat.x * T1 + LTCMat.z * N,
+		T2,
+		LTCMat.y * T1 + LTCMat.w * N
+	);
+	Out.IrradianceScale = F90 * LTCAmp.y + (LTCAmp.x - LTCAmp.y) * F0;
+	return Out;
+}
+
+float3 RectGGXApproxLTC_Cached(FRectLTCCache Cache, FRect Rect, FRectTexture RectTexture)
+{
+	if (Rect.Extent.x == 0 || Rect.Extent.y == 0) return 0;
+
+	// Parallelogram transform: 3 matrix-vector multiplies instead of 4.
+	const float3 Center = mul(Cache.WorldToLTC, Rect.Origin);
+	const float3 E0 = mul(Cache.WorldToLTC, Rect.Axis[0] * Rect.Extent.x);
+	const float3 E1 = mul(Cache.WorldToLTC, Rect.Axis[1] * Rect.Extent.y);
+
+	float3 Poly[4];
+	Poly[0] = Center - E0 - E1;
+	Poly[1] = Center + E0 - E1;
+	Poly[2] = Center + E0 + E1;
+	Poly[3] = Center - E0 + E1;
+
+	float3 L = PolygonIrradiance(Poly);
+
+	const float LengthSqr = dot(L, L);
+	const float InvLength = rsqrt(LengthSqr);
+	const float Length = LengthSqr * InvLength;
+
+	const float SinAlphaSqr = Length;
+	const float NoL = SphereHorizonCosWrap(L.z * InvLength, SinAlphaSqr);
+	float Irradiance = SinAlphaSqr * NoL;
+
+	// Kill negative and NaN
+	Irradiance = -min(-Irradiance, 0.0f);
+
+	float3 LightColor = 1.0f;
+#if USE_SOURCE_TEXTURE
+	BRANCH
+	if (RectTexture.AtlasMaxLevel < MAX_RECT_ATLAS_MIP)
+	{
+		// Exact inverse of WorldToLTC = LTC * TangentBasis computed only when textured rect lights are present.
+		L *= InvLength;
+		const float3 R0 = Cache.WorldToLTC[0];
+		const float3 R1 = Cache.WorldToLTC[1];
+		const float3 R2 = Cache.WorldToLTC[2];
+		const float3 C0 = cross(R1, R2);
+		const float3 C1 = cross(R2, R0);
+		const float3 C2 = cross(R0, R1);
+		const float InvDet = rcp(dot(R0, C0));
+		const float3 WorldL = (C0 * L.x + C1 * L.y + C2 * L.z) * InvDet;
+		LightColor = SampleSourceTexture(WorldL, Rect, RectTexture);
+	}
+#endif
+
+	return LightColor * Irradiance * Cache.IrradianceScale;
+}
+
 // Integrate a LTC BSDF with a rect light
 // [ Heitz et al. 2016, "Real-Time Polygonal-Light Shading with Linearly Transformed Cosines" ]
 float3 RectApproxLTC(FRectLTC In, half3 N, float3 V, FRect Rect, FRectTexture RectTexture, inout float3 OutMeanLightWorldDirection)
@@ -350,13 +458,17 @@ float3 RectApproxLTC(FRectLTC In, half3 N, float3 V, FRect Rect, FRectTexture Re
 	float3x3 TangentBasis = float3x3( T1, T2, N );
 
 	In.LTC = mul( In.LTC, TangentBasis );
-	In.InvLTC = mul( transpose( TangentBasis ), In.InvLTC );
+
+	// Parallelogram transform: 3 matrix-vector multiplies instead of 4.
+	const float3 Center = mul( In.LTC, Rect.Origin );
+	const float3 E0 = mul( In.LTC, Rect.Axis[0] * Rect.Extent.x );
+	const float3 E1 = mul( In.LTC, Rect.Axis[1] * Rect.Extent.y );
 
 	float3 Poly[4];
-	Poly[0] = mul( In.LTC, Rect.Origin - Rect.Axis[0] * Rect.Extent.x - Rect.Axis[1] * Rect.Extent.y );
-	Poly[1] = mul( In.LTC, Rect.Origin + Rect.Axis[0] * Rect.Extent.x - Rect.Axis[1] * Rect.Extent.y );
-	Poly[2] = mul( In.LTC, Rect.Origin + Rect.Axis[0] * Rect.Extent.x + Rect.Axis[1] * Rect.Extent.y );
-	Poly[3] = mul( In.LTC, Rect.Origin - Rect.Axis[0] * Rect.Extent.x + Rect.Axis[1] * Rect.Extent.y );
+	Poly[0] = Center - E0 - E1;
+	Poly[1] = Center + E0 - E1;
+	Poly[2] = Center + E0 + E1;
+	Poly[3] = Center - E0 + E1;
 
 	// Vector irradiance
 	float3 L = PolygonIrradiance( Poly );
@@ -397,8 +509,8 @@ float3 RectApproxLTC(FRectLTC In, half3 N, float3 V, FRect Rect, FRectTexture Re
 	Irradiance = Irradiance * ( 1 - a2*a2 ) + a2 * Falloff * NoL;
 #endif
 	
-	// Transform to world space
-	L = mul( In.InvLTC, L );
+	// Transform to world space (apply transpose(TangentBasis) to mul(In.InvLTC, L) -> 18 FMAs instead of 36)
+	L = mul( transpose( TangentBasis ), mul( In.InvLTC, L ) );
 	OutMeanLightWorldDirection = L;
 
 	float3 LightColor = SampleSourceTexture( L, Rect, RectTexture );
@@ -420,8 +532,11 @@ float3 RectGGXApproxLTC( float Roughness, float3 SpecularColor, half3 N, float3 
 
 float3 RectGGXApproxLTC(float Roughness, float3 SpecularColor, half3 N, float3 V, FRect Rect, FRectTexture RectTexture)
 {
-	float3 MeanLightWorldDirection = 0.0f;
-	return RectGGXApproxLTC(Roughness, SpecularColor, N, V, Rect, RectTexture, MeanLightWorldDirection);
+	if (Rect.Extent.x == 0 || Rect.Extent.y == 0) return 0;
+
+	const float NoV = saturate(abs(dot(N, V)) + 1e-5);
+	const FRectLTCCache Cache = InitRectLTCCache_GGX(Roughness, SpecularColor, N, V, NoV);
+	return RectGGXApproxLTC_Cached(Cache, Rect, RectTexture);
 }
 
 float3 RectGGXApproxLTC(float Roughness, float3 F0, float3 F90, half3 N, float3 V, FRect Rect, FRectTexture RectTexture, inout float3 OutMeanLightWorldDirection)

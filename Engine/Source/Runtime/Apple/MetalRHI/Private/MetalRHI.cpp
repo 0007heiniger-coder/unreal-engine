@@ -91,6 +91,15 @@ static TAutoConsoleVariable<int32> CVarMetalParallel(
 													ECVF_Default | ECVF_RenderThreadSafe
 													);
 
+static TAutoConsoleVariable<int32> CVarMetalAsyncCompute(
+													TEXT("r.Metal.AsyncCompute"),
+													PLATFORM_MAC,
+													TEXT("Enable dedicated Metal async compute MTLCommandQueue with MTL::Event cross-queue synchronization on Apple Silicon Macs (SM5+).\n")
+													TEXT("\t0: Disabled (single Direct queue).\n")
+													TEXT("\t1: Enabled (Direct + AsyncCompute queues).\n")
+													TEXT("Default is 1 on Mac, 0 on iOS/VisionOS."),
+													ECVF_ReadOnly);
+
 // If precaching is active we should not need the file cache.
 // however, precaching and filecache are compatible with each other, there maybe some scenarios in which both could be used.
 static TAutoConsoleVariable<bool> CVarEnableMetalPSOFileCacheWhenPrecachingActive(
@@ -632,6 +641,17 @@ FMetalDynamicRHI::FMetalDynamicRHI(ERHIFeatureLevel::Type RequestedFeatureLevel)
 	GSupportsWideMRT = true;
 	GSupportsSeparateRenderTargetBlendState = (GMaxRHIFeatureLevel >= ERHIFeatureLevel::SM5);
 
+#if PLATFORM_MAC
+	if (CVarMetalAsyncCompute.GetValueOnAnyThread() != 0
+		&& !FParse::Param(FCommandLine::Get(), TEXT("nometalasynccompute"))
+		&& IsRHIDeviceApple()
+		&& GMaxRHIFeatureLevel >= ERHIFeatureLevel::SM5)
+	{
+		GSupportsEfficientAsyncCompute = true;
+		UE_LOGF(LogMetal, Display, "MetalRHI: Hardware two-queue AsyncCompute enabled (Direct + AsyncCompute MTLCommandQueue).");
+	}
+#endif
+
 	GRHISupportsPSOPrecaching = true;
 	GRHISupportsPipelineFileCache = !GRHISupportsPSOPrecaching || CVarEnableMetalPSOFileCacheWhenPrecachingActive.GetValueOnAnyThread();
 	GRHIGlobals.MaxViewSizeBytesForNonTypedBuffer = MTLDevice->maxBufferLength();
@@ -1099,6 +1119,13 @@ FMetalDynamicRHI::FMetalDynamicRHI(ERHIFeatureLevel::Type RequestedFeatureLevel)
 		AddTypedUAVSupport(PF_R8);
 		AddTypedUAVSupport(PF_R8_UINT);
 		
+		// Apple GPU Family 4+ (Apple Silicon M1-M5, A12-A19) natively supports read_write RG16Float (PF_G16R16F),
+		// unlocking compute-shader volumetric cloud tracing and empty-space skipping.
+		if (MTLDevice->supportsFamily(MTL::GPUFamilyApple4))
+		{
+			AddTypedUAVSupport(PF_G16R16F);
+		}
+
 		// If we have Atomic64 support then we have Apple Silicon which has undocumented support for R11G11B10
 		if(GRHISupportsAtomicUInt64)
 		{
@@ -1384,7 +1411,9 @@ void FMetalDynamicRHI::RHIEndFrame(const FRHIEndFrameArgs& Args)
 		// a new timing struct and a frame boundary event.
 		Payload.Timing = CurrentTimingPerQueue.CreateNew(Payload.Queue);
 		
-		ERHIPipeline Pipeline = ERHIPipeline::Graphics;
+		ERHIPipeline Pipeline = (Payload.Queue.GetQueueType() == EMetalQueueType::AsyncCompute)
+			? ERHIPipeline::AsyncCompute
+			: ERHIPipeline::Graphics;
 		
 		Payload.EndFrameEvent = UE::RHI::GPUProfiler::FEvent::FFrameBoundary(Pipeline, Args, 0);
 	});
@@ -1424,7 +1453,7 @@ void FMetalRHICommandContext::RHIBeginBreadcrumbGPU(FRHIBreadcrumbNode* Breadcru
 		// Can't process breadcrumbs if we are within a render pass
 		if (Device.SupportsFeature(EMetalFeaturesStageCounterSampling))
 		{
-			TRefCountPtr<FMetalBreadcrumbInstance> Instance = FMetalBreadcrumbProfiler::GetInstance()->GetBreadcrumbEvent(Breadcrumb, bWithinRenderPass);
+			TRefCountPtr<FMetalBreadcrumbInstance> Instance = FMetalBreadcrumbProfiler::GetInstance()->GetBreadcrumbEvent(CommandQueue.GetQueueType(), Breadcrumb, bWithinRenderPass);
 			Instance->TimestampTOP = &CmdBuffer->EmplaceProfilerEvent<UE::RHI::GPUProfiler::FEvent::FBeginBreadcrumb>(Breadcrumb).GPUTimestampTOP;
 			*Instance->TimestampTOP = 0;
 			Instance->BeginCmdBuffer = CmdBuffer;
@@ -1448,7 +1477,7 @@ void FMetalRHICommandContext::RHIEndBreadcrumbGPU(FRHIBreadcrumbNode* Breadcrumb
 		
 		if (Device.SupportsFeature(EMetalFeaturesStageCounterSampling))
 		{
-			TRefCountPtr<FMetalBreadcrumbInstance> Instance = FMetalBreadcrumbProfiler::GetInstance()->GetBreadcrumbEvent(Breadcrumb, bWithinRenderPass);
+			TRefCountPtr<FMetalBreadcrumbInstance> Instance = FMetalBreadcrumbProfiler::GetInstance()->GetBreadcrumbEvent(CommandQueue.GetQueueType(), Breadcrumb, bWithinRenderPass);
 			Instance->TimestampBOP = &CmdBuffer->EmplaceProfilerEvent<UE::RHI::GPUProfiler::FEvent::FEndBreadcrumb>(Breadcrumb).GPUTimestampBOP;
 			*Instance->TimestampBOP = 0;
 			CmdBuffer->EndBreadcrumb(Instance);
@@ -1668,10 +1697,13 @@ IRHICommandContext* FMetalDynamicRHI::RHIGetDefaultContext()
 
 IRHIComputeContext* FMetalDynamicRHI::RHIGetCommandContext(ERHIPipeline Pipeline)
 {
-	FMetalRHICommandContext* Context = MetalCommandContextPool.Pop();
+	const EMetalQueueType QueueType = (GSupportsEfficientAsyncCompute && Pipeline == ERHIPipeline::AsyncCompute)
+		? EMetalQueueType::AsyncCompute
+		: EMetalQueueType::Direct;
+	FMetalRHICommandContext* Context = MetalCommandContextPool[(uint32)QueueType].Pop();
 	if (!Context)
 	{
-		Context = new FMetalRHICommandContext(*Device);
+		Context = new FMetalRHICommandContext(*Device, QueueType);
 	}
 	
 	Context->ResetContext();
@@ -1683,10 +1715,10 @@ IRHICommandContext* FMetalDynamicRHI::RHIGetParallelCommandContext(FRHIParallelR
 {
 	check(GRHISupportsParallelRHIExecute);
 	
-	FMetalRHICommandContext* Context = MetalCommandContextPool.Pop();
+	FMetalRHICommandContext* Context = MetalCommandContextPool[(uint32)EMetalQueueType::Direct].Pop();
 	if (!Context)
 	{
-		Context = new FMetalRHICommandContext(*Device);
+		Context = new FMetalRHICommandContext(*Device, EMetalQueueType::Direct);
 	}
 	
 	Context->ResetContext();
@@ -1946,6 +1978,8 @@ void FMetalDynamicRHI::RHIUpdateResourceCollection(FRHICommandListBase& RHICmdLi
 
 void FMetalDynamicRHI::ForEachQueue(TFunctionRef<void(FMetalCommandQueue&)> Callback)
 {
-	// TODO - Carl: Multiple Queues
-	Callback(Device->GetCommandQueue(EMetalQueueType::Direct));
+	for (uint32 QueueTypeIndex = 0; QueueTypeIndex < (uint32)EMetalQueueType::Count; ++QueueTypeIndex)
+	{
+		Callback(Device->GetCommandQueue((EMetalQueueType)QueueTypeIndex));
+	}
 }

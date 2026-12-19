@@ -38,9 +38,10 @@ public:
 	/**
 	 * Constructor
 	 * @param Device The Metal device to create on.
+	 * @param InQueueType The logical queue type (Direct or AsyncCompute).
 	 * @param MaxNumCommandBuffers The maximum number of incomplete command-buffers, defaults to 0 which implies the system default.
 	 */
-	FMetalCommandQueue(FMetalDevice& Device, uint32 const MaxNumCommandBuffers = 0);
+	FMetalCommandQueue(FMetalDevice& Device, EMetalQueueType InQueueType, uint32 const MaxNumCommandBuffers = 0);
 	
 	/** Destructor */
 	~FMetalCommandQueue(void);
@@ -70,6 +71,9 @@ public:
 	
 	/** @returns The command queue's native device. */
 	MTL::CommandQueue* GetQueue(void) { return CommandQueue; }
+
+	/** @returns The logical queue type (Direct or AsyncCompute). */
+	FORCEINLINE EMetalQueueType GetQueueType() const { return QueueType; }
 
 	/** Converts a Metal v1.1+ resource option to something valid on the current version. */
 	static MTL::ResourceOptions GetCompatibleResourceOptions(MTL::ResourceOptions Options);
@@ -130,6 +134,7 @@ public:
 private:
 #pragma mark - Private Member Variables -
 	FMetalDevice& Device;
+	EMetalQueueType QueueType;
 	MTL::CommandQueue* CommandQueue;
 	int32 RuntimeDebuggingLevel;
 	static NS::UInteger PermittedOptions;

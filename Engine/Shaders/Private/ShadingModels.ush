@@ -241,13 +241,26 @@ FDirectLighting DefaultLitBxDF( FGBufferData GBuffer, half3 N, float3 V, FAreaLi
 		}
 		else
 		{
-			Init(Context, N, V, AreaLight.SpecularL);
-			
-			NoV = Context.NoV;
-			VoH = Context.VoH;
-			NoH = Context.NoH;
+#if !MATERIAL_ROUGHDIFFUSE
+			if (IsRectLight(AreaLight))
+			{
+				Context = (BxDFContext)0;
+				NoV = dot(N, V);
+				Context.NoV = NoV;
+				VoH = 0;
+				NoH = 0;
+			}
+			else
+#endif
+			{
+				Init(Context, N, V, AreaLight.SpecularL);
+				
+				NoV = Context.NoV;
+				VoH = Context.VoH;
+				NoH = Context.NoH;
 
-			SphereMaxNoH(Context, AreaLight.SphereSinAlpha, true);
+				SphereMaxNoH(Context, AreaLight.SphereSinAlpha, true);
+			}
 		}
 
 		Context.NoV = saturate(abs( Context.NoV ) + 1e-5);

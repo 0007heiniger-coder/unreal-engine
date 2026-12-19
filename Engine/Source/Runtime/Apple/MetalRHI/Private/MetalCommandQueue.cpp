@@ -32,8 +32,9 @@ FMetalTiming::FMetalTiming(FMetalCommandQueue& Queue)
 {
 }
 
-FMetalCommandQueue::FMetalCommandQueue(FMetalDevice& MetalDevice, uint32 const MaxNumCommandBuffers /* = 0 */)
+FMetalCommandQueue::FMetalCommandQueue(FMetalDevice& MetalDevice, EMetalQueueType InQueueType, uint32 const MaxNumCommandBuffers /* = 0 */)
 	: Device(MetalDevice)
+	, QueueType(InQueueType)
 	, RuntimeDebuggingLevel(EMetalDebugLevelOff)
 {
     int32 MetalShaderVersion = 0;
@@ -207,8 +208,18 @@ UE::RHI::GPUProfiler::FQueue FMetalCommandQueue::GetProfilerQueue() const
 	Queue.GPU = 0;
 	Queue.Index = 0;
 
-	// TODO - Carl: Multiple queues
-	Queue.Type = UE::RHI::GPUProfiler::FQueue::EType::Graphics;
+	switch (QueueType)
+	{
+	default:
+		checkNoEntry();
+		[[fallthrough]];
+	case EMetalQueueType::Direct:
+		Queue.Type = UE::RHI::GPUProfiler::FQueue::EType::Graphics;
+		break;
+	case EMetalQueueType::AsyncCompute:
+		Queue.Type = UE::RHI::GPUProfiler::FQueue::EType::Compute;
+		break;
+	}
 	
 	return Queue;
 }

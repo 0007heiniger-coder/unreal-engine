@@ -124,6 +124,13 @@ static TAutoConsoleVariable<int32> CVarVolumetricFogUbershaderOnly(
 	ECVF_ReadOnly | ECVF_RenderThreadSafe
 	);
 
+static TAutoConsoleVariable<int32> CVarVolumetricFogAsyncCompute(
+	TEXT("r.VolumetricFog.AsyncCompute"),
+	1,
+	TEXT("When > 0 and GSupportsEfficientAsyncCompute is true, run VolumetricFog LightScattering and FinalIntegration on AsyncCompute to overlap with DirectLighting."),
+	ECVF_RenderThreadSafe
+	);
+
 int32 GVolumetricFogGridPixelSize = 16;
 FAutoConsoleVariableRef CVarVolumetricFogGridPixelSize(
 	TEXT("r.VolumetricFog.GridPixelSize"),
@@ -369,6 +376,8 @@ class FVolumetricFogMaterialSetupCS : public FGlobalShader
 		SHADER_PARAMETER_STRUCT_INCLUDE(FVolumetricFogIntegrationParameters, VolumetricFogParameters)
 
 		SHADER_PARAMETER_STRUCT(FLocalFogVolumeUniformParameters, LFV)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, ConservativeDepthTexture)
+		SHADER_PARAMETER(uint32, UseConservativeDepthTexture)
 
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture3D<float4>, RWVBufferA)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture3D<float4>, RWVBufferB)
@@ -1487,6 +1496,8 @@ class FVolumetricFogFinalIntegrationCS : public FGlobalShader
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 		SHADER_PARAMETER_STRUCT_REF(FViewUniformShaderParameters, ViewUniformBuffer)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture3D<float4>, LightScattering)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, ConservativeDepthTexture)
+		SHADER_PARAMETER(uint32, UseConservativeDepthTexture)
 		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture3D<float4>, RWIntegratedLightScattering)
 		SHADER_PARAMETER(float, VolumetricFogNearFadeInDistanceInv)
 		SHADER_PARAMETER_STRUCT_INCLUDE(FVolumetricFogIntegrationParameters, VolumetricFogParameters)
@@ -1785,6 +1796,15 @@ void FSceneRenderer::ComputeVolumetricFog(FRDGBuilder& GraphBuilder,
 
 		RDG_EVENT_SCOPE(GraphBuilder, "VolumetricFog");
 
+		const ERDGPassFlags VolumetricFogComputeFlags = (GSupportsEfficientAsyncCompute && CVarVolumetricFogAsyncCompute.GetValueOnRenderThread() != 0)
+			? ERDGPassFlags::AsyncCompute
+			: ERDGPassFlags::Compute;
+
+		// VolumetricFog shaders only sample SceneDepth via CalcSceneDepth (never SceneColor/GBuffer).
+		// Binding a SceneDepth-only SceneTextures UB prevents AsyncCompute VolumetricFog from holding
+		// a read hazard on SceneColorTexture while Graphics RenderLights writes SceneColorTexture.
+		const FSceneTextureShaderParameters DepthOnlySceneTextures = CreateSceneTextureShaderParameters(GraphBuilder, View, ESceneTextureSetupMode::SceneDepth);
+
 		FRDGTextureRef ConservativeDepthTexture;
 		// To use a depth target format, and depth tests, we will have to render depth from a PS depth output. Keeping it simple for now with all the tests happening in shader.
 		if (GVolumetricFogConservativeDepth > 0)
@@ -1795,7 +1815,9 @@ void FSceneRenderer::ComputeVolumetricFog(FRDGBuilder& GraphBuilder,
 			FIntPoint ConservativeDepthFillSize = FIntPoint(VolumetricFogViewGridSize.X, VolumetricFogViewGridSize.Y);
 			ConservativeDepthTexture = GraphBuilder.CreateTexture(FRDGTextureDesc::Create2D(ConservativeDepthTextureSize, PF_R16F,
 				FClearValueBinding::Black, TexCreate_RenderTargetable | TexCreate_ShaderResource | TexCreate_UAV), TEXT("VolumetricFog.ConservativeDepthTexture"));
-			AddGenerateConservativeDepthBufferPass(View, GraphBuilder, ConservativeDepthTexture, ConservativeDepthFillSize, GetVolumetricFogGridPixelSize());
+			const bool bNeedGraphicsConservativeDepth = !LightsToInject.Lights.IsEmpty() || !View.VolumetricMeshBatches.IsEmpty();
+			AddGenerateConservativeDepthBufferPass(View, GraphBuilder, ConservativeDepthTexture, ConservativeDepthFillSize, GetVolumetricFogGridPixelSize(),
+				bNeedGraphicsConservativeDepth ? ERDGPassFlags::Compute : VolumetricFogComputeFlags);
 		}
 		else
 		{
@@ -1898,10 +1920,12 @@ void FSceneRenderer::ComputeVolumetricFog(FRDGBuilder& GraphBuilder,
 			PassParameters->RWVBufferB = IntegrationData.VBufferB_UAV; // FVolumetricFogMaterialSetupCS uses a permutation to not reference that UAV when bUseEmissive is false.
 
 			PassParameters->LFV = View.LocalFogVolumeViewData.UniformParametersStruct;
+			PassParameters->ConservativeDepthTexture = ConservativeDepthTexture;
+			PassParameters->UseConservativeDepthTexture = GVolumetricFogConservativeDepth > 0 ? 1 : 0;
 
 			PassParameters->Fog = FogUniformBuffer; 
 			PassParameters->View = View.ViewUniformBuffer;
-			PassParameters->SceneTextures = GetSceneTextureShaderParameters(View);
+			PassParameters->SceneTextures = DepthOnlySceneTextures;
 			SetupVolumetricFogIntegrationParameters(PassParameters->VolumetricFogParameters, View, IntegrationData);
 
 			FVolumetricFogMaterialSetupCS::FPermutationDomain PermutationVector;
@@ -1910,11 +1934,15 @@ void FSceneRenderer::ComputeVolumetricFog(FRDGBuilder& GraphBuilder,
 			auto ComputeShader = View.ShaderMap->GetShader< FVolumetricFogMaterialSetupCS >(PermutationVector);
 			ClearUnusedGraphResources(ComputeShader, PassParameters);
 
+			const ERDGPassFlags InitVolumeComputeFlags = View.VolumetricMeshBatches.IsEmpty()
+				? VolumetricFogComputeFlags
+				: ERDGPassFlags::Compute;
+
 			GraphBuilder.AddPass(
 				RDG_EVENT_NAME("InitializeVolumeAttributes"),
 				PassParameters,
-				ERDGPassFlags::Compute,
-				[PassParameters, &View, VolumetricFogViewGridSize, IntegrationData, ComputeShader](FRDGAsyncTask, FRHICommandList& RHICmdList)
+				InitVolumeComputeFlags,
+				[PassParameters, &View, VolumetricFogViewGridSize, IntegrationData, ComputeShader](FRDGAsyncTask, FRHIComputeCommandList& RHICmdList)
 			{
 				const FIntVector NumGroups = FIntVector::DivideAndRoundUp(VolumetricFogViewGridSize, VolumetricFogGridInjectionGroupSize);
 
@@ -1944,7 +1972,7 @@ void FSceneRenderer::ComputeVolumetricFog(FRDGBuilder& GraphBuilder,
 			FVolumetricFogLightScatteringCS::FParameters* PassParameters = GraphBuilder.AllocParameters<FVolumetricFogLightScatteringCS::FParameters>();
 
 			PassParameters->View = View.ViewUniformBuffer;
-			PassParameters->SceneTextures = GetSceneTextureShaderParameters(View);
+			PassParameters->SceneTextures = DepthOnlySceneTextures;
 			PassParameters->ForwardLightStruct = View.ForwardLightingResources.ForwardLightUniformBuffer;
 			PassParameters->ForwardDirLightShadowStruct = View.ForwardLightingResources.ForwardDirLightShadowUniformBuffer;
 			PassParameters->Fog = FogUniformBuffer;
@@ -2144,8 +2172,8 @@ void FSceneRenderer::ComputeVolumetricFog(FRDGBuilder& GraphBuilder,
 					PassParameters->DirectionalLightLightFunctionTexture ? TEXT("LF") : TEXT(""),
 					bUseLumenGI ? TEXT("Lumen") : TEXT("")),
 				PassParameters,
-				ERDGPassFlags::Compute,
-				[PassParameters, ComputeShader, &View, this, VolumetricFogViewGridSize](FRDGAsyncTask, FRHICommandList& RHICmdList)
+				VolumetricFogComputeFlags,
+				[PassParameters, ComputeShader, &View, this, VolumetricFogViewGridSize](FRDGAsyncTask, FRHIComputeCommandList& RHICmdList)
 			{
 				const FIntVector NumGroups = FComputeShaderUtils::GetGroupCount(VolumetricFogViewGridSize, FVolumetricFogLightScatteringCS::GetGroupSize());
 
@@ -2165,6 +2193,8 @@ void FSceneRenderer::ComputeVolumetricFog(FRDGBuilder& GraphBuilder,
 
 			FVolumetricFogFinalIntegrationCS::FParameters* PassParameters = GraphBuilder.AllocParameters<FVolumetricFogFinalIntegrationCS::FParameters>();
 			PassParameters->LightScattering = IntegrationData.LightScattering;
+			PassParameters->ConservativeDepthTexture = ConservativeDepthTexture;
+			PassParameters->UseConservativeDepthTexture = GVolumetricFogConservativeDepth > 0 ? 1 : 0;
 			PassParameters->RWIntegratedLightScattering = IntegratedLightScatteringUAV;
 			PassParameters->VolumetricFogNearFadeInDistanceInv = View.VolumetricFogNearFadeInDistanceInv;
 			PassParameters->ViewUniformBuffer = View.ViewUniformBuffer;
@@ -2173,8 +2203,8 @@ void FSceneRenderer::ComputeVolumetricFog(FRDGBuilder& GraphBuilder,
 			GraphBuilder.AddPass(
 				RDG_EVENT_NAME("FinalIntegration"),
 				PassParameters,
-				ERDGPassFlags::Compute,
-				[PassParameters, &View, VolumetricFogViewGridSize, IntegrationData, this](FRDGAsyncTask, FRHICommandList& RHICmdList)
+				VolumetricFogComputeFlags,
+				[PassParameters, &View, VolumetricFogViewGridSize, IntegrationData, this](FRDGAsyncTask, FRHIComputeCommandList& RHICmdList)
 			{
 				const FIntVector NumGroups = FIntVector::DivideAndRoundUp(VolumetricFogViewGridSize, VolumetricFogIntegrationGroupSize);
 

@@ -453,6 +453,9 @@ public:
 	/** Whether the shadow is a point light shadow that renders all faces of a cubemap in one pass. */
 	uint32 bOnePassPointLightShadow : 1;
 
+	/** Conservative 6-bit mask of cubemap faces that have at least one movable caster not occluded by CachedData.StaticMinDepthGrid. */
+	uint8 CachedStaticVisibleCubeFaceMask = 0x3Fu;
+
 	/** Whether the shadow is a virtual shadow map. */
 	uint32 bVSM : 1;
 

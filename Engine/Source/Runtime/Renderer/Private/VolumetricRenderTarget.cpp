@@ -46,7 +46,7 @@ static TAutoConsoleVariable<float> CVarVolumetricRenderTargetScale(
 	ECVF_RenderThreadSafe | ECVF_Scalability);
 
 static TAutoConsoleVariable<int32> CVarVolumetricRenderTargetPreferAsyncCompute(
-	TEXT("r.VolumetricRenderTarget.PreferAsyncCompute"), 0,
+	TEXT("r.VolumetricRenderTarget.PreferAsyncCompute"), 1,
 	TEXT("Whether to prefer using async compute to generate volumetric cloud render targets. When this is set to true, it is recommend to also use r.VolumetricCloud.ApplyFogLate=1 for correct volumetric fog lighting on clouds."),
 	ECVF_RenderThreadSafe | ECVF_Scalability);
 
@@ -1408,10 +1408,9 @@ void FTemporalRenderTargetState::Initialise(const FIntPoint& ResolutionIn, EPixe
 	CurrentRT = 1 - CurrentRT;
 	const uint32 PreviousRT = 1 - CurrentRT;
 
-	FIntVector ResolutionVector = FIntVector(ResolutionIn.X, ResolutionIn.Y, 0);
 	for (int32 i = 0; i < kRenderTargetCount; ++i)
 	{
-		if (RenderTargets[i].IsValid() && (RenderTargets[i]->GetDesc().GetSize() != ResolutionVector || Format != FormatIn))
+		if (RenderTargets[i].IsValid() && (RenderTargets[i]->GetDesc().Extent != ResolutionIn || Format != FormatIn))
 		{
 			// Resolution does not match so release target we are going to render in, keep the previous one at a different resolution.
 			RenderTargets[i].SafeRelease();

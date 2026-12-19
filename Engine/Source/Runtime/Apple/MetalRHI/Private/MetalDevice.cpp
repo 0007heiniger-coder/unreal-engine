@@ -245,7 +245,7 @@ FMetalDevice::FMetalDevice(MTL::Device* MetalDevice)
 	
 	for(uint32_t Idx = 0; Idx < (uint32_t)EMetalQueueType::Count; ++Idx)
 	{
-		CommandQueues.Add(new FMetalCommandQueue(*this, GMetalCommandQueueSize));
+		CommandQueues.Add(new FMetalCommandQueue(*this, (EMetalQueueType)Idx, GMetalCommandQueueSize));
 		check(CommandQueues[Idx]);
 	}
 		

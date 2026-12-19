@@ -16,12 +16,13 @@
  */
 void ApplyScreenSpaceRayBias(inout float3 TranslatedWorldPosition, float3 SceneWorldNormal, float2 ScreenUV, float SceneDepth)
 {
-	float2 CornerScreenUV = ScreenUV + 0.5 * View.BufferSizeAndInvSize.zw;
-	float2 CornerScreenPosition = (CornerScreenUV - View.ScreenPositionScaleBias.wz) / View.ScreenPositionScaleBias.xy;
-	float3 CornerTranslatedWorldPosition = mul(float4(GetScreenPositionForProjectionType(CornerScreenPosition, SceneDepth), SceneDepth, 1), View.ScreenToTranslatedWorld).xyz;
+	const float2 DeltaScreenPos = (0.5f * View.BufferSizeAndInvSize.zw) / View.ScreenPositionScaleBias.xy;
+	const float3 DeltaTranslatedWorld =
+		(DeltaScreenPos.x * View.ScreenToTranslatedWorld[0].xyz + DeltaScreenPos.y * View.ScreenToTranslatedWorld[1].xyz)
+		* (IsOrthoProjection() ? 1.0f : SceneDepth);
 
-	// Project texel corner onto normal	
-	float NormalBias = abs(dot(CornerTranslatedWorldPosition - TranslatedWorldPosition, SceneWorldNormal)) * 2.0;
+	// Project texel corner onto normal
+	float NormalBias = abs(dot(DeltaTranslatedWorld, SceneWorldNormal)) * 2.0f;
 	TranslatedWorldPosition += NormalBias * SceneWorldNormal;
 }
 

@@ -59,10 +59,11 @@ void TraceHZB(
 
 	float3 RayEndScreenUV;
 	{
-		float3 ViewRayDirection = mul(float4(RayWorldDirection, 0.0), View.TranslatedWorldToView).xyz;
-		float SceneDepth = mul(float4(RayTranslatedWorldOrigin, 1.0f), View.TranslatedWorldToView).z;
+		const float3 ViewZAxis = float3(View.TranslatedWorldToView[0].z, View.TranslatedWorldToView[1].z, View.TranslatedWorldToView[2].z);
+		float ViewRayDirectionZ = dot(RayWorldDirection, ViewZAxis);
+		float SceneDepth = dot(RayTranslatedWorldOrigin, ViewZAxis) + View.TranslatedWorldToView[3].z;
 		// Clamps the ray to end at the Z == 0 plane so the end point will be valid in NDC space for clipping
-		float RayEndWorldDistance = ViewRayDirection.z < 0.0 ? min(-0.99f * SceneDepth / ViewRayDirection.z, MaxWorldTraceDistance) : MaxWorldTraceDistance;
+		float RayEndWorldDistance = ViewRayDirectionZ < 0.0 ? min(-0.99f * SceneDepth / ViewRayDirectionZ, MaxWorldTraceDistance) : MaxWorldTraceDistance;
 
 		float3 RayWorldEnd = RayTranslatedWorldOrigin + RayWorldDirection * RayEndWorldDistance;
 		float4 RayEndClip = mul(float4(RayWorldEnd, 1.0f), View.TranslatedWorldToClip);
@@ -111,7 +112,12 @@ void TraceHZB(
 	bUncertain = false;
 	OutHitTileZ = 0;
 
-	// Stackless HZB traversal
+	// Stackless HZB traversal: hoist -RayStartScreenUV * InvDir and fold CurrentMipTexelSize * InvDir.xy
+	// into CurrentMipStepScale (exact power-of-2 scales per step, saving 3 subs + 2 muls + 2 VGPRs per iteration).
+	const float3 NegRayStartTimesInvDir = -RayStartScreenUV * InvRayDirectionScreenUV;
+	float2 CurrentMipStepScale = exp2(MipLevel) * InHZBBaseTexelSize * InvRayDirectionScreenUV.xy;
+	float2 CurrentMipResolution = 1.0f / (exp2(MipLevel) * InHZBBaseTexelSize);
+
 	while (MipLevel >= BaseMipLevel
 		&& NumIterations < MaxIterations
 		&& CurrentIntersectionTime < 1.0f
@@ -120,11 +126,7 @@ void TraceHZB(
 #endif
 		)
 	{
-		float2 CurrentMipTexelSize = exp2(MipLevel) * InHZBBaseTexelSize;
-		float2 CurrentMipResolution = 1.0f / CurrentMipTexelSize;
-
-		float2 XYPlane = floor(RayScreenUV.xy * CurrentMipResolution) + FloorOffset;
-		XYPlane = XYPlane * CurrentMipTexelSize;
+		float2 PlaneIntersectionTimesXY = (floor(RayScreenUV.xy * CurrentMipResolution) + FloorOffset) * CurrentMipStepScale + NegRayStartTimesInvDir.xy;
 
 		float TileZ;
 
@@ -149,11 +151,8 @@ void TraceHZB(
 #endif
 		}
 
-		float3 BoundaryPlanes = float3(XYPlane, TileZ);
-
-		float3 PlaneIntersectionTimes = (BoundaryPlanes - RayStartScreenUV) * InvRayDirectionScreenUV;
-		PlaneIntersectionTimes.z = RayDirectionScreenUV.z < 0 ? PlaneIntersectionTimes.z : 1.0f;
-		float IntersectionTime = min(PlaneIntersectionTimes.x, PlaneIntersectionTimes.y);
+		float PlaneIntersectionTimeZ = RayDirectionScreenUV.z < 0 ? (TileZ * InvRayDirectionScreenUV.z + NegRayStartTimesInvDir.z) : 1.0f;
+		float IntersectionTime = min(PlaneIntersectionTimesXY.x, PlaneIntersectionTimesXY.y);
 
 		bool bAboveSurface = RayScreenUV.z > TileZ;
 		bool bSkippedTile = bAboveSurface;
@@ -162,8 +161,8 @@ void TraceHZB(
 		if (MipLevel > BaseMipLevel) // don't intersect with Z-plane when using BaseMipLevel since it causes incorrect self shadowing
 #endif
 		{
-			IntersectionTime = min(IntersectionTime, PlaneIntersectionTimes.z);
-			bSkippedTile = bSkippedTile && (IntersectionTime != PlaneIntersectionTimes.z);
+			IntersectionTime = min(IntersectionTime, PlaneIntersectionTimeZ);
+			bSkippedTile = bSkippedTile && (IntersectionTime != PlaneIntersectionTimeZ);
 		}
 
 		if (bSkippedTile)
@@ -173,6 +172,8 @@ void TraceHZB(
 
 		CurrentIntersectionTime = bAboveSurface ? IntersectionTime : CurrentIntersectionTime;
 		RayScreenUV = RayStartScreenUV + CurrentIntersectionTime * RayDirectionScreenUV;
+		CurrentMipStepScale *= bSkippedTile ? 2.0f : 0.5f;
+		CurrentMipResolution *= bSkippedTile ? 0.5f : 2.0f;
 		MipLevel += bSkippedTile ? 1 : -1;
 
 		NumIterations++;
@@ -225,6 +226,7 @@ void TraceHZB(
 				if (SampleUV.z > SampleTileZ)
 				{
 					bUncertain = true;
+					break;
 				}
 			}
 		}

@@ -171,30 +171,18 @@ float CubemapHardwarePCF(
 		SideVector *= InvShadowmapResolution;
 		UpVector *= InvShadowmapResolution;
 
-		// Figure out which cube face we're sampling from
+		// All 6 one-pass cubemap shadow faces share an identical symmetric FReversedZPerspectiveMatrix
+		// centered at the light origin (WorldToLight translation removed), so for every face:
+		//   ViewZ = ShadowPosition.w = MaxCoordinate = max(|dx|, |dy|, |dz|)
+		//   ShadowPosition.z = ViewZ * (-M0[0][2]) + M0[3][2]
+		// Computing CompareDistance and ShadowDepthBias directly avoids the 6-way face branch,
+		// dynamic float4x4[6] array indexing, and 4x4 matrix multiply with bit-exact results.
 		float3 AbsLightVector = abs(WorldSampleToLightVec);
 		float MaxCoordinate = max(AbsLightVector.x, max(AbsLightVector.y, AbsLightVector.z));
+		float InvMaxCoordinate = rcp(max(MaxCoordinate, 1.0e-5f));
 
-		int CubeFaceIndex = 0;
-		if (MaxCoordinate == AbsLightVector.x)
-		{
-			CubeFaceIndex = AbsLightVector.x == WorldSampleToLightVec.x ? 0 : 1;
-		}
-		else if (MaxCoordinate == AbsLightVector.y)
-		{
-			CubeFaceIndex = AbsLightVector.y == WorldSampleToLightVec.y ? 2 : 3;
-		}
-		else
-		{
-			CubeFaceIndex = AbsLightVector.z == WorldSampleToLightVec.z ? 4 : 5;
-		}
-
-		// Transform the Light-relative position into shadow space (The light shadow view is pre-translated wrt the main view)
-		float4 ShadowPosition = mul(float4(-WorldSampleToLightVec, 1), InShadowViewProjectionMatrices[CubeFaceIndex]);
-
-		// Calculate the Z buffer value that would have been stored for this position in the shadow map
-		float CompareDistance = ShadowPosition.z / ShadowPosition.w;
-		float ShadowDepthBias = - (DepthBias + SlopeDepthBias) / ShadowPosition.w;
+		float CompareDistance = InShadowViewProjectionMatrices[0][3][2] * InvMaxCoordinate - InShadowViewProjectionMatrices[0][0][2];
+		float ShadowDepthBias = -(DepthBias + SlopeDepthBias) * InvMaxCoordinate;
 
 		Shadow = 0;
 
@@ -261,6 +249,59 @@ float CubemapHardwarePCF(
 {
 	return CubemapHardwarePCF(ShadowDepthCubeTexture, ShadowDepthCubeTextureSampler, ShadowViewProjectionMatrices, InvShadowmapResolution,
 		WorldPosition, LightPosition, LightInvRadius, DepthBias, SlopeDepthBias, MaxSlopeDepthBias);
+}
+
+// Fast overload when caller already computed WorldSampleToLightVec (LightPos - WorldPos), NormalizedLightVector, and proved Distance * LightInvRadius < 1.
+float CubemapHardwarePCFPrecomputed(
+	float3 WorldSampleToLightVec, float3 NormalizedLightVector, float DepthBias, float SlopeDepthBias)
+{
+	float3 SideVector = normalize(cross(NormalizedLightVector, float3(0, 0, 1)));
+	float3 UpVector = cross(SideVector, NormalizedLightVector);
+	SideVector *= InvShadowmapResolution;
+	UpVector *= InvShadowmapResolution;
+
+	const float3 AbsLightVector = abs(WorldSampleToLightVec);
+	const float MaxCoordinate = max(AbsLightVector.x, max(AbsLightVector.y, AbsLightVector.z));
+	const float InvMaxCoordinate = rcp(max(MaxCoordinate, 1.0e-5f));
+
+	const float CompareDistance = ShadowViewProjectionMatrices[0][3][2] * InvMaxCoordinate - ShadowViewProjectionMatrices[0][0][2];
+	const float ShadowDepthBias = -(DepthBias + SlopeDepthBias) * InvMaxCoordinate;
+
+	float Shadow = 0;
+#if SHADOW_QUALITY <= 2
+	Shadow = ShadowDepthCubeTexture.SampleCmpLevelZero(ShadowDepthCubeTextureSampler, WorldSampleToLightVec, CompareDistance - ShadowDepthBias);
+#elif SHADOW_QUALITY == 3
+	UNROLL for (int i = 0; i < 5; ++i)
+	{
+		float3 SamplePos = NormalizedLightVector + SideVector * DiscSamples5[i].x + UpVector * DiscSamples5[i].y;
+		Shadow += ShadowDepthCubeTexture.SampleCmpLevelZero(
+			ShadowDepthCubeTextureSampler,
+			SamplePos,
+			CompareDistance - ShadowDepthBias * length(DiscSamples5[i]));
+	}
+	Shadow /= 5;
+#elif SHADOW_QUALITY == 4
+	UNROLL for (int i = 0; i < 12; ++i)
+	{
+		float3 SamplePos = NormalizedLightVector + SideVector * DiscSamples12[i].x + UpVector * DiscSamples12[i].y;
+		Shadow += ShadowDepthCubeTexture.SampleCmpLevelZero(
+			ShadowDepthCubeTextureSampler,
+			SamplePos,
+			CompareDistance - ShadowDepthBias * length(DiscSamples12[i]));
+	}
+	Shadow /= 12;
+#else
+	UNROLL for (int i = 0; i < 29; ++i)
+	{
+		float3 SamplePos = NormalizedLightVector + SideVector * DiscSamples29[i].x + UpVector * DiscSamples29[i].y;
+		Shadow += ShadowDepthCubeTexture.SampleCmpLevelZero(
+			ShadowDepthCubeTextureSampler,
+			SamplePos,
+			CompareDistance - ShadowDepthBias * length(DiscSamples29[i]));
+	}
+	Shadow /= 29;
+#endif
+	return 1.0f - Shadow;
 }
 
 // PCF falloff is overly blurry, apply to get

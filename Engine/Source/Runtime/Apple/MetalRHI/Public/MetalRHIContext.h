@@ -45,13 +45,13 @@ ENUM_CLASS_FLAGS(EMetalFlushFlags)
 class FMetalRHICommandContext : public IRHICommandContext
 {
 public:
-	FMetalRHICommandContext(FMetalDevice& Device);
+	FMetalRHICommandContext(FMetalDevice& Device, EMetalQueueType InQueueType = EMetalQueueType::Direct);
 	virtual ~FMetalRHICommandContext();
 	
 	static inline FMetalRHICommandContext& Get(FRHICommandListBase& CmdList)
 	{
 		check(CmdList.IsBottomOfPipe());
-		return static_cast<FMetalRHICommandContext&>(CmdList.GetContext().GetLowestLevelContext());
+		return static_cast<FMetalRHICommandContext&>(CmdList.GetComputeContext().GetLowestLevelContext());
 	}
 	
 	void ResetContext();
@@ -233,7 +233,7 @@ public:
 
 	void NewPayload()
 	{
-		Payloads.Add(new FMetalPayload(Device.GetCommandQueue(EMetalQueueType::Direct)));
+		Payloads.Add(new FMetalPayload(CommandQueue));
 	}
 	
 	FMetalSyncPoint* GetContextSyncPoint()
@@ -308,6 +308,18 @@ public:
 	inline FMetalCommandQueue& GetCommandQueue()
 	{
 		return CommandQueue;
+	}
+
+	inline EMetalQueueType GetQueueType() const
+	{
+		return CommandQueue.GetQueueType();
+	}
+
+	inline ERHIPipeline GetPipeline() const
+	{
+		return (CommandQueue.GetQueueType() == EMetalQueueType::AsyncCompute)
+			? ERHIPipeline::AsyncCompute
+			: ERHIPipeline::Graphics;
 	}
 	
 	inline FMetalDevice& GetDevice()

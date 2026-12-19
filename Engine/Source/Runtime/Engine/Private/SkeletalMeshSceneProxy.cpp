@@ -84,6 +84,10 @@ static TAutoConsoleVariable<int32> CVarMeshCardRepresentationSkeletalMesh(
 
 const FQuat SphylBasis(FVector(1.0f / FMath::Sqrt(2.0f), 0.0f, 1.0f / FMath::Sqrt(2.0f)), UE_PI);
 
+extern void GPUSkinCacheRegisterProxy(const FSkeletalMeshObject* MeshObject, const FBoxSphereBounds& Bounds, bool bCastsDynamicShadow, bool bAlwaysSkin);
+extern void GPUSkinCacheUpdateProxyBounds(const FSkeletalMeshObject* MeshObject, const FBoxSphereBounds& Bounds);
+extern void GPUSkinCacheUnregisterProxy(const FSkeletalMeshObject* MeshObject);
+
 bool AllowLumenCardGenerationForSkeletalMeshes(EShaderPlatform Platform)
 {
 	return CVarMeshCardRepresentationSkeletalMesh.GetValueOnAnyThread() != 0
@@ -150,6 +154,13 @@ FSkeletalMeshSceneProxy::FSkeletalMeshSceneProxy(const FSkinnedMeshSceneProxyDes
 {
 	check(MeshObject);
 	check(RenderData);
+
+	// When a skeletal mesh expands BoundsScale > 1.0 (e.g. for animated limbs/wind sway) without WorldPositionOffset,
+	// GPUSkinCache computes exact post-skinning per-section AABBs on the GPU every frame, so dynamic mesh bounds are exact.
+	if (!bAllowDynamicMeshBounds && InMeshDesc.BoundsScale > 1.0f && !MaterialRelevance.bUsesWorldPositionOffset)
+	{
+		bAllowDynamicMeshBounds = true;
+	}
 
 	bEvaluateWorldPositionOffset = InMeshDesc.EvaluateWorldPositionOffset();
 
@@ -389,11 +400,20 @@ FSkeletalMeshSceneProxy::FSkeletalMeshSceneProxy(const FSkinnedMeshSceneProxyDes
 
 	UpdateVisibleInLumenScene();
 	UpdateLumenCardsFromBounds();
+
+	const bool bAlwaysSkin = IsAlwaysVisible()
+		|| IsVisibleInLumenScene()
+		|| (IsVisibleInRealTimeSkyCaptures() && MaterialRelevance.bUsesSkyMaterial)
+		|| HasDynamicIndirectShadowCasterRepresentation()
+		|| CastsVolumetricTranslucentShadow()
+		|| IsSelected();
+	GPUSkinCacheRegisterProxy(MeshObject, GetBounds(), CastsDynamicShadow(), bAlwaysSkin);
 }
 PRAGMA_ENABLE_DEPRECATION_WARNINGS
 
 FSkeletalMeshSceneProxy::~FSkeletalMeshSceneProxy()
 {
+	GPUSkinCacheUnregisterProxy(MeshObject);
 	if (CardRepresentationData)
 	{
 		delete CardRepresentationData;
@@ -1506,10 +1526,83 @@ PRAGMA_ENABLE_DEPRECATION_WARNINGS
 }
 #endif // RHI_RAYTRACING
 
+extern ENGINE_API bool EvaluateSkeletalShadowSubBoundsWorld(
+	const FSkeletalMeshLODRenderData* LODRenderData,
+	const FMatrix& LocalToWorld,
+	TConstArrayView<FMatrix44f> RefToLocal,
+	TArray<FBoxSphereBounds, TInlineAllocator<32>>& OutWorldClusterBounds,
+	TArray<uint64, TInlineAllocator<32>>& OutClusterSectionMasks);
+
+static size_t GSkeletalMeshSceneProxyTypeHashSentinel = 0;
+
 SIZE_T FSkeletalMeshSceneProxy::GetTypeHash() const
 {
-	static size_t UniquePointer;
-	return reinterpret_cast<size_t>(&UniquePointer);
+	return reinterpret_cast<size_t>(&GSkeletalMeshSceneProxyTypeHashSentinel);
+}
+
+ENGINE_API bool EvaluateSkeletalProxyShadowSubBoundsWorld(
+	const FPrimitiveSceneProxy* Proxy,
+	TArray<FBoxSphereBounds, TInlineAllocator<32>>& OutWorldClusterBounds,
+	TArray<uint64, TInlineAllocator<32>>& OutClusterSectionMasks,
+	int32& OutEvaluatedLODIndex)
+{
+	OutWorldClusterBounds.Reset();
+	OutClusterSectionMasks.Reset();
+	OutEvaluatedLODIndex = INDEX_NONE;
+	if (!Proxy
+		|| !Proxy->IsSkinnedMesh()
+		|| Proxy->IsNaniteMesh()
+		|| Proxy->GetTypeHash() != reinterpret_cast<size_t>(&GSkeletalMeshSceneProxyTypeHashSentinel))
+	{
+		return false;
+	}
+	if (Proxy->EvaluateWorldPositionOffset() && Proxy->AnyMaterialHasWorldPositionOffset())
+	{
+		return false;
+	}
+
+	const FSkeletalMeshSceneProxy* SkelProxy = static_cast<const FSkeletalMeshSceneProxy*>(Proxy);
+	if (const FSkinningSceneExtensionProxy* SkinProxy = SkelProxy->GetSkinningSceneExtensionProxy())
+	{
+		if (SkinProxy->UseInstancing() || SkinProxy->UseSkeletonBatching())
+		{
+			return false;
+		}
+	}
+
+	const FSkeletalMeshObject* MeshObject = SkelProxy->GetMeshObject();
+	if (!MeshObject
+		|| !MeshObject->IsGPUSkinMesh()
+		|| MeshObject->IsCPUSkinned()
+		|| MeshObject->IsNaniteMesh()
+		|| !MeshObject->HaveValidDynamicData())
+	{
+		return false;
+	}
+
+	const int32 LODIndex = MeshObject->GetLOD();
+	const FSkeletalMeshRenderData& SkelRenderData = MeshObject->GetSkeletalMeshRenderData();
+	if (!SkelRenderData.LODRenderData.IsValidIndex(LODIndex) || MeshObject->GetDynamicBoundsStartOffset(LODIndex) < 0)
+	{
+		return false;
+	}
+
+	const FSkeletalMeshLODRenderData& LODRenderData = SkelRenderData.LODRenderData[LODIndex];
+	const FSkinWeightVertexBufferInfo WeightInfo = MeshObject->GetSkinWeightVertexBuffer_RenderThread(LODIndex);
+	const FRHIShaderResourceView* DefaultWeightSRV = LODRenderData.SkinWeightVertexBuffer.GetDataVertexBuffer()
+		? LODRenderData.SkinWeightVertexBuffer.GetDataVertexBuffer()->GetSRV()
+		: nullptr;
+	if (DefaultWeightSRV == nullptr || WeightInfo.InputWeightStreamSRV != DefaultWeightSRV)
+	{
+		return false;
+	}
+
+	if (!EvaluateSkeletalShadowSubBoundsWorld(&LODRenderData, SkelProxy->GetLocalToWorld(), MeshObject->GetReferenceToLocalMatrices(), OutWorldClusterBounds, OutClusterSectionMasks))
+	{
+		return false;
+	}
+	OutEvaluatedLODIndex = LODIndex;
+	return true;
 }
 
 bool FSkeletalMeshSceneProxy::HasDynamicIndirectShadowCasterRepresentation() const
@@ -1958,6 +2051,7 @@ void FSkeletalMeshSceneProxy::OnTransformChanged(FRHICommandListBase& RHICmdList
 {
 	// OnTransformChanged is called on the following frame after FSkeletalMeshObject::Update(), thus omit '+ 1' to frame number.
 	MeshObject->RefreshClothingTransforms(GetLocalToWorld(), GetScene().GetFrameNumber());
+	GPUSkinCacheUpdateProxyBounds(MeshObject, GetBounds());
 }
 
 bool FSkeletalMeshSceneProxy::GetInstanceWorldPositionOffsetDisableDistance(float& OutWPODisableDistance) const

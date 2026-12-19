@@ -56,9 +56,9 @@ void METALRHI_API SafeReleaseMetalObject(NS::Object* Object)
 	Object->release();
 }
 
-FMetalRHICommandContext::FMetalRHICommandContext(FMetalDevice& MetalDevice)
+FMetalRHICommandContext::FMetalRHICommandContext(FMetalDevice& MetalDevice, EMetalQueueType InQueueType)
 	: Device(MetalDevice)
-	, CommandQueue(Device.GetCommandQueue(EMetalQueueType::Direct))
+	, CommandQueue(Device.GetCommandQueue(InQueueType))
 	, CurrentEncoder(MetalDevice, CommandQueue)
 	, StateCache(MetalDevice)
 	, QueryBuffer(new FMetalQueryBufferPool(MetalDevice))
@@ -133,8 +133,6 @@ static uint32_t MAX_COLOR_RENDER_TARGETS_PER_DESC = 8;
 
 void FMetalRHICommandContext::BeginComputeEncoder()
 {
-	MTL_SCOPED_AUTORELEASE_POOL;
-
 	SCOPE_CYCLE_COUNTER(STAT_MetalSwitchToComputeTime);
 	
 	check(!bWithinRenderPass);
@@ -142,14 +140,15 @@ void FMetalRHICommandContext::BeginComputeEncoder()
 	
 	if (!CurrentEncoder.GetCommandBuffer())
 	{
+		MTL_SCOPED_AUTORELEASE_POOL;
 		StartCommandBuffer();
 		check(CurrentEncoder.GetCommandBuffer());
 	}
 	
-	StateCache.SetStateDirty();
-	
 	if(!CurrentEncoder.IsComputeCommandEncoderActive())
 	{
+		MTL_SCOPED_AUTORELEASE_POOL;
+		StateCache.SetStateDirty();
 		StateCache.ClearPreviousComputeState();
 		if(CurrentEncoder.IsAnyCommandEncoderActive())
 		{

@@ -23,6 +23,8 @@
 #include "GPUSkinCache.h"
 #include "Serialization/MemoryWriter.h"
 #include "RHIResourceUtils.h"
+#include "Misc/ScopeRWLock.h"
+#include "Algo/Partition.h"
 
 #if WITH_EDITOR
 #include "Modules/ModuleManager.h"
@@ -39,6 +41,339 @@ static FAutoConsoleVariableRef CVarStripSkeletalMeshLodsBelowMinLod(
 
 namespace
 {
+	struct FSkeletalShadowSubBoundsBoneBox
+	{
+		uint16 BoneIndex = 0;
+		FBox3f RefBox = FBox3f(ForceInit);
+	};
+
+	struct FSkeletalShadowSubBoundsCluster
+	{
+		int32 BoneBoxOffset = 0;
+		int32 BoneBoxCount = 0;
+		uint64 SectionMask = 0;
+	};
+
+	struct FSkeletalShadowSubBoundsData
+	{
+		TArray<FSkeletalShadowSubBoundsCluster> Clusters;
+		TArray<FSkeletalShadowSubBoundsBoneBox> BoneBoxes;
+		uint32 NumVertices = 0;
+		int32 NumSections = 0;
+		bool bHasMorphTargets = false;
+		bool bHasClothData = false;
+	};
+
+	FRWLock GSkeletalShadowSubBoundsLock;
+	TMap<const FSkeletalMeshLODRenderData*, TSharedPtr<FSkeletalShadowSubBoundsData>> GSkeletalShadowSubBoundsMap;
+
+	void UnregisterSkeletalShadowSubBoundsData(const FSkeletalMeshLODRenderData* LODData)
+	{
+		if (!LODData)
+		{
+			return;
+		}
+		FRWScopeLock WriteLock(GSkeletalShadowSubBoundsLock, SLT_Write);
+		GSkeletalShadowSubBoundsMap.Remove(LODData);
+	}
+
+	void BuildAndRegisterSkeletalShadowSubBoundsData(const FSkeletalMeshLODRenderData& LODData, const USkinnedAsset* Owner)
+	{
+		if (LODData.StaticVertexBuffers.PositionVertexBuffer.GetVertexData() == nullptr)
+		{
+			return;
+		}
+
+		// Always clear any prior entry for this LOD when rebuilding/re-initializing with live CPU geometry.
+		UnregisterSkeletalShadowSubBoundsData(&LODData);
+
+		if (Owner && !Owner->GetMorphTargets().IsEmpty())
+		{
+			return;
+		}
+		if (LODData.MorphTargetVertexInfoBuffers.GetNumMorphs() > 0 || LODData.HasClothData() || LODData.ClothVertexBuffer.GetNumVertices() > 0)
+		{
+			return;
+		}
+		if (LODData.RenderSections.IsEmpty())
+		{
+			return;
+		}
+
+		const FPositionVertexBuffer& PosVB = LODData.StaticVertexBuffers.PositionVertexBuffer;
+		const uint32 NumVerts = PosVB.GetNumVertices();
+		if (NumVerts == 0 || NumVerts > 500000)
+		{
+			return;
+		}
+
+		const FSkinWeightDataVertexBuffer* WeightDataVB = LODData.SkinWeightVertexBuffer.GetDataVertexBuffer();
+		if (!WeightDataVB || !WeightDataVB->IsWeightDataValid() || WeightDataVB->GetNumVertices() != NumVerts || WeightDataVB->GetVertexDataSize() == 0)
+		{
+			return;
+		}
+		if (LODData.SkinWeightVertexBuffer.GetVariableBonesPerVertex())
+		{
+			const FSkinWeightLookupVertexBuffer* LookupVB = LODData.SkinWeightVertexBuffer.GetLookupVertexBuffer();
+			if (!LookupVB || !LookupVB->IsLookupDataValid() || LookupVB->GetNumVertices() != NumVerts)
+			{
+				return;
+			}
+		}
+
+		if (!LODData.MultiSizeIndexContainer.IsIndexBufferValid())
+		{
+			return;
+		}
+		const FRawStaticIndexBuffer16or32Interface* IndexBuffer = LODData.MultiSizeIndexContainer.GetIndexBuffer();
+		if (!IndexBuffer || IndexBuffer->Num() < 3 || IndexBuffer->GetResourceDataSize() <= 0)
+		{
+			return;
+		}
+
+		FBox3f RootRefBox(ForceInit);
+		for (uint32 v = 0; v < NumVerts; ++v)
+		{
+			RootRefBox += PosVB.VertexPosition(v);
+		}
+		if (!RootRefBox.IsValid || RootRefBox.GetExtent().GetMax() < 5.0f)
+		{
+			return;
+		}
+
+		const uint32 TotalIndices = (uint32)IndexBuffer->Num();
+		uint32 TotalTriangles = 0;
+		for (const FSkelMeshRenderSection& Section : LODData.RenderSections)
+		{
+			if (Section.NumTriangles == 0)
+			{
+				continue;
+			}
+			if (Section.BoneMap.IsEmpty() || (uint64)Section.BaseIndex + (uint64)Section.NumTriangles * 3ull > (uint64)TotalIndices)
+			{
+				return;
+			}
+			TotalTriangles += Section.NumTriangles;
+		}
+		if (TotalTriangles < 64)
+		{
+			return;
+		}
+
+		struct FTriCentroidRef
+		{
+			uint32 BaseIndex;
+			uint16 SectionIndex;
+			FVector3f Centroid;
+		};
+
+		TArray<FTriCentroidRef> Tris;
+		Tris.Reserve(TotalTriangles);
+
+		struct FSectionRange
+		{
+			int32 Start;
+			int32 End;
+			int32 SectionIndex;
+		};
+		TArray<FSectionRange, TInlineAllocator<16>> NonEmptySections;
+
+		const int32 NumSections = LODData.RenderSections.Num();
+		for (int32 SectionIdx = 0; SectionIdx < NumSections; ++SectionIdx)
+		{
+			const FSkelMeshRenderSection& Section = LODData.RenderSections[SectionIdx];
+			if (Section.NumTriangles == 0)
+			{
+				continue;
+			}
+			const int32 SecStart = Tris.Num();
+			for (uint32 TriIdx = 0; TriIdx < Section.NumTriangles; ++TriIdx)
+			{
+				const uint32 BaseIdx = Section.BaseIndex + TriIdx * 3u;
+				const uint32 i0 = IndexBuffer->Get(BaseIdx);
+				const uint32 i1 = IndexBuffer->Get(BaseIdx + 1u);
+				const uint32 i2 = IndexBuffer->Get(BaseIdx + 2u);
+				if (i0 >= NumVerts || i1 >= NumVerts || i2 >= NumVerts)
+				{
+					return;
+				}
+				const FVector3f Centroid = (PosVB.VertexPosition(i0) + PosVB.VertexPosition(i1) + PosVB.VertexPosition(i2)) * (1.0f / 3.0f);
+				Tris.Add(FTriCentroidRef{ BaseIdx, (uint16)SectionIdx, Centroid });
+			}
+			NonEmptySections.Add(FSectionRange{ SecStart, Tris.Num(), SectionIdx });
+		}
+
+		struct FLeafRange
+		{
+			int32 Start;
+			int32 End;
+			uint64 FixedSectionMask;
+		};
+
+		TArray<FLeafRange, TInlineAllocator<32>> Leaves;
+		auto SplitRecursive = [&](auto& Self, int32 Start, int32 End, int32 Depth, int32 MaxDepth, uint64 FixedSectionMask) -> void
+		{
+			const int32 Count = End - Start;
+			if (Count <= 0)
+			{
+				return;
+			}
+			FBox3f CentroidBox(ForceInit);
+			for (int32 idx = Start; idx < End; ++idx)
+			{
+				CentroidBox += Tris[idx].Centroid;
+			}
+			if (Depth >= MaxDepth || Count < 48 || !CentroidBox.IsValid || CentroidBox.GetExtent().GetMax() < 25.0f)
+			{
+				Leaves.Add(FLeafRange{ Start, End, FixedSectionMask });
+				return;
+			}
+
+			const FVector3f Size = CentroidBox.GetSize();
+			int32 Axis = 0;
+			if (Size.Y > Size.X && Size.Y >= Size.Z)
+			{
+				Axis = 1;
+			}
+			else if (Size.Z > Size.X && Size.Z > Size.Y)
+			{
+				Axis = 2;
+			}
+			const float SplitCoord = CentroidBox.GetCenter()[Axis];
+			const int32 Mid = Start + Algo::Partition(Tris.GetData() + Start, Count, [Axis, SplitCoord](const FTriCentroidRef& Tri)
+			{
+				return Tri.Centroid[Axis] < SplitCoord;
+			});
+
+			if (Mid <= Start || Mid >= End)
+			{
+				Leaves.Add(FLeafRange{ Start, End, FixedSectionMask });
+				return;
+			}
+
+			Self(Self, Start, Mid, Depth + 1, MaxDepth, FixedSectionMask);
+			Self(Self, Mid, End, Depth + 1, MaxDepth, FixedSectionMask);
+		};
+
+		const int32 NumNonEmpty = NonEmptySections.Num();
+		if (NumNonEmpty > 0 && NumNonEmpty <= 48)
+		{
+			const int32 PerSectionMaxDepth =
+				(NumNonEmpty == 1) ? 5 :
+				(NumNonEmpty <= 4) ? 4 :
+				(NumNonEmpty <= 12) ? 3 :
+				(NumNonEmpty <= 24) ? 2 : 1;
+			for (const FSectionRange& Sec : NonEmptySections)
+			{
+				const uint64 SecMask = (Sec.SectionIndex < 64) ? (1ull << Sec.SectionIndex) : ~0ull;
+				SplitRecursive(SplitRecursive, Sec.Start, Sec.End, 0, PerSectionMaxDepth, SecMask);
+			}
+		}
+		else
+		{
+			SplitRecursive(SplitRecursive, 0, Tris.Num(), 0, 5, 0ull);
+		}
+		if (Leaves.IsEmpty())
+		{
+			return;
+		}
+
+		TSharedPtr<FSkeletalShadowSubBoundsData> Result = MakeShared<FSkeletalShadowSubBoundsData>();
+		Result->NumVertices = NumVerts;
+		Result->NumSections = NumSections;
+		Result->bHasMorphTargets = false;
+		Result->bHasClothData = false;
+		Result->Clusters.Reserve(Leaves.Num());
+
+		TArray<uint32> VertexStamp;
+		VertexStamp.SetNumZeroed(NumVerts);
+
+		for (int32 LeafIdx = 0; LeafIdx < Leaves.Num(); ++LeafIdx)
+		{
+			const FLeafRange Range = Leaves[LeafIdx];
+			TMap<uint16, FBox3f> BoneToRefBox;
+			uint64 LeafSectionMask = Range.FixedSectionMask;
+			// Stamp per (LeafIdx, SectionIdx) via sorting or per-leaf base stamp so shared vertices are decoded once per leaf/section.
+			const uint32 LeafStampBase = (uint32)LeafIdx * (uint32)NumSections + 1u;
+
+			for (int32 t = Range.Start; t < Range.End; ++t)
+			{
+				const FTriCentroidRef& Tri = Tris[t];
+				if (Range.FixedSectionMask == 0ull)
+				{
+					LeafSectionMask |= (Tri.SectionIndex < 64u) ? (1ull << Tri.SectionIndex) : ~0ull;
+				}
+				const FSkelMeshRenderSection& Section = LODData.RenderSections[Tri.SectionIndex];
+				const uint32 Stamp = LeafStampBase + (uint32)Tri.SectionIndex;
+
+				const uint32 Verts[3] = {
+					IndexBuffer->Get(Tri.BaseIndex),
+					IndexBuffer->Get(Tri.BaseIndex + 1u),
+					IndexBuffer->Get(Tri.BaseIndex + 2u)
+				};
+				for (int32 k = 0; k < 3; ++k)
+				{
+					const uint32 VertIdx = Verts[k];
+					if (VertexStamp[VertIdx] == Stamp)
+					{
+						continue;
+					}
+					VertexStamp[VertIdx] = Stamp;
+
+					const FVector3f& Pos = PosVB.VertexPosition(VertIdx);
+					uint32 WeightOffset = 0;
+					uint32 InfluenceCount = 0;
+					LODData.SkinWeightVertexBuffer.GetVertexInfluenceOffsetCount(VertIdx, WeightOffset, InfluenceCount);
+
+					uint32 WeightSum = 0;
+					for (uint32 Inf = 0; Inf < InfluenceCount; ++Inf)
+					{
+						const uint16 Weight = WeightDataVB->GetBoneWeight(WeightOffset, InfluenceCount, Inf);
+						if (Weight > 0)
+						{
+							WeightSum += Weight;
+							const uint32 LocalBone = WeightDataVB->GetBoneIndex(WeightOffset, InfluenceCount, Inf);
+							if (LocalBone >= (uint32)Section.BoneMap.Num())
+							{
+								return;
+							}
+							const uint16 SkelBone = Section.BoneMap[LocalBone];
+							BoneToRefBox.FindOrAdd(SkelBone, FBox3f(ForceInit)) += Pos;
+						}
+					}
+					if (WeightSum == 0)
+					{
+						return;
+					}
+				}
+			}
+
+			if (BoneToRefBox.IsEmpty())
+			{
+				continue;
+			}
+
+			FSkeletalShadowSubBoundsCluster Cluster;
+			Cluster.BoneBoxOffset = Result->BoneBoxes.Num();
+			Cluster.BoneBoxCount = BoneToRefBox.Num();
+			Cluster.SectionMask = (LeafSectionMask != 0ull) ? LeafSectionMask : ~0ull;
+			Result->BoneBoxes.Reserve(Result->BoneBoxes.Num() + BoneToRefBox.Num());
+			for (const TPair<uint16, FBox3f>& Pair : BoneToRefBox)
+			{
+				Result->BoneBoxes.Add(FSkeletalShadowSubBoundsBoneBox{ Pair.Key, Pair.Value });
+			}
+			Result->Clusters.Add(Cluster);
+		}
+
+		if (Result->Clusters.IsEmpty())
+		{
+			return;
+		}
+
+		FRWScopeLock WriteLock(GSkeletalShadowSubBoundsLock, SLT_Write);
+		GSkeletalShadowSubBoundsMap.Add(&LODData, MoveTemp(Result));
+	}
+
 	struct FReverseOrderBitArraysBySetBits
 	{
 		FORCEINLINE bool operator()(const TBitArray<>& Lhs, const TBitArray<>& Rhs) const
@@ -261,9 +596,87 @@ void FSkeletalMeshLODRenderData::InitMorphResources()
 	}
 }
 
+ENGINE_API bool EvaluateSkeletalShadowSubBoundsWorld(
+	const FSkeletalMeshLODRenderData* LODRenderData,
+	const FMatrix& LocalToWorld,
+	TConstArrayView<FMatrix44f> RefToLocal,
+	TArray<FBoxSphereBounds, TInlineAllocator<32>>& OutWorldClusterBounds,
+	TArray<uint64, TInlineAllocator<32>>& OutClusterSectionMasks)
+{
+	OutWorldClusterBounds.Reset();
+	OutClusterSectionMasks.Reset();
+	if (!LODRenderData || RefToLocal.IsEmpty())
+	{
+		return false;
+	}
+	if (LODRenderData->MorphTargetVertexInfoBuffers.GetNumMorphs() > 0 || LODRenderData->HasClothData())
+	{
+		return false;
+	}
+
+	TSharedPtr<FSkeletalShadowSubBoundsData> Data;
+	{
+		FRWScopeLock ReadLock(GSkeletalShadowSubBoundsLock, SLT_ReadOnly);
+		if (const TSharedPtr<FSkeletalShadowSubBoundsData>* Found = GSkeletalShadowSubBoundsMap.Find(LODRenderData))
+		{
+			Data = *Found;
+		}
+	}
+
+	if (!Data.IsValid()
+		|| Data->bHasMorphTargets
+		|| Data->bHasClothData
+		|| Data->Clusters.IsEmpty()
+		|| Data->NumVertices != LODRenderData->GetNumVertices()
+		|| Data->NumSections != LODRenderData->RenderSections.Num())
+	{
+		return false;
+	}
+
+	OutWorldClusterBounds.Reserve(Data->Clusters.Num());
+	OutClusterSectionMasks.Reserve(Data->Clusters.Num());
+	for (const FSkeletalShadowSubBoundsCluster& Cluster : Data->Clusters)
+	{
+		FVector WorldMin(TNumericLimits<double>::Max());
+		FVector WorldMax(-TNumericLimits<double>::Max());
+		for (int32 i = 0; i < Cluster.BoneBoxCount; ++i)
+		{
+			const FSkeletalShadowSubBoundsBoneBox& Entry = Data->BoneBoxes[Cluster.BoneBoxOffset + i];
+			if (!RefToLocal.IsValidIndex(Entry.BoneIndex))
+			{
+				OutWorldClusterBounds.Reset();
+				OutClusterSectionMasks.Reset();
+				return false;
+			}
+			const FMatrix BoneToWorld = FMatrix(RefToLocal[Entry.BoneIndex]) * LocalToWorld;
+			const FVector RefCenter = FVector(Entry.RefBox.GetCenter());
+			const FVector RefExt = FVector(Entry.RefBox.GetExtent());
+
+			const FVector TransformedCenter = BoneToWorld.TransformPosition(RefCenter);
+			const FVector AxisX = BoneToWorld.GetScaledAxis(EAxis::X).GetAbs();
+			const FVector AxisY = BoneToWorld.GetScaledAxis(EAxis::Y).GetAbs();
+			const FVector AxisZ = BoneToWorld.GetScaledAxis(EAxis::Z).GetAbs();
+			const FVector TransformedExt = AxisX * RefExt.X + AxisY * RefExt.Y + AxisZ * RefExt.Z;
+
+			const FVector BoxMin = TransformedCenter - TransformedExt;
+			const FVector BoxMax = TransformedCenter + TransformedExt;
+			WorldMin = WorldMin.ComponentMin(BoxMin);
+			WorldMax = WorldMax.ComponentMax(BoxMax);
+		}
+		const FVector Origin = (WorldMin + WorldMax) * 0.5;
+		const FVector Extent = (WorldMax - WorldMin) * 0.5;
+		OutWorldClusterBounds.Emplace(Origin, Extent, Extent.Size());
+		OutClusterSectionMasks.Add(Cluster.SectionMask);
+	}
+
+	return !OutWorldClusterBounds.IsEmpty();
+}
+
 void FSkeletalMeshLODRenderData::InitResources(bool bNeedsVertexColors, int32 LODIndex, USkinnedAsset* Owner)
 {
 	const FName OwnerName(USkinnedAsset::GetLODPathName(Owner, LODIndex));
+
+	BuildAndRegisterSkeletalShadowSubBoundsData(*this, Owner);
 
 	if (bStreamedDataInlined)
 	{
@@ -368,6 +781,7 @@ void FSkeletalMeshLODRenderData::InitResources(bool bNeedsVertexColors, int32 LO
 
 void FSkeletalMeshLODRenderData::ReleaseResources()
 {
+	UnregisterSkeletalShadowSubBoundsData(this);
 	DecrementMemoryStats();
 
 	MultiSizeIndexContainer.ReleaseResources();
@@ -1094,7 +1508,11 @@ void FSkeletalMeshLODRenderData::SerializeStreamedData(FArchive& Ar, USkinnedAss
 			HalfEdgeBuffer.SetResourceName(SkeletalMeshResourceNames::HalfEdgeBufferName);
 		}
 	}
-	
+
+	if (Ar.IsLoading() && !Ar.IsError())
+	{
+		BuildAndRegisterSkeletalShadowSubBoundsData(*this, Owner);
+	}
 }
 
 void FSkeletalMeshLODRenderData::SerializeAvailabilityInfo(FArchive& Ar, int32 LODIdx, const FStripDataFlags& StripFlags, bool bNeedsCPUAccess)

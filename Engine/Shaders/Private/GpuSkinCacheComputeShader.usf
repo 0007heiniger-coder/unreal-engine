@@ -192,205 +192,232 @@ float3 SkinPosition( FVertexFactoryIntermediates Intermediates )
 	return mul( Intermediates.BlendMatrix, Position );
 }
 
-[numthreads(64,1,1)]
+#if ENABLE_DYNAMIC_MESH_BOUNDS && COMPILER_SUPPORTS_WAVE_VOTE
+groupshared int SharedBoundsMinMax[6];
+#endif
+
+[numthreads(256,1,1)]
 void SkinCacheUpdateBatchCS(uint3 GroupID : SV_GroupID,
  uint3 DispatchThreadID : SV_DispatchThreadID,
  uint3 GroupThreadID : SV_GroupThreadID)
 {
-	uint VertexIndex = DispatchThreadID.x;
-	if (VertexIndex >= NumVertices)
-	{
-		return;
-	}
-
-	// Find offset for regular (position/tangent/UV) vertex buffer
-	uint InputOffset = InputStreamStart + VertexIndex;
-	uint OutputOffset = SkinCacheStart + VertexIndex;
-
-	// Find offset for skin weight buffer
-	uint WeightOffset = InputWeightStart + (VertexIndex * (InputWeightStride/4));
-
-#if GPUSKIN_MORPH_BLEND
-#if GPUSKIN_APEX_CLOTH
-	FVertexUnpacked Unpacked = UnpackedVertex(MorphBufferOffset + VertexIndex, VertexIndex, ClothBufferOffset, InputOffset, WeightOffset);
-#else
-	FVertexUnpacked Unpacked = UnpackedVertex(MorphBufferOffset + VertexIndex, VertexIndex, 0, InputOffset, WeightOffset);
-#endif
-#else
-#if GPUSKIN_APEX_CLOTH
-	FVertexUnpacked Unpacked = UnpackedVertex(VertexIndex, VertexIndex, ClothBufferOffset, InputOffset, WeightOffset);
-#else
-	FVertexUnpacked Unpacked = UnpackedVertex(VertexIndex, VertexIndex, 0, InputOffset, WeightOffset);
-#endif
-#endif
-
-	// Perform the skinning
-	FVertexFactoryIntermediates	Intermediates = (FVertexFactoryIntermediates)0;
-	
-#if 0
-	// Test no blend mtx
-	Intermediates.BlendMatrix[0] = float4(1,0,0,0);
-	Intermediates.BlendMatrix[1] = float4(0,1,0,0);
-	Intermediates.BlendMatrix[2] = float4(0,0,1,0);
-#elif GPUSKIN_UNLIMITED_BONE_INFLUENCE
-	Intermediates.BlendMatrix = ComputeBoneMatrixWithUnlimitedInfluences(BoneMatrices, InputWeightStream, InputWeightIndexSize, InputWeightLookupStream[InputOffset]);
-#else
-	Intermediates.BlendMatrix = ComputeBoneMatrixWithLimitedInfluences(BoneMatrices, Unpacked.IndexAndWeights);
-#endif
-
-	Intermediates.UnpackedPosition.x = PositionInputBuffer[InputOffset * 3 + 0];
-	Intermediates.UnpackedPosition.y = PositionInputBuffer[InputOffset * 3 + 1];
-	Intermediates.UnpackedPosition.z = PositionInputBuffer[InputOffset * 3 + 2];
-
-	half3 LocalTangentX = Unpacked.TangentX.xyz;
-	half3 LocalTangentZ = Unpacked.TangentZ.xyz;
-
-#if GPUSKIN_MORPH_BLEND
-	{
-		Intermediates.UnpackedPosition += Unpacked.DeltaPosition;
-
-		// calc new normal by offseting it with the delta
-		LocalTangentZ = normalize( LocalTangentZ + Unpacked.DeltaTangentZ);
-		// derive the new tangent by orthonormalizing the new normal against
-		// the base tangent vector (assuming these are normalized)
-		LocalTangentX = normalize( LocalTangentX - (dot(LocalTangentX, LocalTangentZ) * LocalTangentZ) );
-	}
-#else
-#if GPUSKIN_APEX_CLOTH
-
-    float3 ClothTangentX = float3(0,0,0);
-    float3 ClothTangentZ = float3(0,0,0);
-
-    Intermediates.SimulatedPosition = float3(0,0,0);
-    float3 NormalPosition = float3(0,0,0);
-    float3 TangentPosition = float3(0,0,0);
-    int NumInfluences = 0;
-	float SumWeights = 0.0;
-	float ClothWeight = 0.0;
-
-	const float3 WorldScaleAbs = abs(WorldScale);  // World scale can't be used mirrored to calculate the clothing positions and tangents since the cloth normals are then reversed
-
-	UNROLL_N(NUM_INFLUENCES_PER_VERTEX)
-    for (int i = 0; i < ClothNumInfluencesPerVertex; ++i )
-    {
-        const FVertexTriangleInfluence Influence = Unpacked.Influences[i];
-
-	    if( Influence.SourceMeshVertIndices.w < 0xFFFF )
-	    { 
-            ++NumInfluences;
-
-		    float3 A = float3(ClothPositionsAndNormalsBuffer[Influence.SourceMeshVertIndices.x * 3], ClothPositionsAndNormalsBuffer[Influence.SourceMeshVertIndices.x * 3 + 1].x);
-		    float3 B = float3(ClothPositionsAndNormalsBuffer[Influence.SourceMeshVertIndices.y * 3], ClothPositionsAndNormalsBuffer[Influence.SourceMeshVertIndices.y * 3 + 1].x);
-		    float3 C = float3(ClothPositionsAndNormalsBuffer[Influence.SourceMeshVertIndices.z * 3], ClothPositionsAndNormalsBuffer[Influence.SourceMeshVertIndices.z * 3 + 1].x);
-
-		    float3 NA = float3(ClothPositionsAndNormalsBuffer[Influence.SourceMeshVertIndices.x * 3 + 1].y, ClothPositionsAndNormalsBuffer[Influence.SourceMeshVertIndices.x * 3 + 2]);
-		    float3 NB = float3(ClothPositionsAndNormalsBuffer[Influence.SourceMeshVertIndices.y * 3 + 1].y, ClothPositionsAndNormalsBuffer[Influence.SourceMeshVertIndices.y * 3 + 2]);
-		    float3 NC = float3(ClothPositionsAndNormalsBuffer[Influence.SourceMeshVertIndices.z * 3 + 1].y, ClothPositionsAndNormalsBuffer[Influence.SourceMeshVertIndices.z * 3 + 2]);
-
-	    	ClothWeight += ClothBlendWeight * (1.0f - (Influence.SourceMeshVertIndices.w / 65535.0f));
-
-			float Weight = 1.0f;
-			if ( ClothNumInfluencesPerVertex > 1 )
-			{
-				// Weight is packed in the last coordinate
-				Weight = Influence.Weight;
-				SumWeights += Weight;
-			}
-			else
-			{
-				// Single influence, weight is 1.0
-	            Weight = 1.0f;
-                SumWeights = 1.0f;	   
-			}
-
-			NormalPosition += Weight * (Influence.NormalBaryCoordsAndDist.x * (A + NA * Influence.NormalBaryCoordsAndDist.w * WorldScaleAbs.x)
-								      + Influence.NormalBaryCoordsAndDist.y * (B + NB * Influence.NormalBaryCoordsAndDist.w * WorldScaleAbs.y)
-								      + Influence.NormalBaryCoordsAndDist.z * (C + NC * Influence.NormalBaryCoordsAndDist.w * WorldScaleAbs.z));
-
-		    TangentPosition += Weight * (Influence.TangentBaryCoordsAndDist.x * (A + NA * Influence.TangentBaryCoordsAndDist.w * WorldScaleAbs.x)
-								       + Influence.TangentBaryCoordsAndDist.y * (B + NB * Influence.TangentBaryCoordsAndDist.w * WorldScaleAbs.y)
-								       + Influence.TangentBaryCoordsAndDist.z * (C + NC * Influence.TangentBaryCoordsAndDist.w * WorldScaleAbs.z));
-
-			float3 TriangleBary = float3(Influence.PositionBaryCoordsAndDist.x,
-                                         Influence.PositionBaryCoordsAndDist.y,
-										 1.0f - Influence.PositionBaryCoordsAndDist.x - Influence.PositionBaryCoordsAndDist.y);
-
-            float3 SimPosition = TriangleBary.x*(A+NA*Influence.PositionBaryCoordsAndDist.w * WorldScaleAbs.x)
-					           + TriangleBary.y*(B+NB*Influence.PositionBaryCoordsAndDist.w * WorldScaleAbs.y)
-					           + TriangleBary.z*(C+NC*Influence.PositionBaryCoordsAndDist.w * WorldScaleAbs.z);
-
-	        Intermediates.SimulatedPosition += Weight * SimPosition;
-	    }
-    }
-
-    if ( NumInfluences > 0 && SumWeights > 1e-4f )
-    {
-		float InvWeight = 1.0f / SumWeights; 
-        Intermediates.SimulatedPosition *= InvWeight;
-        TangentPosition *= InvWeight;
-        NormalPosition *= InvWeight;
-
-        ClothTangentX = normalize(TangentPosition - Intermediates.SimulatedPosition);
-        ClothTangentZ = normalize(NormalPosition - Intermediates.SimulatedPosition);
-
-	    // Simulated cloth data are in cloth space so need to change into local space
-	    ClothTangentX = mul(ClothTangentX, (half3x3)ClothToLocal);
-	    ClothTangentZ = mul(ClothTangentZ, (half3x3)ClothToLocal);
-    }
-	else
-	{
-		Intermediates.SimulatedPosition = float3(0, 0, 0);
-	}
-	
-	if (ClothNumInfluencesPerVertex > 1)
-	{
-		ClothWeight /= ClothNumInfluencesPerVertex;
-	}
-#endif // GPUSKIN_APEX_CLOTH
-#endif // GPUSKIN_MORPH_BLEND
-
-	float3 SPos = SkinPosition(Intermediates);
-
-#if GPUSKIN_APEX_CLOTH
-	// Transform simulated position from cloth space into local space and blend with skinned position
-    float4 TransformedSimulatedPos = mul(float4(Intermediates.SimulatedPosition.xyz, 1), ClothToLocal);
-    SPos = lerp(SPos.xyz, TransformedSimulatedPos.xyz, ClothWeight);
-#endif
-
-	half3 TangentX = normalize(mul((half3x3)Intermediates.BlendMatrix, LocalTangentX));
-	half3 TangentZ = normalize(mul((half3x3)Intermediates.BlendMatrix, LocalTangentZ));
-	
-#if GPUSKIN_APEX_CLOTH
-    TangentX = ClothTangentX * ClothWeight + TangentX * (1.0f - ClothWeight);
-    TangentZ = ClothTangentZ * ClothWeight + TangentZ * (1.0f - ClothWeight);
-#endif
-
-	PositionBufferUAV[OutputOffset * 3 + 0] = SPos.x;
-	PositionBufferUAV[OutputOffset * 3 + 1] = SPos.y;
-	PositionBufferUAV[OutputOffset * 3 + 2] = SPos.z;
-
-	// If wave vote is not supported this just hits atomic operations directly, which is slow.
 #if ENABLE_DYNAMIC_MESH_BOUNDS && COMPILER_SUPPORTS_WAVE_VOTE
 	if (DynamicBoundsOffset >= 0)
 	{
-		WaveInterlockedMin(OutBoundsBufferUAV[DynamicBoundsOffset * 2].x, int(floor(SPos.x)));
-		WaveInterlockedMin(OutBoundsBufferUAV[DynamicBoundsOffset * 2].y, int(floor(SPos.y)));
-		WaveInterlockedMin(OutBoundsBufferUAV[DynamicBoundsOffset * 2].z, int(floor(SPos.z)));
-		
-		WaveInterlockedMax(OutBoundsBufferUAV[DynamicBoundsOffset * 2 + 1].x, int(ceil(SPos.x)));
-		WaveInterlockedMax(OutBoundsBufferUAV[DynamicBoundsOffset * 2 + 1].y, int(ceil(SPos.y)));
-		WaveInterlockedMax(OutBoundsBufferUAV[DynamicBoundsOffset * 2 + 1].z, int(ceil(SPos.z)));
+		if (GroupThreadID.x < 6)
+		{
+			SharedBoundsMinMax[GroupThreadID.x] = (GroupThreadID.x < 3) ? 0x7fffffff : -0x7fffffff;
+		}
+		GroupMemoryBarrierWithGroupSync();
 	}
 #endif
-	TangentBufferUAV[2 * OutputOffset + GPUSKIN_RWBUFFER_OFFSET_TANGENT_X] = TangentUnbias_SkinCache(half4(TangentX, Unpacked.TangentX.w));
-	TangentBufferUAV[2 * OutputOffset + GPUSKIN_RWBUFFER_OFFSET_TANGENT_Z] = TangentUnbias_SkinCache(half4(TangentZ, Unpacked.TangentZ.w));
+
+	uint VertexIndex = DispatchThreadID.x;
+	if (VertexIndex < NumVertices)
+	{
+		// Find offset for regular (position/tangent/UV) vertex buffer
+		uint InputOffset = InputStreamStart + VertexIndex;
+		uint OutputOffset = SkinCacheStart + VertexIndex;
+
+		// Find offset for skin weight buffer
+		uint WeightOffset = InputWeightStart + (VertexIndex * (InputWeightStride/4));
+
+#if GPUSKIN_MORPH_BLEND
+#if GPUSKIN_APEX_CLOTH
+		FVertexUnpacked Unpacked = UnpackedVertex(MorphBufferOffset + VertexIndex, VertexIndex, ClothBufferOffset, InputOffset, WeightOffset);
+#else
+		FVertexUnpacked Unpacked = UnpackedVertex(MorphBufferOffset + VertexIndex, VertexIndex, 0, InputOffset, WeightOffset);
+#endif
+#else
+#if GPUSKIN_APEX_CLOTH
+		FVertexUnpacked Unpacked = UnpackedVertex(VertexIndex, VertexIndex, ClothBufferOffset, InputOffset, WeightOffset);
+#else
+		FVertexUnpacked Unpacked = UnpackedVertex(VertexIndex, VertexIndex, 0, InputOffset, WeightOffset);
+#endif
+#endif
+
+		// Perform the skinning
+		FVertexFactoryIntermediates	Intermediates = (FVertexFactoryIntermediates)0;
+		
+#if 0
+		// Test no blend mtx
+		Intermediates.BlendMatrix[0] = float4(1,0,0,0);
+		Intermediates.BlendMatrix[1] = float4(0,1,0,0);
+		Intermediates.BlendMatrix[2] = float4(0,0,1,0);
+#elif GPUSKIN_UNLIMITED_BONE_INFLUENCE
+		Intermediates.BlendMatrix = ComputeBoneMatrixWithUnlimitedInfluences(BoneMatrices, InputWeightStream, InputWeightIndexSize, InputWeightLookupStream[InputOffset]);
+#else
+		Intermediates.BlendMatrix = ComputeBoneMatrixWithLimitedInfluences(BoneMatrices, Unpacked.IndexAndWeights);
+#endif
+
+		Intermediates.UnpackedPosition.x = PositionInputBuffer[InputOffset * 3 + 0];
+		Intermediates.UnpackedPosition.y = PositionInputBuffer[InputOffset * 3 + 1];
+		Intermediates.UnpackedPosition.z = PositionInputBuffer[InputOffset * 3 + 2];
+
+		half3 LocalTangentX = Unpacked.TangentX.xyz;
+		half3 LocalTangentZ = Unpacked.TangentZ.xyz;
+
+#if GPUSKIN_MORPH_BLEND
+		{
+			Intermediates.UnpackedPosition += Unpacked.DeltaPosition;
+
+			// calc new normal by offseting it with the delta
+			LocalTangentZ = normalize( LocalTangentZ + Unpacked.DeltaTangentZ);
+			// derive the new tangent by orthonormalizing the new normal against
+			// the base tangent vector (assuming these are normalized)
+			LocalTangentX = normalize( LocalTangentX - (dot(LocalTangentX, LocalTangentZ) * LocalTangentZ) );
+		}
+#else
+#if GPUSKIN_APEX_CLOTH
+
+		float3 ClothTangentX = float3(0,0,0);
+		float3 ClothTangentZ = float3(0,0,0);
+
+		Intermediates.SimulatedPosition = float3(0,0,0);
+		float3 NormalPosition = float3(0,0,0);
+		float3 TangentPosition = float3(0,0,0);
+		int NumInfluences = 0;
+		float SumWeights = 0.0;
+		float ClothWeight = 0.0;
+
+		const float3 WorldScaleAbs = abs(WorldScale);  // World scale can't be used mirrored to calculate the clothing positions and tangents since the cloth normals are then reversed
+
+		UNROLL_N(NUM_INFLUENCES_PER_VERTEX)
+		for (int i = 0; i < ClothNumInfluencesPerVertex; ++i )
+		{
+			const FVertexTriangleInfluence Influence = Unpacked.Influences[i];
+
+			if( Influence.SourceMeshVertIndices.w < 0xFFFF )
+			{ 
+				++NumInfluences;
+
+				float3 A = float3(ClothPositionsAndNormalsBuffer[Influence.SourceMeshVertIndices.x * 3], ClothPositionsAndNormalsBuffer[Influence.SourceMeshVertIndices.x * 3 + 1].x);
+				float3 B = float3(ClothPositionsAndNormalsBuffer[Influence.SourceMeshVertIndices.y * 3], ClothPositionsAndNormalsBuffer[Influence.SourceMeshVertIndices.y * 3 + 1].x);
+				float3 C = float3(ClothPositionsAndNormalsBuffer[Influence.SourceMeshVertIndices.z * 3], ClothPositionsAndNormalsBuffer[Influence.SourceMeshVertIndices.z * 3 + 1].x);
+
+				float3 NA = float3(ClothPositionsAndNormalsBuffer[Influence.SourceMeshVertIndices.x * 3 + 1].y, ClothPositionsAndNormalsBuffer[Influence.SourceMeshVertIndices.x * 3 + 2]);
+				float3 NB = float3(ClothPositionsAndNormalsBuffer[Influence.SourceMeshVertIndices.y * 3 + 1].y, ClothPositionsAndNormalsBuffer[Influence.SourceMeshVertIndices.y * 3 + 2]);
+				float3 NC = float3(ClothPositionsAndNormalsBuffer[Influence.SourceMeshVertIndices.z * 3 + 1].y, ClothPositionsAndNormalsBuffer[Influence.SourceMeshVertIndices.z * 3 + 2]);
+
+				ClothWeight += ClothBlendWeight * (1.0f - (Influence.SourceMeshVertIndices.w / 65535.0f));
+
+				float Weight = 1.0f;
+				if ( ClothNumInfluencesPerVertex > 1 )
+				{
+					// Weight is packed in the last coordinate
+					Weight = Influence.Weight;
+					SumWeights += Weight;
+				}
+				else
+				{
+					// Single influence, weight is 1.0
+					Weight = 1.0f;
+					SumWeights = 1.0f;	   
+				}
+
+				NormalPosition += Weight * (Influence.NormalBaryCoordsAndDist.x * (A + NA * Influence.NormalBaryCoordsAndDist.w * WorldScaleAbs.x)
+										  + Influence.NormalBaryCoordsAndDist.y * (B + NB * Influence.NormalBaryCoordsAndDist.w * WorldScaleAbs.y)
+										  + Influence.NormalBaryCoordsAndDist.z * (C + NC * Influence.NormalBaryCoordsAndDist.w * WorldScaleAbs.z));
+
+				TangentPosition += Weight * (Influence.TangentBaryCoordsAndDist.x * (A + NA * Influence.TangentBaryCoordsAndDist.w * WorldScaleAbs.x)
+										   + Influence.TangentBaryCoordsAndDist.y * (B + NB * Influence.TangentBaryCoordsAndDist.w * WorldScaleAbs.y)
+										   + Influence.TangentBaryCoordsAndDist.z * (C + NC * Influence.TangentBaryCoordsAndDist.w * WorldScaleAbs.z));
+
+				float3 TriangleBary = float3(Influence.PositionBaryCoordsAndDist.x,
+											 Influence.PositionBaryCoordsAndDist.y,
+											 1.0f - Influence.PositionBaryCoordsAndDist.x - Influence.PositionBaryCoordsAndDist.y);
+
+				float3 SimPosition = TriangleBary.x*(A+NA*Influence.PositionBaryCoordsAndDist.w * WorldScaleAbs.x)
+								   + TriangleBary.y*(B+NB*Influence.PositionBaryCoordsAndDist.w * WorldScaleAbs.y)
+								   + TriangleBary.z*(C+NC*Influence.PositionBaryCoordsAndDist.w * WorldScaleAbs.z);
+
+				Intermediates.SimulatedPosition += Weight * SimPosition;
+			}
+		}
+
+		if ( NumInfluences > 0 && SumWeights > 1e-4f )
+		{
+			float InvWeight = 1.0f / SumWeights; 
+			Intermediates.SimulatedPosition *= InvWeight;
+			TangentPosition *= InvWeight;
+			NormalPosition *= InvWeight;
+
+			ClothTangentX = normalize(TangentPosition - Intermediates.SimulatedPosition);
+			ClothTangentZ = normalize(NormalPosition - Intermediates.SimulatedPosition);
+
+			// Simulated cloth data are in cloth space so need to change into local space
+			ClothTangentX = mul(ClothTangentX, (half3x3)ClothToLocal);
+			ClothTangentZ = mul(ClothTangentZ, (half3x3)ClothToLocal);
+		}
+		else
+		{
+			Intermediates.SimulatedPosition = float3(0, 0, 0);
+		}
+		
+		if (ClothNumInfluencesPerVertex > 1)
+		{
+			ClothWeight /= ClothNumInfluencesPerVertex;
+		}
+#endif // GPUSKIN_APEX_CLOTH
+#endif // GPUSKIN_MORPH_BLEND
+
+		float3 SPos = SkinPosition(Intermediates);
+
+#if GPUSKIN_APEX_CLOTH
+		// Transform simulated position from cloth space into local space and blend with skinned position
+		float4 TransformedSimulatedPos = mul(float4(Intermediates.SimulatedPosition.xyz, 1), ClothToLocal);
+		SPos = lerp(SPos.xyz, TransformedSimulatedPos.xyz, ClothWeight);
+#endif
+
+		half3 TangentX = normalize(mul((half3x3)Intermediates.BlendMatrix, LocalTangentX));
+		half3 TangentZ = normalize(mul((half3x3)Intermediates.BlendMatrix, LocalTangentZ));
+		
+#if GPUSKIN_APEX_CLOTH
+		TangentX = ClothTangentX * ClothWeight + TangentX * (1.0f - ClothWeight);
+		TangentZ = ClothTangentZ * ClothWeight + TangentZ * (1.0f - ClothWeight);
+#endif
+
+		PositionBufferUAV[OutputOffset * 3 + 0] = SPos.x;
+		PositionBufferUAV[OutputOffset * 3 + 1] = SPos.y;
+		PositionBufferUAV[OutputOffset * 3 + 2] = SPos.z;
+
+		// Aggregate bounds per wave into fast on-chip groupshared memory, then commit once per 256-thread group
+		// (8x fewer contended global device-memory atomics to OutBoundsBufferUAV).
+#if ENABLE_DYNAMIC_MESH_BOUNDS && COMPILER_SUPPORTS_WAVE_VOTE
+		if (DynamicBoundsOffset >= 0)
+		{
+			WaveInterlockedMin(SharedBoundsMinMax[0], int(floor(SPos.x)));
+			WaveInterlockedMin(SharedBoundsMinMax[1], int(floor(SPos.y)));
+			WaveInterlockedMin(SharedBoundsMinMax[2], int(floor(SPos.z)));
+			
+			WaveInterlockedMax(SharedBoundsMinMax[3], int(ceil(SPos.x)));
+			WaveInterlockedMax(SharedBoundsMinMax[4], int(ceil(SPos.y)));
+			WaveInterlockedMax(SharedBoundsMinMax[5], int(ceil(SPos.z)));
+		}
+#endif
+		TangentBufferUAV[2 * OutputOffset + GPUSKIN_RWBUFFER_OFFSET_TANGENT_X] = TangentUnbias_SkinCache(half4(TangentX, Unpacked.TangentX.w));
+		TangentBufferUAV[2 * OutputOffset + GPUSKIN_RWBUFFER_OFFSET_TANGENT_Z] = TangentUnbias_SkinCache(half4(TangentZ, Unpacked.TangentZ.w));
 
 #if GPUSKIN_DEBUG_PASSTHROUGH
-	// Passthrough debug code
-	PositionBufferUAV[OutputOffset * 3 + 0] = PositionInputBuffer[InputOffset * 3 + 0];
-	PositionBufferUAV[OutputOffset * 3 + 1] = PositionInputBuffer[InputOffset * 3 + 1];
-	PositionBufferUAV[OutputOffset * 3 + 2] = PositionInputBuffer[InputOffset * 3 + 2];
-	TangentBufferUAV[2 * OutputOffset + GPUSKIN_RWBUFFER_OFFSET_TANGENT_X] = TangentInputBuffer[2 * InputOffset + GPUSKIN_VB_OFFSET_TANGENT_X];
-	TangentBufferUAV[2 * OutputOffset + GPUSKIN_RWBUFFER_OFFSET_TANGENT_Z] = TangentInputBuffer[2 * InputOffset + GPUSKIN_VB_OFFSET_TANGENT_Z];
+		// Passthrough debug code
+		PositionBufferUAV[OutputOffset * 3 + 0] = PositionInputBuffer[InputOffset * 3 + 0];
+		PositionBufferUAV[OutputOffset * 3 + 1] = PositionInputBuffer[InputOffset * 3 + 1];
+		PositionBufferUAV[OutputOffset * 3 + 2] = PositionInputBuffer[InputOffset * 3 + 2];
+		TangentBufferUAV[2 * OutputOffset + GPUSKIN_RWBUFFER_OFFSET_TANGENT_X] = TangentInputBuffer[2 * InputOffset + GPUSKIN_VB_OFFSET_TANGENT_X];
+		TangentBufferUAV[2 * OutputOffset + GPUSKIN_RWBUFFER_OFFSET_TANGENT_Z] = TangentInputBuffer[2 * InputOffset + GPUSKIN_VB_OFFSET_TANGENT_Z];
+#endif
+	}
+
+#if ENABLE_DYNAMIC_MESH_BOUNDS && COMPILER_SUPPORTS_WAVE_VOTE
+	if (DynamicBoundsOffset >= 0)
+	{
+		GroupMemoryBarrierWithGroupSync();
+		if (GroupThreadID.x == 0) { InterlockedMin(OutBoundsBufferUAV[DynamicBoundsOffset * 2].x, SharedBoundsMinMax[0]); }
+		else if (GroupThreadID.x == 1) { InterlockedMin(OutBoundsBufferUAV[DynamicBoundsOffset * 2].y, SharedBoundsMinMax[1]); }
+		else if (GroupThreadID.x == 2) { InterlockedMin(OutBoundsBufferUAV[DynamicBoundsOffset * 2].z, SharedBoundsMinMax[2]); }
+		else if (GroupThreadID.x == 3) { InterlockedMax(OutBoundsBufferUAV[DynamicBoundsOffset * 2 + 1].x, SharedBoundsMinMax[3]); }
+		else if (GroupThreadID.x == 4) { InterlockedMax(OutBoundsBufferUAV[DynamicBoundsOffset * 2 + 1].y, SharedBoundsMinMax[4]); }
+		else if (GroupThreadID.x == 5) { InterlockedMax(OutBoundsBufferUAV[DynamicBoundsOffset * 2 + 1].z, SharedBoundsMinMax[5]); }
+	}
 #endif
 }

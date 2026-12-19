@@ -1993,6 +1993,24 @@ const FProcessorGroupDesc& FGenericPlatformMisc::GetProcessorGroupDesc()
 
 int32 FGenericPlatformMisc::NumberOfWorkerThreadsToSpawn()
 {
+#if PLATFORM_MAC
+	// Match Windows worker scaling on desktop macOS so -game / packaged builds utilize
+	// Apple Silicon multi-core CPUs instead of hitting the generic 4-thread fallback cap.
+	int32 OverrideWorkers = 0;
+	if (FParse::Value(FCommandLine::Get(), TEXT("AppleGameWorkers="), OverrideWorkers) && OverrideWorkers > 0)
+	{
+		return FMath::Max(OverrideWorkers, 2);
+	}
+
+	static int32 MaxServerWorkerThreads = 4;
+	const int32 NumberOfCores = FPlatformMisc::NumberOfCores();
+	const int32 NumberOfCoresIncludingHyperthreads = FPlatformMisc::NumberOfCoresIncludingHyperthreads();
+	const int32 NumberOfThreads = (NumberOfCoresIncludingHyperthreads > NumberOfCores)
+		? (NumberOfCoresIncludingHyperthreads - 2)
+		: (NumberOfCores - 1);
+	const int32 MaxWorkerThreadsWanted = IsRunningDedicatedServer() ? MaxServerWorkerThreads : INT32_MAX;
+	return FMath::Max(FMath::Min(NumberOfThreads, MaxWorkerThreadsWanted), 2);
+#else
 	static int32 MaxGameThreads = 4;
 
 	int32 MaxThreads = INT32_MAX;
@@ -2001,6 +2019,7 @@ int32 FGenericPlatformMisc::NumberOfWorkerThreadsToSpawn()
 	int32 MaxWorkerThreadsWanted = (IsRunningGame() || IsRunningDedicatedServer() || IsRunningClientOnly()) ? MaxGameThreads : MaxThreads;
 	// need to spawn at least two worker thread (see FTaskGraphImplementation)
 	return FMath::Max(FMath::Min(NumberOfCores - 1, MaxWorkerThreadsWanted), 2);
+#endif
 }
 
 int32 FGenericPlatformMisc::NumberOfIOWorkerThreadsToSpawn()

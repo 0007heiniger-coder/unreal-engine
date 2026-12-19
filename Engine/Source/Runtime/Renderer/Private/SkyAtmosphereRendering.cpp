@@ -629,12 +629,61 @@ FSkyAtmosphereRenderSceneInfo::FSkyAtmosphereRenderSceneInfo(FSkyAtmosphereScene
 	AtmosphereUniformBuffer = TUniformBufferRef<FAtmosphereUniformShaderParameters>::CreateUniformBufferImmediate(AtmosphereUniformShaderParameters, UniformBuffer_MultiFrame);
 }
 
+static TAutoConsoleVariable<int32> CVarSkyAtmosphereDistantSkyLightLUTCache(
+	TEXT("r.SkyAtmosphere.DistantSkyLightLUT.Cache"), 1,
+	TEXT("Skip redundant DistantSkyLightLut compute dispatches when atmosphere, LUTs, and directional atmosphere light inputs are unchanged."),
+	ECVF_RenderThreadSafe);
+
+struct FDistantSkyLightLutCacheEntry
+{
+	const FRDGPooledBuffer* DstBuffer = nullptr;
+	const IPooledRenderTarget* TransmittanceTex = nullptr;
+	const IPooledRenderTarget* MultiScatterTex = nullptr;
+	const FRHIUniformBuffer* AtmosphereUB = nullptr;
+	uint32 LUTsVersion = 0;
+	bool bCookedLUTs = false;
+	bool bSecondLight = false;
+	FVector3f LightDir0 = FVector3f::ZeroVector;
+	FLinearColor LightLum0 = FLinearColor::Black;
+	FVector3f LightDir1 = FVector3f::ZeroVector;
+	FLinearColor LightLum1 = FLinearColor::Black;
+	FVector3f SkyLuminanceFactor = FVector3f::ZeroVector;
+	FVector3f SkyAndAerialPerspectiveLuminanceFactor = FVector3f::ZeroVector;
+	float SampleAltitude = 0.0f;
+
+	bool operator==(const FDistantSkyLightLutCacheEntry& Other) const
+	{
+		return DstBuffer == Other.DstBuffer
+			&& TransmittanceTex == Other.TransmittanceTex
+			&& MultiScatterTex == Other.MultiScatterTex
+			&& AtmosphereUB == Other.AtmosphereUB
+			&& LUTsVersion == Other.LUTsVersion
+			&& bCookedLUTs == Other.bCookedLUTs
+			&& bSecondLight == Other.bSecondLight
+			&& LightDir0 == Other.LightDir0
+			&& LightLum0 == Other.LightLum0
+			&& LightDir1 == Other.LightDir1
+			&& LightLum1 == Other.LightLum1
+			&& SkyLuminanceFactor == Other.SkyLuminanceFactor
+			&& SkyAndAerialPerspectiveLuminanceFactor == Other.SkyAndAerialPerspectiveLuminanceFactor
+			&& SampleAltitude == Other.SampleAltitude;
+	}
+};
+
+static TMap<const FSkyAtmosphereRenderSceneInfo*, FDistantSkyLightLutCacheEntry> GDistantSkyLightLutCache;
+
 FSkyAtmosphereRenderSceneInfo::~FSkyAtmosphereRenderSceneInfo()
 {
+	GDistantSkyLightLutCache.Remove(this);
 }
 
 void FSkyAtmosphereRenderSceneInfo::CreateDistantSkyLightLutBufferAndSRV(FRDGBuilder& GraphBuilder)
 {
+	if (DistantSkyLightLutBuffer.IsValid() && DistantSkyLightLutBufferSRV != nullptr)
+	{
+		return;
+	}
+
 	// Read through the View.DistantSkyLightLutBufferSRV uniform block: a UBO where supported, a typed buffer SRV otherwise.
 	FRDGBufferDesc DistantSkyLightLutBufferDesc = FRDGBufferDesc::CreateBufferDesc(sizeof(FVector4f), 1);
 	DistantSkyLightLutBufferDesc.Usage |= EBufferUsageFlags::UniformBuffer;
@@ -1603,53 +1652,88 @@ void FSceneRenderer::RenderSkyAtmosphereLookUpTables(FRDGBuilder& GraphBuilder, 
 	// Distant Sky Light LUT
 	if(CVarSkyAtmosphereDistantSkyLightLUT.GetValueOnRenderThread() > 0)
 	{
-		RDG_EVENT_SCOPE(GraphBuilder, "SkyAtmosphere::DistantSkyLightLut");
-		FRDGBufferRef DistantSkyLightLutBuffer = GraphBuilder.RegisterExternalBuffer(SkyInfo.GetDistantSkyLightLutBuffer());
-		FRDGBufferUAVRef DistantSkyLightLutBufferUAV = GraphBuilder.CreateUAV(FRDGBufferUAVDesc(DistantSkyLightLutBuffer, PF_A32B32G32R32F));
-
-		FRenderDistantSkyLightLutCS::FPermutationDomain PermutationVector;
-		PermutationVector.Set<FSecondAtmosphereLight>(bSecondAtmosphereLightEnabled);
-		TShaderMapRef<FRenderDistantSkyLightLutCS> ComputeShader(GlobalShaderMap, PermutationVector);
-
-		FRenderDistantSkyLightLutCS::FParameters * PassParameters = GraphBuilder.AllocParameters<FRenderDistantSkyLightLutCS::FParameters>();
-		PassParameters->Atmosphere = Scene->GetSkyAtmosphereSceneInfo()->GetAtmosphereUniformBuffer();
-		PassParameters->SkyAtmosphere = SkyInfo.GetInternalCommonParametersUniformBuffer();
-		PassParameters->TransmittanceLutTextureSampler = SamplerLinearClamp;
-		PassParameters->MultiScatteredLuminanceLutTextureSampler = SamplerLinearClamp;
-		PassParameters->TransmittanceLutTexture = TransmittanceLut;
-		PassParameters->MultiScatteredLuminanceLutTexture = MultiScatteredLuminanceLut;
-		PassParameters->UniformSphereSamplesBuffer = GUniformSphereSamplesBuffer.UniformSphereSamplesBuffer.SRV;
-		PassParameters->DistantSkyLightLutBufferUAV = DistantSkyLightLutBufferUAV;
-
 		FLightSceneInfo* Light0 = Scene->AtmosphereLights[0];
 		FLightSceneInfo* Light1 = Scene->AtmosphereLights[1];
-		if (Light0)
-		{
-			PassParameters->AtmosphereLightDirection0 = FVector3f(SkyAtmosphereSceneProxy.GetAtmosphereLightDirection(0, -Light0->Proxy->GetDirection()));
-			PassParameters->AtmosphereLightIlluminanceOuterSpace0 = Light0->Proxy->GetOuterSpaceIlluminance();
-		}
-		else
-		{
-			PassParameters->AtmosphereLightDirection0 = FVector4f(0.0f, 0.0f, 1.0f, 1.0f);
-			PassParameters->AtmosphereLightIlluminanceOuterSpace0 = FLinearColor::Black;
-		}
-		if (Light1)
-		{
-			PassParameters->AtmosphereLightDirection1 = FVector3f(SkyAtmosphereSceneProxy.GetAtmosphereLightDirection(1, -Light1->Proxy->GetDirection()));
-			PassParameters->AtmosphereLightIlluminanceOuterSpace1 = Light1->Proxy->GetOuterSpaceIlluminance();
-		}
-		else
-		{
-			PassParameters->AtmosphereLightDirection1 = FVector4f(0.0f, 0.0f, 1.0f, 1.0f);
-			PassParameters->AtmosphereLightIlluminanceOuterSpace1 = FLinearColor::Black;
-		}
-		PassParameters->DistantSkyLightSampleAltitude = CVarSkyAtmosphereDistantSkyLightLUTAltitude.GetValueOnAnyThread();
+		const FVector3f LightDir0 = Light0 ? FVector3f(SkyAtmosphereSceneProxy.GetAtmosphereLightDirection(0, -Light0->Proxy->GetDirection())) : FVector3f(0.0f, 0.0f, 1.0f);
+		const FLinearColor LightLum0 = Light0 ? Light0->Proxy->GetOuterSpaceIlluminance() : FLinearColor::Black;
+		const FVector3f LightDir1 = Light1 ? FVector3f(SkyAtmosphereSceneProxy.GetAtmosphereLightDirection(1, -Light1->Proxy->GetDirection())) : FVector3f(0.0f, 0.0f, 1.0f);
+		const FLinearColor LightLum1 = Light1 ? Light1->Proxy->GetOuterSpaceIlluminance() : FLinearColor::Black;
+		const float SampleAltitude = CVarSkyAtmosphereDistantSkyLightLUTAltitude.GetValueOnAnyThread();
 
-		FIntVector TextureSize = FIntVector(1, 1, 1);
-		const FIntVector NumGroups = FIntVector::DivideAndRoundUp(TextureSize, FRenderDistantSkyLightLutCS::GroupSize);
-		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("DistantSkyLightLut"), PassFlag, ComputeShader, PassParameters, NumGroups);
+		FDistantSkyLightLutCacheEntry CurrentKey;
+		CurrentKey.DstBuffer = SkyInfo.GetDistantSkyLightLutBuffer().GetReference();
+		CurrentKey.TransmittanceTex = SkyInfo.GetTransmittanceLutTexture().GetReference();
+		CurrentKey.MultiScatterTex = SkyInfo.GetMultiScatteredLuminanceLutTexture().GetReference();
+		CurrentKey.AtmosphereUB = SkyInfo.GetAtmosphereUniformBuffer().GetReference();
+		CurrentKey.LUTsVersion = IncomingTransmittanceAndMultiScatteringLUTsVersion;
+		CurrentKey.bCookedLUTs = bCookedLUTs;
+		CurrentKey.bSecondLight = bSecondAtmosphereLightEnabled;
+		CurrentKey.LightDir0 = LightDir0;
+		CurrentKey.LightLum0 = LightLum0;
+		CurrentKey.LightDir1 = LightDir1;
+		CurrentKey.LightLum1 = LightLum1;
+		CurrentKey.SkyLuminanceFactor = InternalCommonParameters.SkyLuminanceFactor;
+		CurrentKey.SkyAndAerialPerspectiveLuminanceFactor = InternalCommonParameters.SkyAndAerialPerspectiveLuminanceFactor;
+		CurrentKey.SampleAltitude = SampleAltitude;
 
-		PendingRDGResources.DistantSkyLightLutBuffer = DistantSkyLightLutBuffer;
+		const FDistantSkyLightLutCacheEntry* PrevKey = GDistantSkyLightLutCache.Find(&SkyInfo);
+		const bool bCanReuseDistantSkyLightLut =
+			CVarSkyAtmosphereDistantSkyLightLUTCache.GetValueOnRenderThread() != 0
+			&& CVarSkyAtmosphereStateVersioning.GetValueOnAnyThread()
+			&& !bEvaluateTransmittanceAndMultiScatteringLUTs
+			&& CurrentKey.DstBuffer != nullptr
+			&& PrevKey != nullptr
+			&& (*PrevKey == CurrentKey);
+
+		if (!bCanReuseDistantSkyLightLut)
+		{
+			RDG_EVENT_SCOPE(GraphBuilder, "SkyAtmosphere::DistantSkyLightLut");
+			FRDGBufferRef DistantSkyLightLutBuffer = GraphBuilder.RegisterExternalBuffer(SkyInfo.GetDistantSkyLightLutBuffer());
+			FRDGBufferUAVRef DistantSkyLightLutBufferUAV = GraphBuilder.CreateUAV(FRDGBufferUAVDesc(DistantSkyLightLutBuffer, PF_A32B32G32R32F));
+
+			FRenderDistantSkyLightLutCS::FPermutationDomain PermutationVector;
+			PermutationVector.Set<FSecondAtmosphereLight>(bSecondAtmosphereLightEnabled);
+			TShaderMapRef<FRenderDistantSkyLightLutCS> ComputeShader(GlobalShaderMap, PermutationVector);
+
+			FRenderDistantSkyLightLutCS::FParameters * PassParameters = GraphBuilder.AllocParameters<FRenderDistantSkyLightLutCS::FParameters>();
+			PassParameters->Atmosphere = Scene->GetSkyAtmosphereSceneInfo()->GetAtmosphereUniformBuffer();
+			PassParameters->SkyAtmosphere = SkyInfo.GetInternalCommonParametersUniformBuffer();
+			PassParameters->TransmittanceLutTextureSampler = SamplerLinearClamp;
+			PassParameters->MultiScatteredLuminanceLutTextureSampler = SamplerLinearClamp;
+			PassParameters->TransmittanceLutTexture = TransmittanceLut;
+			PassParameters->MultiScatteredLuminanceLutTexture = MultiScatteredLuminanceLut;
+			PassParameters->UniformSphereSamplesBuffer = GUniformSphereSamplesBuffer.UniformSphereSamplesBuffer.SRV;
+			PassParameters->DistantSkyLightLutBufferUAV = DistantSkyLightLutBufferUAV;
+
+			if (Light0)
+			{
+				PassParameters->AtmosphereLightDirection0 = LightDir0;
+				PassParameters->AtmosphereLightIlluminanceOuterSpace0 = LightLum0;
+			}
+			else
+			{
+				PassParameters->AtmosphereLightDirection0 = FVector4f(0.0f, 0.0f, 1.0f, 1.0f);
+				PassParameters->AtmosphereLightIlluminanceOuterSpace0 = FLinearColor::Black;
+			}
+			if (Light1)
+			{
+				PassParameters->AtmosphereLightDirection1 = LightDir1;
+				PassParameters->AtmosphereLightIlluminanceOuterSpace1 = LightLum1;
+			}
+			else
+			{
+				PassParameters->AtmosphereLightDirection1 = FVector4f(0.0f, 0.0f, 1.0f, 1.0f);
+				PassParameters->AtmosphereLightIlluminanceOuterSpace1 = FLinearColor::Black;
+			}
+			PassParameters->DistantSkyLightSampleAltitude = SampleAltitude;
+
+			FIntVector TextureSize = FIntVector(1, 1, 1);
+			const FIntVector NumGroups = FIntVector::DivideAndRoundUp(TextureSize, FRenderDistantSkyLightLutCS::GroupSize);
+			FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("DistantSkyLightLut"), PassFlag, ComputeShader, PassParameters, NumGroups);
+
+			PendingRDGResources.DistantSkyLightLutBuffer = DistantSkyLightLutBuffer;
+			GDistantSkyLightLutCache.Add(&SkyInfo, CurrentKey);
+		}
 	}
 
 	SkyAtmosphereLightShadowData LightShadowData;

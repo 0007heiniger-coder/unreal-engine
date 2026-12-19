@@ -330,6 +330,10 @@ void FVertexFactory::GetStreams(ERHIFeatureLevel::Type InFeatureLevel, EVertexIn
 		for (int32 StreamIndex = 0; StreamIndex < PositionStream.Num(); StreamIndex++)
 		{
 			const FVertexStream& Stream = PositionStream[StreamIndex];
+			if (EnumHasAnyFlags(Stream.VertexStreamUsage, EVertexStreamUsage::Overridden))
+			{
+				continue;
+			}
 			check(Stream.VertexBuffer->IsInitialized());
 			OutVertexStreams.Add(FVertexInputStream(StreamIndex, Stream.Offset, Stream.VertexBuffer->VertexBufferRHI));
 		}
@@ -340,6 +344,10 @@ void FVertexFactory::GetStreams(ERHIFeatureLevel::Type InFeatureLevel, EVertexIn
 		for (int32 StreamIndex = 0; StreamIndex < PositionAndNormalStream.Num(); StreamIndex++)
 		{
 			const FVertexStream& Stream = PositionAndNormalStream[StreamIndex];
+			if (EnumHasAnyFlags(Stream.VertexStreamUsage, EVertexStreamUsage::Overridden))
+			{
+				continue;
+			}
 			check(Stream.VertexBuffer->IsInitialized());
 			OutVertexStreams.Add(FVertexInputStream(StreamIndex, Stream.Offset, Stream.VertexBuffer->VertexBufferRHI));
 		}

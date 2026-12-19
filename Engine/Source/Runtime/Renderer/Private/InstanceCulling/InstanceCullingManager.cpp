@@ -52,6 +52,74 @@ int32 FInstanceCullingManager::RegisterView(const Nanite::FPackedViewParams& Par
 	return ViewDataManager.RegisterView(Params);
 }
 
+void FInstanceCullingManager::RegisterViewStaticMinDepthGrid(int32 ViewId, TConstArrayView<float> GridSlice, uint32 GridDim, float TexelPad, float SpotMinZOverMaxZ)
+{
+	if (ViewId < 0 || GridDim == 0 || GridSlice.Num() != (int32)(GridDim * GridDim))
+	{
+		return;
+	}
+
+	UE::TUniqueLock Lock(StaticMinDepthMutex);
+	if (ViewStaticMinDepthMeta.Num() <= ViewId)
+	{
+		const int32 OldNum = ViewStaticMinDepthMeta.Num();
+		ViewStaticMinDepthMeta.SetNumUninitialized(ViewId + 1);
+		for (int32 i = OldNum; i <= ViewId; ++i)
+		{
+			ViewStaticMinDepthMeta[i] = FUintVector4(0xFFFFFFFFu, 0u, 0u, 0u);
+		}
+	}
+
+	const uint32 GridOffset = (uint32)StaticMinDepthGridData.Num();
+	StaticMinDepthGridData.Append(GridSlice.GetData(), GridSlice.Num());
+
+	uint32 TexelPadBits = 0;
+	uint32 SpotRatioBits = 0;
+	FMemory::Memcpy(&TexelPadBits, &TexelPad, sizeof(uint32));
+	FMemory::Memcpy(&SpotRatioBits, &SpotMinZOverMaxZ, sizeof(uint32));
+	ViewStaticMinDepthMeta[ViewId] = FUintVector4(GridOffset, GridDim, TexelPadBits, SpotRatioBits);
+}
+
+void FInstanceCullingManager::GetStaticMinDepthBuffers(FRDGBuilder& GraphBuilder, FRDGBufferSRVRef& OutViewMetaSRV, FRDGBufferSRVRef& OutGridDataSRV, uint32& OutNumViews)
+{
+	UE::TUniqueLock Lock(StaticMinDepthMutex);
+	if (ViewStaticMinDepthMeta.IsEmpty() || StaticMinDepthGridData.IsEmpty())
+	{
+		FRDGBufferRef DummyMeta = GSystemTextures.GetDefaultStructuredBuffer(GraphBuilder, sizeof(FUintVector4), FUintVector4(0xFFFFFFFFu, 0u, 0u, 0u));
+		FRDGBufferRef DummyGrid = GSystemTextures.GetDefaultStructuredBuffer(GraphBuilder, sizeof(float), 0.0f);
+		OutViewMetaSRV = GraphBuilder.CreateSRV(DummyMeta);
+		OutGridDataSRV = GraphBuilder.CreateSRV(DummyGrid);
+		OutNumViews = 0u;
+		return;
+	}
+
+	if (!CachedStaticMinDepthMetaBuffer || CachedStaticMinDepthMetaCount != ViewStaticMinDepthMeta.Num() || CachedStaticMinDepthGridCount != StaticMinDepthGridData.Num())
+	{
+		CachedStaticMinDepthMetaBuffer = CreateStructuredBuffer(
+			GraphBuilder,
+			TEXT("InstanceCulling.ViewStaticMinDepthMeta"),
+			sizeof(FUintVector4),
+			ViewStaticMinDepthMeta.Num(),
+			ViewStaticMinDepthMeta.GetData(),
+			ViewStaticMinDepthMeta.Num() * sizeof(FUintVector4));
+
+		CachedStaticMinDepthGridBuffer = CreateStructuredBuffer(
+			GraphBuilder,
+			TEXT("InstanceCulling.StaticMinDepthGridData"),
+			sizeof(float),
+			StaticMinDepthGridData.Num(),
+			StaticMinDepthGridData.GetData(),
+			StaticMinDepthGridData.Num() * sizeof(float));
+
+		CachedStaticMinDepthMetaCount = ViewStaticMinDepthMeta.Num();
+		CachedStaticMinDepthGridCount = StaticMinDepthGridData.Num();
+	}
+
+	OutViewMetaSRV = GraphBuilder.CreateSRV(CachedStaticMinDepthMetaBuffer);
+	OutGridDataSRV = GraphBuilder.CreateSRV(CachedStaticMinDepthGridBuffer);
+	OutNumViews = (uint32)ViewStaticMinDepthMeta.Num();
+}
+
 
 int32 FInstanceCullingManager::GetBinIndex(EBatchProcessingMode Mode, const TRefCountPtr<IPooledRenderTarget>& HZB)
 {

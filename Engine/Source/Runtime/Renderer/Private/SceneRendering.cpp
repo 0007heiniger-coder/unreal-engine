@@ -67,6 +67,14 @@
 #include "GPUScene.h"
 #include "GPUSkinCache.h"
 #include "GPUSkinCacheVisualizationData.h"
+
+extern ENGINE_API bool IsGPUSkinCacheVisibilityCullingEnabled();
+extern ENGINE_API void SetGPUSkinCacheVisibilityFilter(
+	FGPUSkinCache* SkinCache,
+	TConstArrayView<FConvexVolume> ViewFrustums,
+	TConstArrayView<FConvexVolume> DirShadowVolumes,
+	TConstArrayView<FSphere> LocalShadowSpheres);
+extern ENGINE_API void ClearGPUSkinCacheVisibilityFilter(FGPUSkinCache* SkinCache);
 #include "GroomVisualizationData.h"
 #include "HairStrands/HairStrandsRendering.h"
 #include "HairStrands/HairStrandsVisibility.h"
@@ -203,6 +211,7 @@
 #include "ShaderPrintParameters.h"
 #include "ShadingEnergyConservation.h"
 #include "ShadowRendering.h"
+#include "Shadows/CSMSceneExtension.h"
 #include "Shadows/ShadowSceneRenderer.h"
 #include "ShowFlags.h"
 #include "SingleLayerWaterRendering.h"
@@ -1158,10 +1167,6 @@ void FViewInfo::Init()
 	{
 		VolumetricCloudShadowRenderTarget[LightIndex] = nullptr;
 		VolumetricCloudShadowExtractedRenderTarget[LightIndex] = nullptr;
-		if (ViewState != nullptr)
-		{
-			ViewState->VolumetricCloudShadowRenderTarget[LightIndex].Reset();
-		}
 	}
 }
 
@@ -4286,6 +4291,141 @@ IVisibilityTaskData* FSceneRenderer::OnRenderBegin(FRDGBuilder& GraphBuilder, co
 	SceneUpdateParameters.Callbacks.SkyAtmosphereOnRenderBegin = [&]
 	{
 		SkyAtmosphereOnRenderBegin(*Scene, ViewFamily.EngineShowFlags);
+
+		if (SceneUpdateInputs
+			&& Scene->GetGPUSkinCache()
+			&& IsGPUSkinCacheVisibilityCullingEnabled()
+			&& !IsRayTracingEnabled(Scene->GetShaderPlatform())
+			&& Scene->HairStrandsSceneData.RegisteredProxies.IsEmpty())
+		{
+			bool bCanCullSkinCache = true;
+			bool bAnyDynamicShadows = false;
+			TArray<FConvexVolume, TInlineAllocator<4>> ViewFrustums;
+			TArray<const FViewInfo*, TInlineAllocator<4>> ActiveViews;
+
+			for (FSceneRenderer* Renderer : SceneUpdateInputs->Renderers)
+			{
+				if (Renderer->ViewFamily.EngineShowFlags.HitProxies
+					|| Renderer->ViewFamily.EngineShowFlags.PathTracing
+					|| Renderer->ViewFamily.EngineShowFlags.StereoRendering
+					|| !Renderer->CustomRenderPassInfos.IsEmpty())
+				{
+					bCanCullSkinCache = false;
+					break;
+				}
+				bAnyDynamicShadows |= (Renderer->ViewFamily.EngineShowFlags.DynamicShadows != 0);
+				for (const FViewInfo* ActiveView : Renderer->AllViews)
+				{
+					if (!ActiveView || ActiveView->bIsSceneCaptureCube || ActiveView->ViewFrustum.Planes.IsEmpty())
+					{
+						bCanCullSkinCache = false;
+						break;
+					}
+					ViewFrustums.Add(ActiveView->ViewFrustum);
+					ActiveViews.Add(ActiveView);
+				}
+				if (!bCanCullSkinCache)
+				{
+					break;
+				}
+			}
+
+			if (bCanCullSkinCache && !ViewFrustums.IsEmpty())
+			{
+				TArray<FConvexVolume, TInlineAllocator<4>> DirShadowVolumes;
+				TArray<FSphere, TInlineAllocator<32>> LocalShadowSpheres;
+
+				if (bAnyDynamicShadows)
+				{
+					const bool bUseVSM = UseVirtualShadowMaps(Scene->GetShaderPlatform(), Scene->GetFeatureLevel());
+					const FCSMSceneExtension& CSMExt = Scene->GetExtension<FCSMSceneExtension>();
+
+					for (const FLightSceneInfoCompact& LightCompact : Scene->Lights)
+					{
+						const FLightSceneInfo* LightSceneInfo = LightCompact.LightSceneInfo;
+						if (!LightSceneInfo || !LightSceneInfo->Proxy)
+						{
+							continue;
+						}
+						const FLightSceneProxy* LightProxy = LightSceneInfo->Proxy;
+						if (LightProxy->GetColor().IsAlmostBlack() || !LightProxy->CastsDynamicShadow())
+						{
+							continue;
+						}
+
+						if (LightProxy->GetLightType() == LightType_Directional)
+						{
+							if (CSMExt.GetCapturedView(LightSceneInfo->Id) != nullptr)
+							{
+								bCanCullSkinCache = false;
+								break;
+							}
+
+							const FVector LightDir = LightProxy->GetDirection().GetSafeNormal();
+							const bool bPrecomputedValid = LightProxy->IsPrecomputedLightingValid();
+							const bool bCanUseFarPlane = !bUseVSM && !LightProxy->ShouldCreatePerObjectShadowsForDynamicObjects();
+
+							for (const FViewInfo* ActiveView : ActiveViews)
+							{
+								FConvexVolume ShadowVol;
+								for (const FPlane& Plane : ActiveView->ViewFrustum.Planes)
+								{
+									const FVector OutwardNormal(Plane.X, Plane.Y, Plane.Z);
+									if (FVector::DotProduct(OutwardNormal, LightDir) >= 0.0)
+									{
+										ShadowVol.Planes.Add(Plane);
+									}
+								}
+
+								if (bCanUseFarPlane)
+								{
+									const float MaxShadowDist = GetMaxShadowReceiverDistance(*LightSceneInfo, *ActiveView, bPrecomputedValid);
+									const FVector ViewForward = ActiveView->GetViewDirection().GetSafeNormal();
+									if (MaxShadowDist > 0.0f && FVector::DotProduct(ViewForward, LightDir) >= 0.0)
+									{
+										ShadowVol.Planes.Add(FPlane(ActiveView->ViewMatrices.GetViewOrigin() + ViewForward * MaxShadowDist, ViewForward));
+									}
+								}
+
+								if (ShadowVol.Planes.IsEmpty())
+								{
+									bCanCullSkinCache = false;
+									break;
+								}
+								ShadowVol.Init();
+								DirShadowVolumes.Add(MoveTemp(ShadowVol));
+							}
+
+							if (!bCanCullSkinCache)
+							{
+								break;
+							}
+						}
+						else
+						{
+							const FSphere LightSphere = LightProxy->GetBoundingSphere();
+							if (LightSphere.W <= 0.0f)
+							{
+								continue;
+							}
+							for (const FConvexVolume& Frustum : ViewFrustums)
+							{
+								if (Frustum.IntersectSphere(LightSphere.Center, LightSphere.W))
+								{
+									LocalShadowSpheres.Add(LightSphere);
+									break;
+								}
+							}
+						}
+					}
+				}
+
+				if (bCanCullSkinCache)
+				{
+					SetGPUSkinCacheVisibilityFilter(Scene->GetGPUSkinCache(), ViewFrustums, DirShadowVolumes, LocalShadowSpheres);
+				}
+			}
+		}
 	};
 
 	SceneUpdateParameters.Callbacks.PostStaticMeshUpdate = [&] (const UE::Tasks::FTask& StaticMeshUpdateTask)
@@ -4388,6 +4528,7 @@ IVisibilityTaskData* FSceneRenderer::OnRenderBegin(FRDGBuilder& GraphBuilder, co
 
 		SceneUpdateParameters.ViewUpdateChangeSet = Scene->ProcessViewChanges(GraphBuilder, SceneUpdateInputs->Views);
 		Scene->Update(GraphBuilder, SceneUpdateParameters);
+		ClearGPUSkinCacheVisibilityFilter(Scene->GetGPUSkinCache());
 	}
 	else
 	{

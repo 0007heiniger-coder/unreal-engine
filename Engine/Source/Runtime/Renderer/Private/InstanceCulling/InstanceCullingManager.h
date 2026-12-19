@@ -55,6 +55,12 @@ public:
 	// Register a non-primary view for culling, returns integer ID of the view.
 	int32 RegisterView(const Nanite::FPackedViewParams& Params);
 
+	// Register a cached static shadow min-depth coarse grid slice (reverse-Z perspective, or 1-forward linear depth when SpotMinZOverMaxZ > 0) for per-section GPU occlusion culling in BuildInstanceDrawCommands.
+	void RegisterViewStaticMinDepthGrid(int32 ViewId, TConstArrayView<float> GridSlice, uint32 GridDim, float TexelPad, float SpotMinZOverMaxZ = 0.0f);
+
+	// Upload or retrieve cached RDG SRVs for per-view static min-depth grids (safe to call with 0 registered views).
+	void GetStaticMinDepthBuffers(FRDGBuilder& GraphBuilder, FRDGBufferSRVRef& OutViewMetaSRV, FRDGBufferSRVRef& OutGridDataSRV, uint32& OutNumViews);
+
 	// Allocate space for views ahead of time prior to calling RegisterView.
 	void AllocateViews(int32 NumViews);
 
@@ -103,5 +109,13 @@ private:
 	FRendererViewDataManager& ViewDataManager;
 
 	TRDGUniformBufferRef<FInstanceCullingGlobalUniforms> DummyUniformBuffer;
+
+	UE::FMutex StaticMinDepthMutex;
+	TArray<FUintVector4> ViewStaticMinDepthMeta;
+	TArray<float> StaticMinDepthGridData;
+	FRDGBufferRef CachedStaticMinDepthMetaBuffer = nullptr;
+	FRDGBufferRef CachedStaticMinDepthGridBuffer = nullptr;
+	int32 CachedStaticMinDepthMetaCount = -1;
+	int32 CachedStaticMinDepthGridCount = -1;
 };
 

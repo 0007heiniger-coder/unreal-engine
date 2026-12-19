@@ -952,7 +952,13 @@ float3 VertexFactoryGetWorldNormal(FPositionAndNormalOnlyVertexFactoryInput Inpu
 	FVertexFactoryIntermediatesCommon Intermediates = LOCALVF_GET_COMMON_INTERMEDIATES(Input);
 	FDFMatrix LocalToWorld = GetInstanceData(Intermediates).LocalToWorld;
 	float3 InvScale = GetInstanceData(Intermediates).InvNonUniformScale;
+#if MANUAL_VERTEX_FETCH && SUPPORT_GPUSKIN_PASSTHROUGH
+	float3 Normal = IsGPUSkinPassThrough()
+		? LocalVF.VertexFetch_PackedTangentsBuffer[2 * (LocalVF.VertexFetch_Parameters[VF_VertexOffset] + Input.VertexId) + 1].xyz
+		: Input.Normal.xyz;
+#else
 	float3 Normal = Input.Normal.xyz;
+#endif
 
 	return RotateLocalToWorld(Normal, LocalToWorld, InvScale);
 }

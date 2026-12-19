@@ -8,6 +8,20 @@
 #include "ScenePrivate.h"
 #include "DeferredShadingRenderer.h"
 #include "RenderCore.h"
+#include "Materials/Material.h"
+#include "Materials/MaterialInstanceDynamic.h"
+#include "Materials/MaterialRenderProxy.h"
+#if WITH_EDITORONLY_DATA
+#include "Materials/MaterialExpressionClamp.h"
+#include "Materials/MaterialExpressionConstant.h"
+#include "Materials/MaterialExpressionFunctionInput.h"
+#include "Materials/MaterialExpressionFunctionOutput.h"
+#include "Materials/MaterialExpressionMaterialFunctionCall.h"
+#include "Materials/MaterialExpressionMultiply.h"
+#include "Materials/MaterialExpressionScalarParameter.h"
+#include "Materials/MaterialExpressionStaticSwitch.h"
+#include "Materials/MaterialExpressionStaticSwitchParameter.h"
+#endif
 
 DECLARE_GPU_STAT_NAMED(RenderAnisotropyPass, TEXT("Render Anisotropy Pass"));
 
@@ -18,6 +32,300 @@ static FAutoConsoleVariableRef CVarAnisotropicMaterials(
 	TEXT("Whether anisotropic BRDF is used for material with anisotropy."),
 	ECVF_Scalability | ECVF_RenderThreadSafe
 	);
+
+static TAutoConsoleVariable<int32> CVarAnisotropySkipZeroScalarMaterials(
+	TEXT("r.Anisotropy.SkipZeroScalarMaterials"),
+	1,
+	TEXT("When > 0, skips AnisotropyPass draws for non-dynamic materials whose MP_Anisotropy expression is guaranteed to evaluate to 0.0 (e.g., Interchange glTF materials with AnisotropyStrength == 0)."),
+	ECVF_RenderThreadSafe);
+
+namespace
+{
+	struct FAnisotropyZeroFactorParam
+	{
+		FName Name;
+		float DefaultValue = 0.0f;
+
+		bool operator==(const FAnisotropyZeroFactorParam& Other) const
+		{
+			return Name == Other.Name && FMath::IsNearlyEqual(DefaultValue, Other.DefaultValue, 1e-5f);
+		}
+	};
+
+	struct FAnisotropyZeroFactorInfo
+	{
+		bool bAlwaysZero = false;
+		// If ANY scalar parameter in this list evaluates to ~0 on a non-dynamic material instance, MP_Anisotropy is guaranteed 0.0.
+		TArray<FAnisotropyZeroFactorParam, TInlineAllocator<4>> ZeroFactorScalarParams;
+	};
+
+#if WITH_EDITORONLY_DATA
+	static FAnisotropyZeroFactorInfo IntersectAnisoZeroFactors(const FAnisotropyZeroFactorInfo& A, const FAnisotropyZeroFactorInfo& B)
+	{
+		if (A.bAlwaysZero)
+		{
+			return B;
+		}
+		if (B.bAlwaysZero)
+		{
+			return A;
+		}
+		FAnisotropyZeroFactorInfo Out;
+		for (const FAnisotropyZeroFactorParam& Param : A.ZeroFactorScalarParams)
+		{
+			if (B.ZeroFactorScalarParams.Contains(Param))
+			{
+				Out.ZeroFactorScalarParams.AddUnique(Param);
+			}
+		}
+		return Out;
+	}
+
+	static FAnisotropyZeroFactorInfo UnionAnisoZeroFactors(const FAnisotropyZeroFactorInfo& A, const FAnisotropyZeroFactorInfo& B)
+	{
+		FAnisotropyZeroFactorInfo Out;
+		if (A.bAlwaysZero || B.bAlwaysZero)
+		{
+			Out.bAlwaysZero = true;
+			return Out;
+		}
+		Out.ZeroFactorScalarParams = A.ZeroFactorScalarParams;
+		for (const FAnisotropyZeroFactorParam& Param : B.ZeroFactorScalarParams)
+		{
+			Out.ZeroFactorScalarParams.AddUnique(Param);
+		}
+		return Out;
+	}
+
+	static FAnisotropyZeroFactorInfo AnalyzeAnisotropyExpression(
+		const UMaterialExpression* Expr,
+		int32 OutputIndex,
+		TArray<const UMaterialExpressionMaterialFunctionCall*, TInlineAllocator<8>>& CallStack,
+		int32 Depth)
+	{
+		FAnisotropyZeroFactorInfo Result;
+		if (!Expr || Depth > 20)
+		{
+			return Result;
+		}
+
+		if (const UMaterialExpressionConstant* ConstExpr = Cast<UMaterialExpressionConstant>(Expr))
+		{
+			if (FMath::Abs(ConstExpr->R) < 0.002f)
+			{
+				Result.bAlwaysZero = true;
+			}
+			return Result;
+		}
+
+		if (const UMaterialExpressionScalarParameter* ScalarParam = Cast<UMaterialExpressionScalarParameter>(Expr))
+		{
+			if (!ScalarParam->ParameterName.IsNone())
+			{
+				Result.ZeroFactorScalarParams.AddUnique(FAnisotropyZeroFactorParam{ ScalarParam->ParameterName, ScalarParam->DefaultValue });
+			}
+			return Result;
+		}
+
+		if (const UMaterialExpressionClamp* ClampExpr = Cast<UMaterialExpressionClamp>(Expr))
+		{
+			if (!ClampExpr->Min.Expression && !ClampExpr->Max.Expression && ClampExpr->MinDefault <= 0.0f && ClampExpr->MaxDefault >= 0.0f)
+			{
+				return AnalyzeAnisotropyExpression(ClampExpr->Input.Expression, ClampExpr->Input.OutputIndex, CallStack, Depth + 1);
+			}
+			return Result;
+		}
+
+		if (const UMaterialExpressionMultiply* MulExpr = Cast<UMaterialExpressionMultiply>(Expr))
+		{
+			FAnisotropyZeroFactorInfo InfoA;
+			if (MulExpr->A.Expression)
+			{
+				InfoA = AnalyzeAnisotropyExpression(MulExpr->A.Expression, MulExpr->A.OutputIndex, CallStack, Depth + 1);
+			}
+			else if (FMath::Abs(MulExpr->ConstA) < 0.002f)
+			{
+				InfoA.bAlwaysZero = true;
+			}
+
+			FAnisotropyZeroFactorInfo InfoB;
+			if (MulExpr->B.Expression)
+			{
+				InfoB = AnalyzeAnisotropyExpression(MulExpr->B.Expression, MulExpr->B.OutputIndex, CallStack, Depth + 1);
+			}
+			else if (FMath::Abs(MulExpr->ConstB) < 0.002f)
+			{
+				InfoB.bAlwaysZero = true;
+			}
+
+			return UnionAnisoZeroFactors(InfoA, InfoB);
+		}
+
+		if (const UMaterialExpressionStaticSwitchParameter* SwitchParam = Cast<UMaterialExpressionStaticSwitchParameter>(Expr))
+		{
+			FAnisotropyZeroFactorInfo InfoA = AnalyzeAnisotropyExpression(SwitchParam->A.Expression, SwitchParam->A.OutputIndex, CallStack, Depth + 1);
+			FAnisotropyZeroFactorInfo InfoB = AnalyzeAnisotropyExpression(SwitchParam->B.Expression, SwitchParam->B.OutputIndex, CallStack, Depth + 1);
+			return IntersectAnisoZeroFactors(InfoA, InfoB);
+		}
+
+		if (const UMaterialExpressionStaticSwitch* StaticSwitch = Cast<UMaterialExpressionStaticSwitch>(Expr))
+		{
+			FAnisotropyZeroFactorInfo InfoA = AnalyzeAnisotropyExpression(StaticSwitch->A.Expression, StaticSwitch->A.OutputIndex, CallStack, Depth + 1);
+			FAnisotropyZeroFactorInfo InfoB = AnalyzeAnisotropyExpression(StaticSwitch->B.Expression, StaticSwitch->B.OutputIndex, CallStack, Depth + 1);
+			return IntersectAnisoZeroFactors(InfoA, InfoB);
+		}
+
+		if (const UMaterialExpressionFunctionInput* FuncIn = Cast<UMaterialExpressionFunctionInput>(Expr))
+		{
+			if (!CallStack.IsEmpty())
+			{
+				const UMaterialExpressionMaterialFunctionCall* EnclosingCall = CallStack.Pop();
+				const FFunctionExpressionInput* MatchedInput = nullptr;
+				for (const FFunctionExpressionInput& Input : EnclosingCall->FunctionInputs)
+				{
+					if (Input.ExpressionInputId == FuncIn->Id || Input.ExpressionInput == FuncIn)
+					{
+						MatchedInput = &Input;
+						break;
+					}
+				}
+				if (MatchedInput && MatchedInput->Input.Expression)
+				{
+					Result = AnalyzeAnisotropyExpression(MatchedInput->Input.Expression, MatchedInput->Input.OutputIndex, CallStack, Depth + 1);
+				}
+				else if (FuncIn->bUsePreviewValueAsDefault)
+				{
+					if (FuncIn->Preview.Expression)
+					{
+						Result = AnalyzeAnisotropyExpression(FuncIn->Preview.Expression, FuncIn->Preview.OutputIndex, CallStack, Depth + 1);
+					}
+					else if (FMath::Abs(FuncIn->PreviewValue.X) < 0.002f)
+					{
+						Result.bAlwaysZero = true;
+					}
+				}
+				CallStack.Push(EnclosingCall);
+			}
+			return Result;
+		}
+
+		if (const UMaterialExpressionMaterialFunctionCall* FuncCall = Cast<UMaterialExpressionMaterialFunctionCall>(Expr))
+		{
+			if (FuncCall->FunctionOutputs.IsValidIndex(OutputIndex))
+			{
+				const UMaterialExpressionFunctionOutput* FuncOut = FuncCall->FunctionOutputs[OutputIndex].ExpressionOutput;
+				if (FuncOut && FuncOut->A.Expression)
+				{
+					CallStack.Push(FuncCall);
+					Result = AnalyzeAnisotropyExpression(FuncOut->A.Expression, FuncOut->A.OutputIndex, CallStack, Depth + 1);
+					CallStack.Pop();
+				}
+			}
+			return Result;
+		}
+
+		return Result;
+	}
+#endif // WITH_EDITORONLY_DATA
+
+	static bool IsMaterialAnisotropyGuaranteedZero(const FMaterialRenderProxy& MaterialRenderProxy, const FMaterial& Material)
+	{
+		if (CVarAnisotropySkipZeroScalarMaterials.GetValueOnAnyThread() == 0)
+		{
+			return false;
+		}
+
+		const UMaterialInterface* MatInterface = MaterialRenderProxy.GetMaterialInterface();
+		if (!MatInterface || MatInterface->IsA<UMaterialInstanceDynamic>())
+		{
+			return false;
+		}
+
+		const UMaterial* BaseMaterial = MatInterface->GetMaterial_Concurrent();
+		if (!BaseMaterial)
+		{
+			return false;
+		}
+
+		static FRWLock CacheLock;
+		static TMap<FObjectKey, FAnisotropyZeroFactorInfo> BaseMaterialCache;
+
+		const FObjectKey BaseKey(BaseMaterial);
+		FAnisotropyZeroFactorInfo Info;
+		bool bFound = false;
+		{
+			FReadScopeLock ReadLock(CacheLock);
+			if (const FAnisotropyZeroFactorInfo* Existing = BaseMaterialCache.Find(BaseKey))
+			{
+				Info = *Existing;
+				bFound = true;
+			}
+		}
+
+		if (!bFound)
+		{
+#if WITH_EDITORONLY_DATA
+			if (!BaseMaterial->bUseMaterialAttributes)
+			{
+				const UMaterialEditorOnlyData* EditorOnly = BaseMaterial->GetEditorOnlyData();
+				if (EditorOnly)
+				{
+					if (!EditorOnly->Anisotropy.IsConnected())
+					{
+						if (FMath::Abs(EditorOnly->Anisotropy.Constant) < 0.002f)
+						{
+							Info.bAlwaysZero = true;
+						}
+					}
+					else
+					{
+						TArray<const UMaterialExpressionMaterialFunctionCall*, TInlineAllocator<8>> CallStack;
+						Info = AnalyzeAnisotropyExpression(EditorOnly->Anisotropy.Expression, EditorOnly->Anisotropy.OutputIndex, CallStack, 0);
+					}
+				}
+			}
+#endif
+			if (!Info.bAlwaysZero && Info.ZeroFactorScalarParams.IsEmpty())
+			{
+				// Cooked/runtime fallback for built-in Interchange glTF master materials whose MP_Anisotropy is always AnisotropyStrength * (...).
+				const FString PathName = BaseMaterial->GetPathName();
+				if (PathName.StartsWith(TEXT("/InterchangeAssets/gltf/")))
+				{
+					static const FName AnisotropyStrengthName(TEXT("AnisotropyStrength"));
+					Info.ZeroFactorScalarParams.Add(FAnisotropyZeroFactorParam{ AnisotropyStrengthName, 0.0f });
+				}
+			}
+
+			FWriteScopeLock WriteLock(CacheLock);
+			BaseMaterialCache.Add(BaseKey, Info);
+		}
+
+		if (Info.bAlwaysZero)
+		{
+			return true;
+		}
+
+		if (Info.ZeroFactorScalarParams.IsEmpty())
+		{
+			return false;
+		}
+
+		const FMaterialRenderContext RenderContext(&MaterialRenderProxy, Material, nullptr);
+		for (const FAnisotropyZeroFactorParam& Param : Info.ZeroFactorScalarParams)
+		{
+			// FMaterialRenderProxy::GetScalarValue returns false when no instance in the hierarchy overrides the parameter,
+			// in which case the effective value is the base material expression's DefaultValue.
+			float ScalarValue = Param.DefaultValue;
+			MaterialRenderProxy.GetScalarValue(FHashedMaterialParameterInfo(Param.Name), &ScalarValue, RenderContext);
+			if (FMath::Abs(ScalarValue) < 0.002f)
+			{
+				return true;
+			}
+		}
+
+		return false;
+	}
+}
 
 bool SupportsAnisotropicMaterials(ERHIFeatureLevel::Type FeatureLevel, EShaderPlatform ShaderPlatform)
 {
@@ -184,7 +492,8 @@ bool FAnisotropyMeshProcessor::TryAddMeshBatch(
 	const FMaterial& Material)
 {
 	bool bResult = true;
-	if (ShouldDraw(Material, Material.MaterialUsesAnisotropy_RenderThread(), uint16(Material.MaterialGetSubstrateMaterialBsdfFeatures_RenderThread() & ESubstrateBsdfFeature::Toon) > 0))
+	if (ShouldDraw(Material, Material.MaterialUsesAnisotropy_RenderThread(), uint16(Material.MaterialGetSubstrateMaterialBsdfFeatures_RenderThread() & ESubstrateBsdfFeature::Toon) > 0)
+		&& !IsMaterialAnisotropyGuaranteedZero(MaterialRenderProxy, Material))
 	{
 		const FMeshDrawingPolicyOverrideSettings OverrideSettings = ComputeMeshOverrideSettings(MeshBatch);
 		const ERasterizerFillMode MeshFillMode = ComputeMeshFillMode(Material, OverrideSettings);
@@ -294,6 +603,21 @@ void FAnisotropyMeshProcessor::CollectPSOInitializers(const FSceneTexturesConfig
 	}
 }
 
+static bool HasAnyActualAnisotropyDraw(const FViewInfo& View)
+{
+	FParallelMeshDrawCommandPass* Pass = View.ParallelMeshDrawCommandPasses[EMeshPass::AnisotropyPass];
+	if (!Pass || !Pass->HasAnyDraw())
+	{
+		return false;
+	}
+	if (CVarAnisotropySkipZeroScalarMaterials.GetValueOnRenderThread() != 0)
+	{
+		Pass->WaitForSetupTask();
+		return !Pass->GetMeshDrawCommands().IsEmpty();
+	}
+	return true;
+}
+
 bool ShouldRenderAnisotropicLighting(const FViewInfo& View)
 {
 	if (!SupportsAnisotropicMaterials(View.FeatureLevel, View.GetShaderPlatform()))
@@ -301,7 +625,7 @@ bool ShouldRenderAnisotropicLighting(const FViewInfo& View)
 		return false;
 	}
 
-	if (SupportsAnisotropicMaterialPass(View.FeatureLevel, View.GetShaderPlatform()) && View.ShouldRenderView() && !HasAnyDraw(View.ParallelMeshDrawCommandPasses[EMeshPass::AnisotropyPass]))
+	if (SupportsAnisotropicMaterialPass(View.FeatureLevel, View.GetShaderPlatform()) && View.ShouldRenderView() && !HasAnyActualAnisotropyDraw(View))
 	{
 		// The setup requires a anisotropy pass for material data but nothing is rendered in it: then skip rendering anisotropy.
 		return false;
@@ -328,7 +652,7 @@ bool ShouldRenderAnisotropyPass(const FViewInfo& View)
 		return false;
 	}
 
-	if (View.ShouldRenderView() && HasAnyDraw(View.ParallelMeshDrawCommandPasses[EMeshPass::AnisotropyPass]))
+	if (View.ShouldRenderView() && HasAnyActualAnisotropyDraw(View))
 	{
 		return true;
 	}
@@ -381,7 +705,7 @@ void FDeferredShadingSceneRenderer::RenderAnisotropyPass(
 
 			FParallelMeshDrawCommandPass& ParallelMeshPass = *View.ParallelMeshDrawCommandPasses[EMeshPass::AnisotropyPass];
 
-			if (!ParallelMeshPass.HasAnyDraw())
+			if (!HasAnyActualAnisotropyDraw(View))
 			{
 				continue;
 			}

@@ -415,7 +415,7 @@ void DownsampleIntegrateCubemapIlluminancePS(
 
 
 
-#if APPLY_LOWER_HEMISPHERE_COLOR_PIXELSHADER
+#if APPLY_LOWER_HEMISPHERE_COLOR_PIXELSHADER || APPLY_LOWER_HEMISPHERE_COLOR_COMPUTESHADER
 
 int ApplyLowerHemisphereColor;
 float4 LowerHemisphereSolidColor;
@@ -423,6 +423,8 @@ float4 LowerHemisphereSolidColor;
 int ApplyLowResCloudTexture;
 Texture2D<float4> LowResCloudTexture;
 SamplerState LowResCloudSampler;
+
+#if APPLY_LOWER_HEMISPHERE_COLOR_PIXELSHADER
 
 // This pixel shader is designed to work with RenderRealTimeReflectionHeightFogVS
 void ApplyLowerHemisphereColorPS(
@@ -439,20 +441,82 @@ void ApplyLowerHemisphereColorPS(
 
 	OutLuminanceAlpha = float4(0.0f, 0.0f, 0.0f, 1.0f);
 
-	if (ApplyLowResCloudTexture > 0)
+	const bool bSolidLowerHemisphere = (N.z < 0.0f && ApplyLowerHemisphereColor > 0 && LowerHemisphereSolidColor.a >= 1.0f);
+	if (bSolidLowerHemisphere)
 	{
-		OutLuminanceAlpha = LowResCloudTexture.Sample(LowResCloudSampler, UV);
-	}
-
-	if (N.z < 0.0f && ApplyLowerHemisphereColor > 0)
-	{
-		float Coverage = 0.0f;
-		Coverage = pow(saturate(LowerHemisphereSolidColor.a), 2.2);
-		Coverage = saturate(LowerHemisphereSolidColor.a);
 		const float Exposure = ResolvedView.RealTimeReflectionCapture ? ResolvedView.RealTimeReflectionCapturePreExposure : ResolvedView.PreExposure;
-		OutLuminanceAlpha = float4(lerp(OutLuminanceAlpha.rgb, LowerHemisphereSolidColor.rgb * Exposure, Coverage), OutLuminanceAlpha.a * (1.0 - Coverage));
+		OutLuminanceAlpha = float4(LowerHemisphereSolidColor.rgb * Exposure, 0.0f);
+	}
+	else
+	{
+		if (ApplyLowResCloudTexture > 0)
+		{
+			OutLuminanceAlpha = LowResCloudTexture.Sample(LowResCloudSampler, UV);
+		}
+
+		if (N.z < 0.0f && ApplyLowerHemisphereColor > 0)
+		{
+			float Coverage = saturate(LowerHemisphereSolidColor.a);
+			const float Exposure = ResolvedView.RealTimeReflectionCapture ? ResolvedView.RealTimeReflectionCapturePreExposure : ResolvedView.PreExposure;
+			OutLuminanceAlpha = float4(lerp(OutLuminanceAlpha.rgb, LowerHemisphereSolidColor.rgb * Exposure, Coverage), OutLuminanceAlpha.a * (1.0 - Coverage));
+		}
 	}
 }
+
+#endif
+
+#if APPLY_LOWER_HEMISPHERE_COLOR_COMPUTESHADER
+
+uint CubeWidth;
+uint CopySliceIndex;
+Texture2DArray<float4> SkyFacesCopyTexture;
+RWTexture2DArray<float4> OutSkyCubeTextureUAV;
+
+[numthreads(8, 8, 1)]
+void ApplyLowerHemisphereColorCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+{
+	const uint2 PixelCoord = DispatchThreadId.xy;
+	if (any(PixelCoord >= uint2(CubeWidth, CubeWidth)))
+	{
+		return;
+	}
+
+	ResolvedView = ResolveView();
+
+	const float2 UV = (float2(PixelCoord) + 0.5f) * SvPositionToUVScale;
+	const float2 ScaledUVs = UV * 2.0f - 1.0f;
+
+	const float3 CubeCoordinates = GetCubemapVector(ScaledUVs, CubeFace);
+	const float3 N = normalize(CubeCoordinates);
+
+	float4 OutLuminanceAlpha = float4(0.0f, 0.0f, 0.0f, 1.0f);
+
+	const bool bSolidLowerHemisphere = (N.z < 0.0f && ApplyLowerHemisphereColor > 0 && LowerHemisphereSolidColor.a >= 1.0f);
+	if (bSolidLowerHemisphere)
+	{
+		const float Exposure = ResolvedView.RealTimeReflectionCapture ? ResolvedView.RealTimeReflectionCapturePreExposure : ResolvedView.PreExposure;
+		OutLuminanceAlpha = float4(LowerHemisphereSolidColor.rgb * Exposure, 0.0f);
+	}
+	else
+	{
+		if (ApplyLowResCloudTexture > 0)
+		{
+			OutLuminanceAlpha = LowResCloudTexture.SampleLevel(LowResCloudSampler, UV, 0.0f);
+		}
+
+		if (N.z < 0.0f && ApplyLowerHemisphereColor > 0)
+		{
+			const float Coverage = saturate(LowerHemisphereSolidColor.a);
+			const float Exposure = ResolvedView.RealTimeReflectionCapture ? ResolvedView.RealTimeReflectionCapturePreExposure : ResolvedView.PreExposure;
+			OutLuminanceAlpha = float4(lerp(OutLuminanceAlpha.rgb, LowerHemisphereSolidColor.rgb * Exposure, Coverage), OutLuminanceAlpha.a * (1.0f - Coverage));
+		}
+	}
+
+	const float3 ExistingColor = SkyFacesCopyTexture.Load(int4(PixelCoord, CopySliceIndex, 0)).rgb;
+	OutSkyCubeTextureUAV[uint3(PixelCoord, CubeFace)] = float4(OutLuminanceAlpha.rgb + ExistingColor * OutLuminanceAlpha.a, 0.0f);
+}
+
+#endif
 
 #endif
 

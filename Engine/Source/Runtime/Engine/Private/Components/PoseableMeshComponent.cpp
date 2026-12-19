@@ -71,9 +71,19 @@ void UPoseableMeshComponent::RefreshBoneTransforms(FActorComponentTickFunction* 
 	FillComponentSpaceTransforms();
 	FinalizeBoneTransform();
 
-	UpdateChildTransforms();
+	if (GetAttachChildren().Num() > 0)
+	{
+		UpdateChildTransforms();
+	}
+	const FBoxSphereBounds PreviousBounds = Bounds;
 	UpdateBounds();
-	MarkRenderTransformDirty();
+	if (SceneProxy == nullptr || IsRenderTransformDirty() ||
+		!PreviousBounds.Origin.Equals(Bounds.Origin, 0.25) ||
+		!PreviousBounds.BoxExtent.Equals(Bounds.BoxExtent, 0.25) ||
+		FMath::Abs(PreviousBounds.SphereRadius - Bounds.SphereRadius) > 0.25)
+	{
+		MarkRenderTransformDirty();
+	}
 	MarkRenderDynamicDataDirty();
 
 	bNeedsRefreshTransform = false;
@@ -83,21 +93,25 @@ void UPoseableMeshComponent::FillComponentSpaceTransforms()
 {
 	ANIM_MT_SCOPE_CYCLE_COUNTER(FillComponentSpaceTransforms, IsRunningParallelEvaluation());
 
-	if( !GetSkinnedAsset())
+	const USkinnedAsset* SkinnedAssetPtr = GetSkinnedAsset();
+	if (!SkinnedAssetPtr)
 	{
 		return;
 	}
 
+	const FReferenceSkeleton& RefSkeleton = SkinnedAssetPtr->GetRefSkeleton();
+	const int32 RefNumBones = RefSkeleton.GetNum();
+
 	// If skeleton has changed then attempt to reallocate internal transform data
-	if (BoneSpaceTransforms.Num() != GetSkinnedAsset()->GetRefSkeleton().GetNum())
+	if (BoneSpaceTransforms.Num() != RefNumBones)
 	{
 		verify(AllocateTransformData());
 	}
 
 	// right now all this does is to convert to SpaceBases
-	check( GetSkinnedAsset()->GetRefSkeleton().GetNum() == BoneSpaceTransforms.Num() );
-	check( GetSkinnedAsset()->GetRefSkeleton().GetNum() == GetNumComponentSpaceTransforms());
-	check( GetSkinnedAsset()->GetRefSkeleton().GetNum() == GetBoneVisibilityStates().Num() );
+	check( RefNumBones == BoneSpaceTransforms.Num() );
+	check( RefNumBones == GetNumComponentSpaceTransforms());
+	check( RefNumBones == GetBoneVisibilityStates().Num() );
 
 	const int32 NumBones = BoneSpaceTransforms.Num();
 
@@ -107,15 +121,18 @@ void UPoseableMeshComponent::FillComponentSpaceTransforms()
 	BoneProcessed.AddZeroed(NumBones);
 #endif
 	// Build in 3 passes.
-	FTransform* LocalTransformsData = BoneSpaceTransforms.GetData();
-	FTransform* SpaceBasesData = GetEditableComponentSpaceTransforms().GetData();
+	const FTransform* RESTRICT LocalTransformsData = BoneSpaceTransforms.GetData();
+	FTransform* RESTRICT SpaceBasesData = GetEditableComponentSpaceTransforms().GetData();
+	const FMeshBoneInfo* RESTRICT RefBoneInfoData = RefSkeleton.GetRefBoneInfo().GetData();
 	
-	GetEditableComponentSpaceTransforms()[0] = BoneSpaceTransforms[0];
+	SpaceBasesData[0] = LocalTransformsData[0];
 #if DO_GUARD_SLOW
 	BoneProcessed[0] = 1;
 #endif
 
-	for(int32 BoneIndex=1; BoneIndex<BoneSpaceTransforms.Num(); BoneIndex++)
+	const bool bRootIsIdentity = SpaceBasesData[0].Equals(FTransform::Identity, 0.0f);
+
+	for (int32 BoneIndex = 1; BoneIndex < NumBones; BoneIndex++)
 	{
 		FPlatformMisc::Prefetch(SpaceBasesData + BoneIndex);
 
@@ -124,17 +141,24 @@ void UPoseableMeshComponent::FillComponentSpaceTransforms()
 		BoneProcessed[BoneIndex] = 1;
 #endif
 		// For all bones below the root, final component-space transform is relative transform * component-space transform of parent.
-		const int32 ParentIndex = GetSkinnedAsset()->GetRefSkeleton().GetParentIndex(BoneIndex);
-		FPlatformMisc::Prefetch(SpaceBasesData + ParentIndex);
+		const int32 ParentIndex = RefBoneInfoData[BoneIndex].ParentIndex;
 
 #if DO_GUARD_SLOW
 		// Check the precondition that Parents occur before Children in the RequiredBones array.
 		checkSlow(BoneProcessed[ParentIndex] == 1);
 #endif
-		FTransform::Multiply(SpaceBasesData + BoneIndex, LocalTransformsData + BoneIndex, SpaceBasesData + ParentIndex);
+		if (ParentIndex == 0 && bRootIsIdentity)
+		{
+			SpaceBasesData[BoneIndex] = LocalTransformsData[BoneIndex];
+		}
+		else
+		{
+			FPlatformMisc::Prefetch(SpaceBasesData + ParentIndex);
+			FTransform::Multiply(SpaceBasesData + BoneIndex, LocalTransformsData + BoneIndex, SpaceBasesData + ParentIndex);
+		}
 
-		checkSlow(GetEditableComponentSpaceTransforms()[BoneIndex].IsRotationNormalized());
-		checkSlow(!GetEditableComponentSpaceTransforms()[BoneIndex].ContainsNaN());
+		checkSlow(SpaceBasesData[BoneIndex].IsRotationNormalized());
+		checkSlow(!SpaceBasesData[BoneIndex].ContainsNaN());
 	}
 	bNeedToFlipSpaceBaseBuffers = true;
 }

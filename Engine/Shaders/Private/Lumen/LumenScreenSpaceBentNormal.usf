@@ -172,9 +172,13 @@ void SliceComputeDerivedState(inout FSliceState Slice)
 	// More samples near the start, scale to sample radius as a fraction of the viewport
 	float2 StepRadius = StepFraction * StepFraction * Slice.StepFractionToStepRadius;
 
+#if SHORT_RANGE_GI
 	float FadeMulForGI = 5.0 / MaxScreenFractionForGI;
 	float FadeAddForGI = -4.0;
 	Slice.FadeForGI = 1.0 - saturate(StepRadius.x * FadeMulForGI + FadeAddForGI);
+#else
+	Slice.FadeForGI = 0.0f;
+#endif
 
 	// Offset by a texel to avoid self-occlusion (only happens with HZB disabled), transform to screen space 
 	float2 SampleOffset = 2.0 * (StepRadius + View.ViewSizeAndInvSize.zw) * Slice.SliceDirection;
@@ -182,13 +186,13 @@ void SliceComputeDerivedState(inout FSliceState Slice)
 	float2 SampleScreenPos0 = Slice.ScreenPos + SampleOffset;
 	float2 SampleScreenPos1 = Slice.ScreenPos - SampleOffset;
 
-	Slice.SampleDepthUV[0] = SampleScreenPos0 * ScreenPosToDepthUVScaleBias.xy + ScreenPosToDepthUVScaleBias.wz;
-	Slice.SampleDepth[0] = SampleSceneDepth(Slice.SampleDepthUV[0]);
-	Slice.SampleDepthUV[1] = SampleScreenPos1 * ScreenPosToDepthUVScaleBias.xy + ScreenPosToDepthUVScaleBias.wz;
-	Slice.SampleDepth[1] = SampleSceneDepth(Slice.SampleDepthUV[1]);
-
 	Slice.bSampleValid[0] = all(abs(SampleScreenPos0) < 1.0);
 	Slice.bSampleValid[1] = all(abs(SampleScreenPos1) < 1.0);
+
+	Slice.SampleDepthUV[0] = SampleScreenPos0 * ScreenPosToDepthUVScaleBias.xy + ScreenPosToDepthUVScaleBias.wz;
+	Slice.SampleDepth[0] = Slice.bSampleValid[0] ? SampleSceneDepth(Slice.SampleDepthUV[0]) : 0.0f;
+	Slice.SampleDepthUV[1] = SampleScreenPos1 * ScreenPosToDepthUVScaleBias.xy + ScreenPosToDepthUVScaleBias.wz;
+	Slice.SampleDepth[1] = Slice.bSampleValid[1] ? SampleSceneDepth(Slice.SampleDepthUV[1]) : 0.0f;
 }
 
 FSliceState SliceInitState(float2 ScreenPos, float2 SliceDirection, float StepsPerSlice, float Random)
@@ -265,6 +269,11 @@ void UpdateOccludedBitmaskForStep(
 	inout uint OccludedBitmaskForGI,
 	inout float3 Lighting)
 {
+	if (!SliceSampleValid(Slice, DirectionIndex))
+	{
+		return;
+	}
+
 	float3 SampleViewPos = GetSampleViewPosition(Slice, DirectionIndex);
     float3 SampleDelta = SampleViewPos - ViewSpacePosition; 
     float3 SampleDeltaBackface = SampleDelta - ViewVector * SampleThickness;
@@ -330,16 +339,22 @@ void UpdateOccludedHorizonForStep(
 	inout float HorizonCosForGI, 
 	inout float3 Lighting)
 {
+	if (!SliceSampleValid(Slice, DirectionIndex))
+	{
+		return;
+	}
+
 	float3 SampleViewPos = GetSampleViewPosition(Slice, DirectionIndex);
     float3 SampleDelta = SampleViewPos - ViewSpacePosition; 
     
-	float SampleDist = length(SampleDelta);
-	float3 ToSample = SampleDelta / SampleDist;
-
-    float NewHorizonCos = dot(SampleDelta, ViewVector) / SampleDist;
+	float InvSampleDist = rsqrt(max(dot(SampleDelta, SampleDelta), 1e-12f));
+#if SHORT_RANGE_GI
+	float3 ToSample = SampleDelta * InvSampleDist;
+#endif
+    float NewHorizonCos = dot(SampleDelta, ViewVector) * InvSampleDist;
 
 #if SHORT_RANGE_GI
-	if (SliceSampleValid(Slice, DirectionIndex) && NewHorizonCos > HorizonCosForGI)
+	if (NewHorizonCos > HorizonCosForGI)
 	{
 		float2 HorizonAngles = acosFast(float2(NewHorizonCos, HorizonCosForGI));
 		float LightingVisibility = abs(HorizonAngles.x - HorizonAngles.y) / PI 
@@ -370,14 +385,33 @@ void UpdateOccludedHorizonForStep(
 		}
 	}
 
-	HorizonCosForGI = SliceSampleValid(Slice, DirectionIndex) ? max(HorizonCosForGI, NewHorizonCos) : HorizonCosForGI;	
+	HorizonCosForGI = max(HorizonCosForGI, NewHorizonCos);
 #endif
 
-	if (SliceShouldUpdateAO(Slice))
+	// Since HorizonCos >= LowHorizonCos monotonically, samples with NewHorizonCos <= HorizonCos
+	// cannot increase HorizonCos after lerping toward LowHorizonCos — skip pow/lerp/max cleanly.
+	if (SliceShouldUpdateAO(Slice) && NewHorizonCos > HorizonCos)
 	{
 		// Fade out occlusion from samples that are in front of the search area
-		NewHorizonCos = lerp(NewHorizonCos, LowHorizonCos, saturate(pow(abs(SampleDelta.z) * InvForegroundDistance, ForegroundSampleRejectPower)));
-		HorizonCos = SliceSampleValid(Slice, DirectionIndex) ? max(HorizonCos, NewHorizonCos) : HorizonCos;
+		const float ForegroundRatio = abs(SampleDelta.z) * InvForegroundDistance;
+		if (ForegroundRatio < 1.0f || ForegroundSampleRejectPower <= 0.0f)
+		{
+			float RejectWeight;
+			if (ForegroundSampleRejectPower == 2.0f)
+			{
+				RejectWeight = ForegroundRatio * ForegroundRatio;
+			}
+			else if (ForegroundSampleRejectPower == 1.0f)
+			{
+				RejectWeight = ForegroundRatio;
+			}
+			else
+			{
+				RejectWeight = saturate(pow(ForegroundRatio, ForegroundSampleRejectPower));
+			}
+			NewHorizonCos = lerp(NewHorizonCos, LowHorizonCos, RejectWeight);
+			HorizonCos = max(HorizonCos, NewHorizonCos);
+		}
 	}
 }
 
@@ -420,6 +454,9 @@ void CalculateAOHorizonSearch(
 	float3 Lighting = 0;
 
 	float EffectiveSliceCount = HORIZON_SEARCH_SINGLE_SLICE ? 1 : SliceCount;
+#if OUTPUT_BENT_NORMAL && !HORIZON_SEARCH_VISIBILITY_BITMASK
+	const float3x3 ViewVectorRotation = BuildRotationMatrix(float3(0, 0, -1), ViewVector);
+#endif
 
 	// "Algorithm 1" in "Practical Real-Time Strategies for Accurate Indirect Occlusion"
     for (float SliceIndex = 0; SliceIndex < EffectiveSliceCount; SliceIndex++)
@@ -490,9 +527,9 @@ void CalculateAOHorizonSearch(
 			#if OUTPUT_BENT_NORMAL
 				// "Algorithm 2" in "Practical Real-Time Strategies for Accurate Indirect Occlusion"
 				float t0 = (6 * sin(H0 - NormalAngle) - sin(3 * H0 - NormalAngle) + 6 * sin(H1 - NormalAngle) - sin(3 * H1 - NormalAngle) + 16 * SinNormal - 3 * (sin(H0 + NormalAngle) + sin(H1 + NormalAngle))) / 12.0f;
-				float t1 = (-cos(3 * H0 - NormalAngle) - cos(3 * H1 - NormalAngle) + 8 * cos(NormalAngle) - 3 * (cos(H0 + NormalAngle) + cos(H1 + NormalAngle))) / 12.0f;
+				float t1 = (-cos(3 * H0 - NormalAngle) - cos(3 * H1 - NormalAngle) + 8 * CosNormal - 3 * (cos(H0 + NormalAngle) + cos(H1 + NormalAngle))) / 12.0f;
 				float3 LocalBentNormal = float3(SliceDirection.x * t0, SliceDirection.y * t0, -t1);
-				LocalBentNormal = mul(BuildRotationMatrix(float3(0, 0, -1), ViewVector), LocalBentNormal) * ProjectedNormalLength;
+				LocalBentNormal = mul(ViewVectorRotation, LocalBentNormal) * ProjectedNormalLength;
 				ViewBentNormal += LocalBentNormal;
 			#endif
 		#endif

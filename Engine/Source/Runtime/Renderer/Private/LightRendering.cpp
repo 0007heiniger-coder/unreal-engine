@@ -131,6 +131,21 @@ static TAutoConsoleVariable<int32> CVarAllowClearLightSceneExtentsOnly(
 	TEXT(""),
 	ECVF_RenderThreadSafe);
 
+static TAutoConsoleVariable<int32> CVarBatchShadowedLocalLights(
+	TEXT("r.Shadow.BatchShadowedLocalLights"), 1,
+	TEXT("Batch classic-shadowed local lights into disjoint screen-space scissor rects across a small transient shadow-mask ring so RDG merges shadow projections and merges all light draws into a single SceneColor pass."),
+	ECVF_RenderThreadSafe);
+
+static TAutoConsoleVariable<int32> CVarBatchShadowedLocalLightsMaxMasks(
+	TEXT("r.Shadow.BatchShadowedLocalLightsMaxMasks"), 16,
+	TEXT("Maximum number of transient ScreenShadowMask textures used per wave when r.Shadow.BatchShadowedLocalLights=1 (capped to 1 on mobile)."),
+	ECVF_RenderThreadSafe);
+
+static TAutoConsoleVariable<int32> CVarInlineClassicLocalShadows(
+	TEXT("r.Shadow.InlineClassicLocalShadows"), 1,
+	TEXT("Evaluate single whole-scene classic 2D/cubemap shadows inline inside deferred local light shading passes (eliminates ScreenShadowMask write/read passes and skips shadow PCF on sky/out-of-range/backfacing pixels)."),
+	ECVF_RenderThreadSafe);
+
 static TAutoConsoleVariable<int32> CVarRayTracingShadowsDirectionalLight(
 	TEXT("r.RayTracing.Shadows.Lights.Directional"),
 	1,
@@ -644,6 +659,24 @@ static void RenderLight(
 	int32 VirtualShadowMapId = INDEX_NONE,
 	ESubstrateTileType SubstrateTileType = ESubstrateTileType::ECount,
 	bool bFirstPass = true);
+
+struct FInlineShadowedLocalLightEntry
+{
+	int32 LightIndex;
+	const FLightSceneInfo* LightSceneInfo;
+	const FProjectedShadowInfo* ShadowInfo;
+	bool bIsCompatibleWithLightFunctionAtlas;
+	uint32 SortOrder;
+};
+
+static void RenderInlineShadowedLocalLightsBatch(
+	FRDGBuilder& GraphBuilder,
+	const FScene* Scene,
+	const FViewInfo& View,
+	int32 ViewIndex,
+	const FMinimalSceneTextures& SceneTextures,
+	FRDGTextureRef LightingChannelsTexture,
+	TConstArrayView<FInlineShadowedLocalLightEntry> InlineLights);
 
 uint32 GetShadowedBits(const FSceneView& View, const FLightSceneInfo& LightSceneInfo, bool bUseLightFunctionAtlas)
 {
@@ -1282,6 +1315,130 @@ class FDeferredLightPS : public FGlobalShader
 
 IMPLEMENT_GLOBAL_SHADER(FDeferredLightPS, "/Engine/Private/DeferredLightPixelShaders.usf", "DeferredLightPixelMain", SF_Pixel);
 
+/** Lean deferred local light pixel shader with inline classic 2D/cubemap shadow PCF evaluation (avoids ScreenShadowMask render passes). */
+class FDeferredLightInlineShadowPS : public FGlobalShader
+{
+	DECLARE_SHADER_TYPE(FDeferredLightInlineShadowPS, Global)
+	SHADER_USE_PARAMETER_STRUCT(FDeferredLightInlineShadowPS, FGlobalShader);
+
+	// 1 = Capsule (Point/Spot), 2 = Rect
+	class FSourceShapeDim			: SHADER_PERMUTATION_RANGE_INT("LIGHT_SOURCE_SHAPE", 1, 2);
+	class FSourceTextureDim			: SHADER_PERMUTATION_BOOL("USE_SOURCE_TEXTURE");
+	class FIESProfileDim			: SHADER_PERMUTATION_BOOL("USE_IES_PROFILE");
+	class FLightFunctionAtlasDim	: SHADER_PERMUTATION_BOOL("USE_LIGHT_FUNCTION_ATLAS");
+	class FLightingChannelsDim		: SHADER_PERMUTATION_BOOL("USE_LIGHTING_CHANNELS");
+	class FAnistropicMaterials		: SHADER_PERMUTATION_BOOL("SUPPORTS_ANISOTROPIC_MATERIALS");
+	// 1 = 2D Spot/Rect Atlas PCF, 2 = OnePass Point Cubemap PCF
+	class FInlineShadowModeDim		: SHADER_PERMUTATION_RANGE_INT("INLINE_CLASSIC_SHADOW_MODE", 1, 2);
+	class FShadowQualityDim			: SHADER_PERMUTATION_RANGE_INT("SHADOW_QUALITY", 1, 5);
+	class FSimpleShadingModelsOnly	: SHADER_PERMUTATION_BOOL("DEFERRED_LIGHT_SIMPLE_SHADING_MODELS_ONLY");
+
+	using FPermutationDomain = TShaderPermutationDomain<
+		FSourceShapeDim,
+		FSourceTextureDim,
+		FIESProfileDim,
+		FLightFunctionAtlasDim,
+		FLightingChannelsDim,
+		FAnistropicMaterials,
+		FInlineShadowModeDim,
+		FShadowQualityDim,
+		FSimpleShadingModelsOnly>;
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_RDG_UNIFORM_BUFFER(FSceneTextureUniformParameters, SceneTextures)
+		SHADER_PARAMETER_RDG_UNIFORM_BUFFER(FForwardLightUniformParameters, ForwardLightStruct)
+		SHADER_PARAMETER_STRUCT_REF(FViewUniformShaderParameters, View)
+		SHADER_PARAMETER_RDG_UNIFORM_BUFFER(FDeferredLightUniformStruct, DeferredLight)
+		SHADER_PARAMETER_RDG_UNIFORM_BUFFER(FLightFunctionAtlasGlobalParameters, LightFunctionAtlas)
+		SHADER_PARAMETER(uint32, bLightingChannelEnabled)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, LightingChannelsTexture)
+		SHADER_PARAMETER_SAMPLER(SamplerState, LightingChannelsSampler)
+		// Common inline classic shadow parameters
+		SHADER_PARAMETER(float, InlineShadowFadeFraction)
+		SHADER_PARAMETER(float, InlineShadowSharpen)
+		SHADER_PARAMETER(FVector4f, InlineLightPositionAndInvRadius)
+		// 2D Spot/Rect shadow atlas parameters (INLINE_CLASSIC_SHADOW_MODE == 1)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, ShadowDepthTexture)
+		SHADER_PARAMETER_SAMPLER(SamplerState, ShadowDepthTextureSampler)
+		SHADER_PARAMETER(FVector3f, SoftTransitionScale)
+		SHADER_PARAMETER(FVector4f, ShadowBufferSize)
+		SHADER_PARAMETER(FMatrix44f, InlineScreenToShadowMatrix)
+		SHADER_PARAMETER(FVector4f, InlineProjectionDepthBiasParameters)
+		SHADER_PARAMETER(FVector4f, InlineShadowTileMinMax)
+		SHADER_PARAMETER(float, InlinePerObjectShadowFadeStart)
+		SHADER_PARAMETER(float, InlineInvPerObjectShadowFadeLength)
+		// One-pass point cubemap shadow parameters (INLINE_CLASSIC_SHADOW_MODE == 2)
+		SHADER_PARAMETER_STRUCT_INCLUDE(FOnePassPointShadowProjection, OnePassPointShadow)
+		SHADER_PARAMETER(FVector3f, InlinePointLightDepthBias)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+	{
+		if (Substrate::IsSubstrateEnabled() || !IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5))
+		{
+			return false;
+		}
+
+		FPermutationDomain PermutationVector(Parameters.PermutationId);
+		const int32 Shape = PermutationVector.Get<FSourceShapeDim>();
+		const int32 ShadowMode = PermutationVector.Get<FInlineShadowModeDim>();
+
+		// Cubemap shadows apply to both point lights (LIGHT_SOURCE_SHAPE == 1) and rect lights (LIGHT_SOURCE_SHAPE == 2)
+		if (Shape != 2 && PermutationVector.Get<FSourceTextureDim>())
+		{
+			return false;
+		}
+		if (PermutationVector.Get<FAnistropicMaterials>())
+		{
+			if (Shape == 2 || !FDataDrivenShaderPlatformInfo::GetSupportsAnisotropicMaterials(Parameters.Platform))
+			{
+				return false;
+			}
+		}
+		if (PermutationVector.Get<FSimpleShadingModelsOnly>() && (
+			PermutationVector.Get<FAnistropicMaterials>() ||
+			PermutationVector.Get<FIESProfileDim>() ||
+			PermutationVector.Get<FLightFunctionAtlasDim>() ||
+			PermutationVector.Get<FSourceTextureDim>()))
+		{
+			return false;
+		}
+		return true;
+	}
+
+	static EShaderPermutationPrecacheRequest ShouldPrecachePermutation(const FGlobalShaderPermutationParameters& Parameters)
+	{
+		return EShaderPermutationPrecacheRequest::NotPrecached;
+	}
+
+	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
+	{
+		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
+		OutEnvironment.SetDefine(TEXT("USE_HAIR_LIGHTING"), 0);
+		OutEnvironment.SetDefine(TEXT("USE_HAIR_COMPLEX_TRANSMITTANCE"), 0);
+		OutEnvironment.SetDefine(TEXT("USE_TRANSMISSION"), 0);
+		OutEnvironment.SetDefine(TEXT("VISUALIZE_LIGHT_CULLING"), 0);
+		OutEnvironment.SetDefine(TEXT("USE_ATMOSPHERE_TRANSMITTANCE"), 0);
+		OutEnvironment.SetDefine(TEXT("USE_CLOUD_TRANSMITTANCE"), 0);
+		OutEnvironment.SetDefine(TEXT("USE_VIRTUAL_SHADOW_MAP_MASK"), 0);
+		OutEnvironment.SetDefine(TEXT("UBERSHADER"), 0);
+		OutEnvironment.SetDefine(TEXT("SSS_SUPPORT_SEPARATED_SUBSURFACE_DIFFUSE"), PlatformSupportsSeparatedSubsurfaceDiffuse(Parameters.Platform) ? 1 : 0);
+
+		if ((IsMetalMobileSM5Platform(Parameters.Platform) || IsAndroidPlatform(Parameters.Platform))
+			&& FDataDrivenShaderPlatformInfo::GetSupportsRealTypes(Parameters.Platform) == ERHIFeatureSupport::RuntimeGuaranteed)
+		{
+			OutEnvironment.CompilerFlags.Add(CFLAG_AllowRealTypes);
+		}
+	}
+
+	void SetParameters(FRHIBatchedShaderParameters& BatchedParameters, const FDeferredLightUniformStruct& DeferredLightUniformsValue)
+	{
+		SetUniformBufferParameterImmediate(BatchedParameters, GetUniformBufferParameter<FDeferredLightUniformStruct>(), DeferredLightUniformsValue);
+	}
+};
+
+IMPLEMENT_GLOBAL_SHADER(FDeferredLightInlineShadowPS, "/Engine/Private/DeferredLightPixelShaders.usf", "DeferredLightPixelMain", SF_Pixel);
+
 /** Shader used to compose toon diffuse lighting. */
 class FDeferredLightApplyToonDiffusePS : public FGlobalShader
 {
@@ -1572,6 +1729,7 @@ void FSceneRenderer::GatherAndSortLights(FSortedLightSetSceneInfo& OutSortedLigh
 					(!SortedLightInfo->SortKey.Fields.bLightFunction || (bUseLightFunctionAtlas && SortedLightInfo->bIsCompatibleWithLightFunctionAtlas)) // If not compatible with the LightFunctionAtlas, light with light function materials must go the unbatched route.
 					&& LightSceneInfoCompact.LightType != LightType_Directional
 					&& LightSceneInfo->Proxy->GetContactShadowLength() == 0
+					&& !(LightSceneInfo->Proxy->IsRectLight() && LightSceneInfo->Proxy->HasSourceTexture())
 					&& !bCastsFirstPersonSelfShadow
 					&& !bStochasticLighting;
 
@@ -1973,11 +2131,394 @@ void FDeferredShadingSceneRenderer::RenderLights(
 			FRDGTextureRef SharedScreenShadowMaskTexture = nullptr;
 			FRDGTextureRef SharedScreenShadowMaskSubPixelTexture = nullptr;
 
+			// Helper for creating a ScreenShadowMaskTexture descriptor matching the existing unbatched path.
+			auto CreateShadowMaskDesc = [&]() -> FRDGTextureDesc
+			{
+				ETextureCreateFlags TexFlags = ETextureCreateFlags::RenderTargetable | ETextureCreateFlags::ShaderResource | GFastVRamConfig.ScreenSpaceShadowMask;
+				// UAV is needed for VSM DirectWrite to write the shadow mask directly from the projection CS.
+				if (ShadowSceneRenderer.GetVirtualShadowMapArray().HasAnyShadowData())
+				{
+					TexFlags |= ETextureCreateFlags::UAV;
+				}
+				EPixelFormat ShadowMaskFormat = PF_B8G8R8A8;
+				if (EnumHasAnyFlags(TexFlags, ETextureCreateFlags::UAV) && !UE::PixelFormat::HasCapabilities(ShadowMaskFormat, EPixelFormatCapabilities::UAV))
+				{
+					ShadowMaskFormat = PF_R8G8B8A8;
+				}
+				return FRDGTextureDesc::Create2D(SceneTextures.Config.Extent, ShadowMaskFormat, FClearValueBinding::White, TexFlags);
+			};
+
 			// Draw shadowed and light function lights
 			auto UnbatchedLightsPass = [&](bool bIsHairPass)
 			{
+			TBitArray<SceneRenderingBitArrayAllocator> BatchedShadowedLightMask;
+
+			// Fast path 1: Inline classic local shadow sampling (zero ShadowMask render passes, single merged SceneColor pass).
+			static const auto CVarShadowFilterMethod = IConsoleManager::Get().FindTConsoleVariableDataInt(TEXT("r.Shadow.FilterMethod"));
+			const bool bUsePCSSFilter = CVarShadowFilterMethod && CVarShadowFilterMethod->GetValueOnRenderThread() != 0;
+			const bool bCanUseInlineClassicLocalShadows =
+				CVarInlineClassicLocalShadows.GetValueOnRenderThread() != 0 &&
+				!bUsePCSSFilter &&
+				!bIsHairPass &&
+				!bUseHairLighting &&
+				Views.Num() == 1 &&
+				bDirectLighting &&
+				!Substrate::IsSubstrateEnabled() &&
+				!ViewFamily.EngineShowFlags.VisualizeLightCulling &&
+				!ShouldHeterogeneousVolumesCastShadows() &&
+				GetShadowQuality() >= 1;
+
+			if (bCanUseInlineClassicLocalShadows && MegaLightsLightStart > UnbatchedLightStart)
+			{
+				const FViewInfo& View = Views[0];
+				TArray<FInlineShadowedLocalLightEntry, SceneRenderingAllocator> InlineLights;
+				InlineLights.Reserve(MegaLightsLightStart - UnbatchedLightStart);
+
+				for (int32 LightIndex = UnbatchedLightStart; LightIndex < MegaLightsLightStart; ++LightIndex)
+				{
+					const FSortedLightSceneInfo& SortedLightInfo = SortedLights[LightIndex];
+					const FLightSceneInfo& LightSceneInfo = *SortedLightInfo.LightSceneInfo;
+					const FLightSceneProxy& LightSceneProxy = *LightSceneInfo.Proxy;
+					const FVisibleLightInfo& VisibleLightInfo = VisibleLightInfos[LightSceneInfo.Id];
+
+					const bool bDrawShadows = SortedLightInfo.SortKey.Fields.bShadowed;
+					const ELightComponentType LightType = (ELightComponentType)SortedLightInfo.SortKey.Fields.LightType;
+					if (!bDrawShadows || LightType == LightType_Directional || LightSceneProxy.Transmission())
+					{
+						continue;
+					}
+
+					const ELightOcclusionType OcclusionType = GetLightOcclusionType(LightSceneProxy, ViewFamily);
+					if (OcclusionType != ELightOcclusionType::Shadowmap)
+					{
+						continue;
+					}
+
+					const bool bDrawLightFunction = SortedLightInfo.SortKey.Fields.bLightFunction && (!bUseLightFunctionAtlas || !SortedLightInfo.bIsCompatibleWithLightFunctionAtlas);
+					const bool bDrawPreviewIndicator = ViewFamily.EngineShowFlags.PreviewShadowsIndicator && !LightSceneInfo.IsPrecomputedLightingValid() && LightSceneProxy.HasStaticShadowing();
+					const bool bDrawFirstPersonSelfShadow = ShouldRenderFirstPersonSelfShadowForLight(*this, ViewFamily, Views, LightSceneInfo);
+					if (bDrawLightFunction || bDrawPreviewIndicator || bDrawFirstPersonSelfShadow || !LightSceneInfo.ShouldRenderLight(View))
+					{
+						continue;
+					}
+
+					const FProjectedShadowInfo* SingleShadow = nullptr;
+					bool bUnsupported = false;
+					for (const FProjectedShadowInfo* Shadow : VisibleLightInfo.ShadowsToProject)
+					{
+						if (Shadow->bRayTracedDistanceField || Shadow->HasVirtualShadowMap() || Shadow->bTranslucentShadow)
+						{
+							bUnsupported = true;
+							break;
+						}
+						if (Shadow->bAllocated && Shadow->FadeAlphas.IsValidIndex(0) && Shadow->FadeAlphas[0] > 1.0f / 256.0f)
+						{
+							if (SingleShadow != nullptr ||
+								!Shadow->bWholeSceneShadow ||
+								Shadow->bPreShadow ||
+								Shadow->bPerObjectOpaqueShadow ||
+								Shadow->CascadeSettings.FadePlaneLength > 0.0f ||
+								Shadow->RenderTargets.DepthTarget == nullptr ||
+								(Shadow->bOnePassPointLightShadow && LightType != LightType_Point && LightType != LightType_Rect) ||
+								(!Shadow->bOnePassPointLightShadow && LightType == LightType_Point))
+							{
+								bUnsupported = true;
+								break;
+							}
+							SingleShadow = Shadow;
+						}
+					}
+
+					if (bUnsupported || SingleShadow == nullptr)
+					{
+						continue;
+					}
+
+					// Group by (shadow mode, light type) so PSO changes inside the single merged SceneColor pass are minimal.
+					const uint32 SortOrder = ((SingleShadow->bOnePassPointLightShadow ? 1u : 0u) << 4) | (uint32)LightType;
+					InlineLights.Add(FInlineShadowedLocalLightEntry{
+						LightIndex,
+						&LightSceneInfo,
+						SingleShadow,
+						SortedLightInfo.bIsCompatibleWithLightFunctionAtlas,
+						SortOrder
+					});
+				}
+
+				if (InlineLights.Num() > 0)
+				{
+					InlineLights.Sort([](const FInlineShadowedLocalLightEntry& A, const FInlineShadowedLocalLightEntry& B)
+					{
+						return A.SortOrder < B.SortOrder;
+					});
+
+					BatchedShadowedLightMask.Init(false, MegaLightsLightStart - UnbatchedLightStart);
+					for (const FInlineShadowedLocalLightEntry& Entry : InlineLights)
+					{
+						BatchedShadowedLightMask[Entry.LightIndex - UnbatchedLightStart] = true;
+						INC_DWORD_STAT(STAT_NumShadowedLights);
+					}
+
+					SCOPED_GPU_MASK(GraphBuilder.RHICmdList, View.GPUMask);
+					RenderInlineShadowedLocalLightsBatch(
+						GraphBuilder, Scene, View, 0, SceneTextures, LightingChannelsTexture, InlineLights);
+				}
+			}
+
+			const bool bCanUseShadowedLocalLightBatching =
+				CVarBatchShadowedLocalLights.GetValueOnRenderThread() != 0 &&
+				!bIsHairPass &&
+				!bUseHairLighting &&
+				Views.Num() == 1 &&
+				bDirectLighting &&
+				!Substrate::IsSubstrateEnabled();
+
+			if (bCanUseShadowedLocalLightBatching && MegaLightsLightStart > UnbatchedLightStart)
+			{
+				struct FBatchedShadowedLocalLight
+				{
+					int32 LightIndex;
+					const FLightSceneInfo* LightSceneInfo;
+					bool bIsCompatibleWithLightFunctionAtlas;
+					bool bHasOnePassPointLightShadow;
+					FIntRect PaddedScissorRect;
+					int32 SlotIndex;
+				};
+
+				const FViewInfo& View = Views[0];
+				const bool bShouldHeterogeneousVolumesCastShadows = ShouldHeterogeneousVolumesCastShadows();
+				TArray<FBatchedShadowedLocalLight, SceneRenderingAllocator> EligibleLights;
+				EligibleLights.Reserve(MegaLightsLightStart - UnbatchedLightStart);
+
+				for (int32 LightIndex = UnbatchedLightStart; LightIndex < MegaLightsLightStart; ++LightIndex)
+				{
+					if (BatchedShadowedLightMask.Num() > 0 && BatchedShadowedLightMask[LightIndex - UnbatchedLightStart])
+					{
+						continue;
+					}
+					const FSortedLightSceneInfo& SortedLightInfo = SortedLights[LightIndex];
+					const FLightSceneInfo& LightSceneInfo = *SortedLightInfo.LightSceneInfo;
+					const FLightSceneProxy& LightSceneProxy = *LightSceneInfo.Proxy;
+					const FVisibleLightInfo& VisibleLightInfo = VisibleLightInfos[LightSceneInfo.Id];
+
+					const bool bDrawShadows = SortedLightInfo.SortKey.Fields.bShadowed;
+					if (!bDrawShadows || SortedLightInfo.SortKey.Fields.LightType == LightType_Directional)
+					{
+						continue;
+					}
+
+					const ELightOcclusionType OcclusionType = GetLightOcclusionType(LightSceneProxy, ViewFamily);
+					if (OcclusionType != ELightOcclusionType::Shadowmap)
+					{
+						continue;
+					}
+
+					const bool bDrawLightFunction = SortedLightInfo.SortKey.Fields.bLightFunction && (!bUseLightFunctionAtlas || !SortedLightInfo.bIsCompatibleWithLightFunctionAtlas);
+					const bool bDrawPreviewIndicator = ViewFamily.EngineShowFlags.PreviewShadowsIndicator && !LightSceneInfo.IsPrecomputedLightingValid() && LightSceneProxy.HasStaticShadowing();
+					const bool bDrawFirstPersonSelfShadow = ShouldRenderFirstPersonSelfShadowForLight(*this, ViewFamily, Views, LightSceneInfo);
+
+					if (bDrawLightFunction || bDrawPreviewIndicator || bDrawFirstPersonSelfShadow || bShouldHeterogeneousVolumesCastShadows)
+					{
+						continue;
+					}
+
+					const bool bElideScreenShadowMask =
+						CVarOnePassProjectionSkipScreenShadowMask.GetValueOnRenderThread() != 0 &&
+						ShadowSceneRenderer.UsePackedShadowMaskBits() &&
+						VisibleLightInfo.ContainsOnlyVirtualShadowMaps();
+					if (bElideScreenShadowMask || !LightSceneInfo.ShouldRenderLight(View))
+					{
+						continue;
+					}
+
+					bool bHasProjectableShadow = false;
+					bool bHasUnsupportedShadow = false;
+					bool bHasOnePassPointLightShadow = false;
+					for (const FProjectedShadowInfo* Shadow : VisibleLightInfo.ShadowsToProject)
+					{
+						if (Shadow->bRayTracedDistanceField || Shadow->HasVirtualShadowMap())
+						{
+							bHasUnsupportedShadow = true;
+							break;
+						}
+						if (Shadow->bAllocated && Shadow->FadeAlphas[0] > 1.0f / 256.0f)
+						{
+							bHasProjectableShadow = true;
+							bHasOnePassPointLightShadow |= Shadow->bOnePassPointLightShadow;
+						}
+					}
+					if (!bHasProjectableShadow || bHasUnsupportedShadow)
+					{
+						continue;
+					}
+
+					FIntRect ScissorRect;
+					if (!LightSceneProxy.GetScissorRect(ScissorRect, View, View.ViewRect))
+					{
+						ScissorRect = View.ViewRect;
+					}
+					if (ScissorRect.Min.X >= ScissorRect.Max.X || ScissorRect.Min.Y >= ScissorRect.Max.Y)
+					{
+						continue;
+					}
+
+					FIntRect PaddedRect = ScissorRect;
+					PaddedRect.InflateRect(1);
+					PaddedRect.Clip(View.ViewRect);
+
+					EligibleLights.Add(FBatchedShadowedLocalLight{
+						LightIndex,
+						&LightSceneInfo,
+						SortedLightInfo.bIsCompatibleWithLightFunctionAtlas,
+						bHasOnePassPointLightShadow,
+						PaddedRect,
+						INDEX_NONE
+					});
+				}
+
+				// Batch whenever at least 2 classic-shadowed local lights are present.
+				if (EligibleLights.Num() >= 2)
+				{
+					// Sort largest screen-space scissor rects first (First-Fit Decreasing) to minimize slot fragmentation and wave count.
+					EligibleLights.Sort([](const FBatchedShadowedLocalLight& A, const FBatchedShadowedLocalLight& B)
+					{
+						return A.PaddedScissorRect.Area() > B.PaddedScissorRect.Area();
+					});
+
+					if (BatchedShadowedLightMask.Num() == 0)
+					{
+						BatchedShadowedLightMask.Init(false, MegaLightsLightStart - UnbatchedLightStart);
+					}
+					for (const FBatchedShadowedLocalLight& Entry : EligibleLights)
+					{
+						BatchedShadowedLightMask[Entry.LightIndex - UnbatchedLightStart] = true;
+					}
+
+					const int32 MaxMasks = IsMobilePlatform(ViewFamily.GetShaderPlatform())
+						? 1
+						: FMath::Clamp(CVarBatchShadowedLocalLightsMaxMasks.GetValueOnRenderThread(), 1, 24);
+					const FRDGTextureDesc ShadowMaskDesc = CreateShadowMaskDesc();
+
+					TArray<int32, SceneRenderingAllocator> Remaining;
+					Remaining.Reserve(EligibleLights.Num());
+					for (int32 i = 0; i < EligibleLights.Num(); ++i)
+					{
+						Remaining.Add(i);
+					}
+
+					TArray<int32, SceneRenderingAllocator> NextRemaining;
+					TArray<int32, SceneRenderingAllocator> WaveLights;
+					TArray<TArray<int32, SceneRenderingAllocator>, TInlineAllocator<24>> SlotLightLists;
+					TArray<FRDGTextureRef, TInlineAllocator<24>> SlotMasks;
+
+					int32 WaveIndex = 0;
+					while (Remaining.Num() > 0)
+					{
+						RDG_EVENT_SCOPE(GraphBuilder, "BatchedShadowedLocalLights_Wave%d", WaveIndex);
+						++WaveIndex;
+
+						NextRemaining.Reset();
+						WaveLights.Reset();
+						SlotLightLists.Reset();
+						SlotMasks.Reset();
+
+						for (int32 EntryIdx : Remaining)
+						{
+							FBatchedShadowedLocalLight& Entry = EligibleLights[EntryIdx];
+							int32 AssignedSlot = INDEX_NONE;
+
+							for (int32 Slot = 0; Slot < SlotLightLists.Num(); ++Slot)
+							{
+								bool bOverlaps = false;
+								for (int32 OtherIdx : SlotLightLists[Slot])
+								{
+									if (Entry.PaddedScissorRect.Intersect(EligibleLights[OtherIdx].PaddedScissorRect))
+									{
+										bOverlaps = true;
+										break;
+									}
+								}
+								if (!bOverlaps)
+								{
+									AssignedSlot = Slot;
+									break;
+								}
+							}
+
+							if (AssignedSlot == INDEX_NONE && SlotLightLists.Num() < MaxMasks)
+							{
+								AssignedSlot = SlotLightLists.Num();
+								SlotLightLists.AddDefaulted();
+							}
+
+							if (AssignedSlot != INDEX_NONE)
+							{
+								Entry.SlotIndex = AssignedSlot;
+								SlotLightLists[AssignedSlot].Add(EntryIdx);
+								WaveLights.Add(EntryIdx);
+							}
+							else
+							{
+								NextRemaining.Add(EntryIdx);
+							}
+						}
+
+						// Phase A: Project all disjoint lights per transient ShadowMask slot.
+						// Fresh transient textures clear to white in hardware via EClear on first write (0 ClearQuad passes),
+						// and grouping 2D/Spot/Rect vs Cubemap projections lets RDG merge each slot into 1-2 Metal render passes.
+						SlotMasks.SetNum(SlotLightLists.Num());
+						for (int32 Slot = 0; Slot < SlotLightLists.Num(); ++Slot)
+						{
+							SlotMasks[Slot] = GraphBuilder.CreateTexture(ShadowMaskDesc, TEXT("BatchedShadowMaskTexture"));
+							FShadowMaskTexture SlotShadowMask(SlotMasks[Slot]);
+							FShadowMaskTexture NullShadowMask{};
+
+							RDG_EVENT_SCOPE(GraphBuilder, "ShadowMaskSlot%d(Lights=%d)", Slot, SlotLightLists[Slot].Num());
+
+							// First project non-cubemap (2D/Spot/Rect) shadows, then cubemap point shadows for optimal RDG pass merging.
+							for (int32 PassKind = 0; PassKind < 2; ++PassKind)
+							{
+								const bool bWantOnePassPoint = (PassKind == 1);
+								for (int32 EntryIdx : SlotLightLists[Slot])
+								{
+									const FBatchedShadowedLocalLight& Entry = EligibleLights[EntryIdx];
+									if (Entry.bHasOnePassPointLightShadow != bWantOnePassPoint)
+									{
+										continue;
+									}
+									INC_DWORD_STAT(STAT_NumShadowedLights);
+									FScopeCycleCounter Context(Entry.LightSceneInfo->Proxy->GetStatId());
+									RenderDeferredShadowProjections(GraphBuilder, SceneTextures, Entry.LightSceneInfo, SlotShadowMask, NullShadowMask);
+								}
+							}
+						}
+
+						// Phase B: Draw all wave lights consecutively into SceneColor so RDG merges them into ONE SceneColor render pass.
+						{
+							RDG_EVENT_SCOPE(GraphBuilder, "BatchedShadowedLightsDraw(Lights=%d)", WaveLights.Num());
+							SCOPED_GPU_MASK(GraphBuilder.RHICmdList, View.GPUMask);
+							for (int32 EntryIdx : WaveLights)
+							{
+								const FBatchedShadowedLocalLight& Entry = EligibleLights[EntryIdx];
+								FScopeCycleCounter Context(Entry.LightSceneInfo->Proxy->GetStatId());
+								RenderLight(
+									GraphBuilder, Scene, View, SceneTextures, Entry.LightSceneInfo,
+									SlotMasks[Entry.SlotIndex], LightingChannelsTexture, false /*bRenderOverlap*/, true /*bCloudShadow*/, Entry.bIsCompatibleWithLightFunctionAtlas,
+									VirtualShadowMapArray.GetUniformBuffer(0), ShadowSceneRenderer.VirtualShadowMapMaskBits, INDEX_NONE);
+							}
+						}
+
+						Swap(Remaining, NextRemaining);
+					}
+				}
+			}
+
 			for (int32 LightIndex = UnbatchedLightStart; LightIndex < MegaLightsLightStart; LightIndex++)
 			{
+				if (BatchedShadowedLightMask.Num() > 0 && BatchedShadowedLightMask[LightIndex - UnbatchedLightStart])
+				{
+					continue;
+				}
 				const FSortedLightSceneInfo& SortedLightInfo = SortedLights[LightIndex];
 				const FLightSceneInfo& LightSceneInfo = *SortedLightInfo.LightSceneInfo;
 				const FLightSceneProxy& LightSceneProxy = *LightSceneInfo.Proxy;
@@ -3238,6 +3779,10 @@ static void InternalRenderLight(
 				RHICmdList.SetDepthBounds(FarDepth, NearDepth);
 			}
 
+			// Clip radial light geometry to the light's exact screen scissor rect (matching ClearQuad and ShadowProjection)
+			// so packed shadow-mask slots never bleed across adjacent lights and overhanging sphere/cone triangles are culled.
+			const bool bSetScissor = LightSceneInfo->Proxy->SetScissorRect(RHICmdList, View, View.ViewRect);
+
 			if( LightType == LightType_Point || LightType == LightType_Rect )
 			{
 				// Apply the point or spot light with some approximate bounding geometry,
@@ -3247,6 +3792,11 @@ static void InternalRenderLight(
 			else if (LightType == LightType_Spot)
 			{
 				StencilingGeometry::DrawCone(RHICmdList);
+			}
+
+			if (bSetScissor)
+			{
+				RHICmdList.SetScissorRect(false, 0, 0, 0, 0);
 			}
 		}
 	});
@@ -3264,6 +3814,395 @@ BEGIN_SHADER_PARAMETER_STRUCT(FRenderLightParameters, )
 	SHADER_PARAMETER_STRUCT_INCLUDE(FSubstrateTileParameter, SubstrateTileComplex)
 	SHADER_PARAMETER_STRUCT_INCLUDE(FSubstrateTileParameter, SubstrateTileSpectialComplex)
 END_SHADER_PARAMETER_STRUCT()
+
+/** RDG pass parameters for rendering all inline-shadowed local lights in one merged SceneColor render pass. */
+BEGIN_SHADER_PARAMETER_STRUCT(FInlineShadowedLocalLightsBatchParameters, )
+	SHADER_PARAMETER_RDG_UNIFORM_BUFFER(FSceneTextureUniformParameters, SceneTextures)
+	SHADER_PARAMETER_RDG_UNIFORM_BUFFER(FForwardLightUniformParameters, ForwardLightStruct)
+	SHADER_PARAMETER_STRUCT_REF(FViewUniformShaderParameters, View)
+	SHADER_PARAMETER_RDG_UNIFORM_BUFFER(FLightFunctionAtlasGlobalParameters, LightFunctionAtlas)
+	SHADER_PARAMETER_RDG_TEXTURE(Texture2D, LightingChannelsTexture)
+	SHADER_PARAMETER_RDG_UNIFORM_BUFFER(FDeferredLightUniformStruct, DummyDeferredLight)
+	RDG_TEXTURE_ACCESS_ARRAY(ShadowTextures)
+	RENDER_TARGET_BINDING_SLOTS()
+END_SHADER_PARAMETER_STRUCT()
+
+/** Tightens a RectLight's sphere scissor rect to its exact front-hemisphere OBB screen bounds when safely in front of the camera near plane. */
+static bool RefineRectLightFrontHemisphereScissor(
+	const FLightSceneProxy* LightProxy,
+	const FViewInfo& View,
+	FIntRect& InOutScissorRect)
+{
+	if (!View.IsPerspectiveProjection())
+	{
+		return true;
+	}
+
+	const FVector Origin = LightProxy->GetOrigin();
+	const double Radius = (double)LightProxy->GetRadius();
+	const FVector Dir = LightProxy->GetDirection();
+	const FVector ViewOrigin = View.ViewMatrices.GetViewOrigin();
+	const double NearPad = (double)View.NearClippingDistance * 2.0 + 4.0;
+
+	// If the camera is inside or near the front hemisphere, keep the conservative sphere scissor rect.
+	const FVector CamOffset = ViewOrigin - Origin;
+	if (FVector::DotProduct(CamOffset, Dir) >= -NearPad && CamOffset.SizeSquared() <= FMath::Square(Radius + NearPad))
+	{
+		return true;
+	}
+
+	FVector AxisY, AxisZ;
+	Dir.FindBestAxisVectors(AxisY, AxisZ);
+
+	const FMatrix& ViewProj = View.ViewMatrices.GetWorldToClip();
+	const double ViewW = (double)View.ViewRect.Width();
+	const double ViewH = (double)View.ViewRect.Height();
+	const double ViewMinX = (double)View.ViewRect.Min.X;
+	const double ViewMinY = (double)View.ViewRect.Min.Y;
+	const double MinClipW = FMath::Max(1.0, (double)View.NearClippingDistance);
+
+	double MinX = (double)View.ViewRect.Max.X;
+	double MinY = (double)View.ViewRect.Max.Y;
+	double MaxX = ViewMinX;
+	double MaxY = ViewMinY;
+
+	for (int32 CornerIdx = 0; CornerIdx < 8; ++CornerIdx)
+	{
+		const double OffsetX = (CornerIdx & 1) ? Radius : 0.0;
+		const double OffsetY = (CornerIdx & 2) ? Radius : -Radius;
+		const double OffsetZ = (CornerIdx & 4) ? Radius : -Radius;
+		const FVector WorldCorner = Origin + Dir * OffsetX + AxisY * OffsetY + AxisZ * OffsetZ;
+
+		const FVector4 Clip = ViewProj.TransformFVector4(FVector4(WorldCorner, 1.0));
+		if (Clip.W <= MinClipW)
+		{
+			// Straddles near plane: keep the exact sphere scissor rect.
+			return true;
+		}
+		const double InvW = 1.0 / Clip.W;
+		const double ScreenX = ViewMinX + (Clip.X * InvW * 0.5 + 0.5) * ViewW;
+		const double ScreenY = ViewMinY + (-Clip.Y * InvW * 0.5 + 0.5) * ViewH;
+		MinX = FMath::Min(MinX, ScreenX);
+		MinY = FMath::Min(MinY, ScreenY);
+		MaxX = FMath::Max(MaxX, ScreenX);
+		MaxY = FMath::Max(MaxY, ScreenY);
+	}
+
+	const FIntRect HemiRect(
+		FMath::Clamp(FMath::FloorToInt(MinX) - 2, View.ViewRect.Min.X, View.ViewRect.Max.X),
+		FMath::Clamp(FMath::FloorToInt(MinY) - 2, View.ViewRect.Min.Y, View.ViewRect.Max.Y),
+		FMath::Clamp(FMath::CeilToInt(MaxX) + 2, View.ViewRect.Min.X, View.ViewRect.Max.X),
+		FMath::Clamp(FMath::CeilToInt(MaxY) + 2, View.ViewRect.Min.Y, View.ViewRect.Max.Y));
+
+	InOutScissorRect.Clip(HemiRect);
+	return InOutScissorRect.Width() > 0 && InOutScissorRect.Height() > 0;
+}
+
+static void RenderInlineShadowedLocalLightsBatch(
+	FRDGBuilder& GraphBuilder,
+	const FScene* Scene,
+	const FViewInfo& View,
+	int32 ViewIndex,
+	const FMinimalSceneTextures& SceneTextures,
+	FRDGTextureRef LightingChannelsTexture,
+	TConstArrayView<FInlineShadowedLocalLightEntry> InlineLights)
+{
+	if (InlineLights.IsEmpty())
+	{
+		return;
+	}
+
+	SCOPE_CYCLE_COUNTER(STAT_DirectLightRenderingTime);
+
+	const bool bSupportAnisotropyPermutation = ShouldRenderAnisotropicLighting(View);
+	const bool bLightFunctionAtlasEnabled = LightFunctionAtlas::IsEnabled(View, ELightFunctionAtlasSystem::DeferredLighting);
+	const FVector PreViewTranslation = View.ViewMatrices.GetPreViewTranslation();
+	const int32 ShadowQuality = FMath::Clamp<int32>(GetShadowQuality(), 1, 5);
+	const FRDGTextureRef BlackDummy = GSystemTextures.GetBlackDummy(GraphBuilder);
+	const FRDGTextureRef EffectiveLightingChannels = LightingChannelsTexture ? LightingChannelsTexture : GSystemTextures.GetZeroUIntDummy(GraphBuilder);
+	const TRDGUniformBufferRef<FLightFunctionAtlasGlobalParameters> LightFunctionAtlasUB = LightFunctionAtlas::BindGlobalParameters(GraphBuilder, View);
+	const TRDGUniformBufferRef<FDeferredLightUniformStruct> DummyDeferredLightUB = CreateDeferredLightUniformBuffer(GraphBuilder, View, *InlineLights[0].LightSceneInfo);
+
+	struct FInlineLightDrawItem
+	{
+		const FLightSceneInfo* LightSceneInfo;
+		FSphere LightBounds;
+		ELightComponentType LightType;
+		bool bCameraInsideLightGeometry;
+		bool bUseScissor;
+		FIntRect ScissorRect;
+		TShaderMapRef<FDeferredLightInlineShadowPS> PixelShader;
+		FDeferredLightInlineShadowPS::FParameters PS;
+		FDeferredLightUniformStruct DeferredLightUniforms;
+		FDeferredLightVS::FParameters VS;
+
+		FInlineLightDrawItem(TShaderMapRef<FDeferredLightInlineShadowPS> InPixelShader)
+			: PixelShader(InPixelShader)
+		{}
+	};
+
+	auto* DrawItems = GraphBuilder.AllocObject<TArray<FInlineLightDrawItem, SceneRenderingAllocator>>();
+	DrawItems->Reserve(InlineLights.Num());
+
+	FInlineShadowedLocalLightsBatchParameters* BatchParams = GraphBuilder.AllocParameters<FInlineShadowedLocalLightsBatchParameters>();
+	BatchParams->SceneTextures = SceneTextures.UniformBuffer;
+	BatchParams->ForwardLightStruct = View.ForwardLightingResources.ForwardLightUniformBuffer;
+	BatchParams->View = View.ViewUniformBuffer;
+	BatchParams->LightFunctionAtlas = LightFunctionAtlasUB;
+	BatchParams->LightingChannelsTexture = EffectiveLightingChannels;
+	BatchParams->DummyDeferredLight = DummyDeferredLightUB;
+	BatchParams->RenderTargets[0] = FRenderTargetBinding(SceneTextures.Color.Target, ERenderTargetLoadAction::ELoad);
+	if (UseSeparatedSubsurfaceDiffuse(View.GetShaderPlatform()))
+	{
+		BatchParams->RenderTargets[1] = FRenderTargetBinding(View.GetSceneTextures().SeparatedSubsurfaceDiffuse, ERenderTargetLoadAction::ELoad);
+	}
+	if (SceneTextures.Depth.Target)
+	{
+		BatchParams->RenderTargets.DepthStencil = FDepthStencilBinding(SceneTextures.Depth.Target, ERenderTargetLoadAction::ELoad, ERenderTargetLoadAction::ELoad, FExclusiveDepthStencil::DepthRead_StencilRead);
+	}
+
+	TSet<FRDGTextureRef, DefaultKeyFuncs<FRDGTextureRef>, SceneRenderingSetAllocator> RegisteredShadowTextures;
+	auto RegisterShadowTex = [&BatchParams, &RegisteredShadowTextures](FRDGTextureRef Tex)
+	{
+		if (Tex != nullptr)
+		{
+			bool bAlreadyInSet = false;
+			RegisteredShadowTextures.Add(Tex, &bAlreadyInSet);
+			if (!bAlreadyInSet)
+			{
+				BatchParams->ShadowTextures.Emplace(Tex, ERHIAccess::SRVGraphics);
+			}
+		}
+	};
+	RegisterShadowTex(BlackDummy);
+
+	for (const FInlineShadowedLocalLightEntry& Entry : InlineLights)
+	{
+		const FLightSceneInfo* LightSceneInfo = Entry.LightSceneInfo;
+		const FProjectedShadowInfo* ShadowInfo = Entry.ShadowInfo;
+		if (!LightSceneInfo->ShouldRenderLight(View))
+		{
+			continue;
+		}
+
+		const FLightSceneProxy* RESTRICT LightProxy = LightSceneInfo->Proxy;
+		const ELightComponentType LightType = (ELightComponentType)LightProxy->GetLightType();
+
+		FIntRect ScissorRect = View.ViewRect;
+		bool bUseScissor = LightProxy->GetScissorRect(ScissorRect, View, View.ViewRect);
+		if (LightType == LightType_Rect)
+		{
+			if (!RefineRectLightFrontHemisphereScissor(LightProxy, View, ScissorRect))
+			{
+				continue;
+			}
+			bUseScissor = (ScissorRect != View.ViewRect);
+		}
+
+		INC_DWORD_STAT(STAT_NumLightsUsingStandardDeferred);
+
+		const bool bOnePassPoint = ShadowInfo->bOnePassPointLightShadow;
+		const bool bUseIESTexture = View.Family->EngineShowFlags.TexturedLightProfiles && (LightProxy->GetIESTextureResource() != nullptr);
+		const bool bUseSourceTexture = LightProxy->IsRectLight() && LightProxy->HasSourceTexture();
+		const bool bUseLightFunctionAtlas =
+			bLightFunctionAtlasEnabled && LightProxy->HasValidLightFunctionAtlasSlot() &&
+			LightProxy->GetLightFunctionMaterial() != nullptr && Entry.bIsCompatibleWithLightFunctionAtlas;
+		const bool bUseAnisotropy = bSupportAnisotropyPermutation && !LightProxy->IsRectLight();
+		float EffectiveContactShadowLength = 0.0f;
+		bool bContactShadowLengthInWS = false;
+		float ContactShadowCastingIntensity = 0.0f;
+		float ContactShadowNonCastingIntensity = 0.0f;
+		GetLightContactShadowParameters(LightProxy, EffectiveContactShadowLength, bContactShadowLengthInWS, ContactShadowCastingIntensity, ContactShadowNonCastingIntensity);
+		constexpr uint32 InlineSimpleShadingModelsAllowedMask =
+			(1u << MSM_Unlit) |
+			(1u << MSM_DefaultLit) |
+			(1u << MSM_TwoSidedFoliage) |
+			(1u << MSM_SingleLayerWater) |
+			(1u << MSM_ThinTranslucent);
+		const bool bInlineSimpleShadingModelsOnly = !bUseAnisotropy
+			&& !bUseIESTexture
+			&& !bUseLightFunctionAtlas
+			&& !bUseSourceTexture
+			&& EffectiveContactShadowLength <= 0.0f
+			&& ((View.ShadingModelMaskInView & ~InlineSimpleShadingModelsAllowedMask) == 0);
+
+		FDeferredLightInlineShadowPS::FPermutationDomain PermutationVector;
+		PermutationVector.Set<FDeferredLightInlineShadowPS::FSourceShapeDim>(LightProxy->IsRectLight() ? 2 : 1);
+		PermutationVector.Set<FDeferredLightInlineShadowPS::FSourceTextureDim>(bUseSourceTexture);
+		PermutationVector.Set<FDeferredLightInlineShadowPS::FIESProfileDim>(bUseIESTexture);
+		PermutationVector.Set<FDeferredLightInlineShadowPS::FLightFunctionAtlasDim>(bUseLightFunctionAtlas);
+		PermutationVector.Set<FDeferredLightInlineShadowPS::FLightingChannelsDim>(View.bUsesLightingChannels);
+		PermutationVector.Set<FDeferredLightInlineShadowPS::FAnistropicMaterials>(bUseAnisotropy);
+		PermutationVector.Set<FDeferredLightInlineShadowPS::FInlineShadowModeDim>(bOnePassPoint ? 2 : 1);
+		PermutationVector.Set<FDeferredLightInlineShadowPS::FShadowQualityDim>(ShadowQuality);
+		PermutationVector.Set<FDeferredLightInlineShadowPS::FSimpleShadingModelsOnly>(bInlineSimpleShadingModelsOnly);
+
+		TShaderMapRef<FDeferredLightInlineShadowPS> PixelShader(View.ShaderMap, PermutationVector);
+		FInlineLightDrawItem& Item = DrawItems->Emplace_GetRef(PixelShader);
+		Item.LightSceneInfo = LightSceneInfo;
+		Item.LightBounds = LightProxy->GetBoundingSphere();
+		Item.LightType = LightType;
+		Item.bCameraInsideLightGeometry = ((FVector)View.ViewMatrices.GetViewOrigin() - Item.LightBounds.Center).SizeSquared() < FMath::Square(Item.LightBounds.W * 1.05f + View.NearClippingDistance * 2.0f)
+			|| !View.IsPerspectiveProjection();
+		Item.bUseScissor = bUseScissor;
+		Item.ScissorRect = ScissorRect;
+		Item.DeferredLightUniforms = GetDeferredLightParameters(View, *LightSceneInfo, bLightFunctionAtlasEnabled);
+		Item.VS = FDeferredLightVS::GetParameters(View, LightSceneInfo);
+
+		FDeferredLightInlineShadowPS::FParameters& PS = Item.PS;
+		PS.SceneTextures = SceneTextures.UniformBuffer;
+		PS.ForwardLightStruct = View.ForwardLightingResources.ForwardLightUniformBuffer;
+		PS.View = View.ViewUniformBuffer;
+		PS.DeferredLight = DummyDeferredLightUB;
+		PS.LightFunctionAtlas = LightFunctionAtlasUB;
+		PS.bLightingChannelEnabled = LightingChannelsTexture ? 1u : 0u;
+		PS.LightingChannelsTexture = EffectiveLightingChannels;
+		PS.LightingChannelsSampler = TStaticSamplerState<SF_Point, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
+		PS.InlineShadowFadeFraction = ShadowInfo->FadeAlphas[ViewIndex];
+		PS.InlineShadowSharpen = LightProxy->GetShadowSharpen() * 7.0f + 1.0f;
+		PS.InlineLightPositionAndInvRadius = FVector4f(FVector3f((FVector)LightProxy->GetPosition() + PreViewTranslation), 1.0f / LightProxy->GetRadius());
+		PS.ShadowDepthTextureSampler = TStaticSamplerState<SF_Point, AM_Clamp, AM_Clamp, AM_Clamp>::GetRHI();
+
+		if (bOnePassPoint)
+		{
+			PS.ShadowDepthTexture = BlackDummy;
+			PS.SoftTransitionScale = FVector3f::ZeroVector;
+			PS.ShadowBufferSize = FVector4f(1.0f, 1.0f, 1.0f, 1.0f);
+			PS.InlineScreenToShadowMatrix = FMatrix44f::Identity;
+			PS.InlineProjectionDepthBiasParameters = FVector4f::Zero();
+			PS.InlineShadowTileMinMax = FVector4f(0.0f, 0.0f, 1.0f, 1.0f);
+			PS.InlinePerObjectShadowFadeStart = 0.0f;
+			PS.InlineInvPerObjectShadowFadeLength = 0.0f;
+
+			GetOnePassPointShadowProjectionParameters(GraphBuilder, ShadowInfo, PS.OnePassPointShadow);
+			RegisterShadowTex(PS.OnePassPointShadow.ShadowDepthCubeTexture);
+			RegisterShadowTex(PS.OnePassPointShadow.ShadowDepthCubeTexture2);
+			PS.InlinePointLightDepthBias = FVector3f(ShadowInfo->GetShaderDepthBias(), ShadowInfo->GetShaderSlopeDepthBias(), ShadowInfo->GetShaderMaxSlopeDepthBias());
+		}
+		else
+		{
+			const FIntPoint ShadowBufferResolution = ShadowInfo->GetShadowBufferResolution();
+			const float InvResX = 1.0f / float(ShadowBufferResolution.X);
+			const float InvResY = 1.0f / float(ShadowBufferResolution.Y);
+
+			PS.ShadowDepthTexture = GraphBuilder.RegisterExternalTexture(ShadowInfo->RenderTargets.DepthTarget);
+			RegisterShadowTex(PS.ShadowDepthTexture);
+			PS.SoftTransitionScale = FVector3f(0.0f, 0.0f, 1.0f / ShadowInfo->ComputeTransitionSize());
+			PS.ShadowBufferSize = FVector4f(float(ShadowBufferResolution.X), float(ShadowBufferResolution.Y), InvResX, InvResY);
+			PS.InlineScreenToShadowMatrix = FMatrix44f(ShadowInfo->GetScreenToShadowMatrix(View));
+			PS.InlineProjectionDepthBiasParameters = FVector4f(
+				ShadowInfo->GetShaderDepthBias(),
+				ShadowInfo->GetShaderSlopeDepthBias(),
+				ShadowInfo->GetShaderReceiverDepthBias(),
+				ShadowInfo->MaxSubjectZ - ShadowInfo->MinSubjectZ);
+			PS.InlineShadowTileMinMax = FVector4f(
+				float(ShadowInfo->BorderSize + ShadowInfo->X) * InvResX,
+				float(ShadowInfo->BorderSize + ShadowInfo->Y) * InvResY,
+				float(ShadowInfo->BorderSize + ShadowInfo->X + ShadowInfo->ResolutionX) * InvResX,
+				float(ShadowInfo->BorderSize + ShadowInfo->Y + ShadowInfo->ResolutionY) * InvResY);
+			PS.InlinePerObjectShadowFadeStart = ShadowInfo->PerObjectShadowFadeStart;
+			PS.InlineInvPerObjectShadowFadeLength = ShadowInfo->InvPerObjectShadowFadeLength;
+
+			GetOnePassPointShadowProjectionParameters(GraphBuilder, nullptr, PS.OnePassPointShadow);
+			RegisterShadowTex(PS.OnePassPointShadow.ShadowDepthCubeTexture);
+			RegisterShadowTex(PS.OnePassPointShadow.ShadowDepthCubeTexture2);
+			PS.InlinePointLightDepthBias = FVector3f::ZeroVector;
+		}
+	}
+
+	if (DrawItems->IsEmpty())
+	{
+		return;
+	}
+
+	// Sort draws by (PixelShader, bCameraInsideLightGeometry, LightType) to minimize Metal PSO, depth-stencil, and geometry VB switches.
+	DrawItems->Sort([](const FInlineLightDrawItem& A, const FInlineLightDrawItem& B)
+	{
+		const FRHIPixelShader* PsA = A.PixelShader.GetPixelShader();
+		const FRHIPixelShader* PsB = B.PixelShader.GetPixelShader();
+		if (PsA != PsB)
+		{
+			return PsA < PsB;
+		}
+		if (A.bCameraInsideLightGeometry != B.bCameraInsideLightGeometry)
+		{
+			return !A.bCameraInsideLightGeometry && B.bCameraInsideLightGeometry;
+		}
+		return (int32)A.LightType < (int32)B.LightType;
+	});
+
+	FDeferredLightVS::FPermutationDomain PermutationVectorVS;
+	PermutationVectorVS.Set<FDeferredLightVS::FRadialLight>(true);
+	TShaderMapRef<FDeferredLightVS> VertexShader(View.ShaderMap, PermutationVectorVS);
+
+	GraphBuilder.AddPass(
+		RDG_EVENT_NAME("InlineShadowedLocalLights(Lights=%d)", DrawItems->Num()),
+		BatchParams,
+		ERDGPassFlags::Raster,
+		[&View, VertexShader, DrawItems](FRDGAsyncTask, FRHICommandList& RHICmdList)
+	{
+		FGraphicsPipelineStateInitializer BasePSOInit;
+		RHICmdList.ApplyCachedRenderTargets(BasePSOInit);
+		RHICmdList.SetViewport(View.ViewRect.Min.X, View.ViewRect.Min.Y, 0.0f, View.ViewRect.Max.X, View.ViewRect.Max.Y, 1.0f);
+
+		FRHIPixelShader* CurrentPixelShader = nullptr;
+		int32 CurrentInsideFlag = -1;
+		bool bCurrentDepthBounds = false;
+
+		for (const FInlineLightDrawItem& Item : *DrawItems)
+		{
+			FRHIPixelShader* ItemPS = Item.PixelShader.GetPixelShader();
+			const int32 ItemInsideFlag = Item.bCameraInsideLightGeometry ? 1 : 0;
+			if (ItemPS != CurrentPixelShader || ItemInsideFlag != CurrentInsideFlag)
+			{
+				FGraphicsPipelineStateInitializer GraphicsPSOInit = BasePSOInit;
+				const uint32 StencilRef = SetupLightGraphicsPSOState(false, Item.bCameraInsideLightGeometry, View.bReverseCulling, ESubstrateTileType::ECount, GraphicsPSOInit, View.GetShaderPlatform());
+				GraphicsPSOInit.BoundShaderState.VertexShaderRHI = VertexShader.GetVertexShader();
+				GraphicsPSOInit.BoundShaderState.PixelShaderRHI = ItemPS;
+
+				SetGraphicsPipelineState(RHICmdList, GraphicsPSOInit, StencilRef);
+				CurrentPixelShader = ItemPS;
+				CurrentInsideFlag = ItemInsideFlag;
+				bCurrentDepthBounds = GraphicsPSOInit.bDepthBounds;
+			}
+			SetShaderParametersMixed(RHICmdList, Item.PixelShader, ItemPS, Item.PS, Item.DeferredLightUniforms);
+			SetShaderParameters(RHICmdList, VertexShader, VertexShader.GetVertexShader(), Item.VS);
+
+			if (bCurrentDepthBounds)
+			{
+				float NearDepth = 1.f;
+				float FarDepth = 0.f;
+				CalculateLightNearFarDepthFromBounds(View, Item.LightBounds, NearDepth, FarDepth);
+				if (NearDepth <= FarDepth)
+				{
+					NearDepth = 1.0f;
+					FarDepth = 0.0f;
+				}
+				RHICmdList.SetDepthBounds(FarDepth, NearDepth);
+			}
+
+			if (Item.bUseScissor)
+			{
+				RHICmdList.SetScissorRect(true, Item.ScissorRect.Min.X, Item.ScissorRect.Min.Y, Item.ScissorRect.Max.X, Item.ScissorRect.Max.Y);
+			}
+			else
+			{
+				RHICmdList.SetScissorRect(false, 0, 0, 0, 0);
+			}
+
+			if (Item.LightType == LightType_Point || Item.LightType == LightType_Rect)
+			{
+				StencilingGeometry::DrawSphere(RHICmdList);
+			}
+			else if (Item.LightType == LightType_Spot)
+			{
+				StencilingGeometry::DrawCone(RHICmdList);
+			}
+		}
+
+		RHICmdList.SetScissorRect(false, 0, 0, 0, 0);
+	});
+}
 
 /** Shader parameters for Standard Deferred Light pass. */
 BEGIN_SHADER_PARAMETER_STRUCT(FRenderLightOverlapParameters, )

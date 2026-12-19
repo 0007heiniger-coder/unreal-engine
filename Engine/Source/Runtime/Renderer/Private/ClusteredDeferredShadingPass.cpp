@@ -37,12 +37,12 @@
 static FAutoConsoleVariableDeprecated CVarUseClusteredDeferredShadingDep(TEXT("r.UseClusteredDeferredShading"), TEXT("r.UseClusteredDeferredShading_ToBeRemoved"), TEXT("5.7"));
 
 // This is used to switch on and off the clustered deferred shading implementation, that uses the light grid to perform shading.
-int32 GUseClusteredDeferredShading = 0;
+int32 GUseClusteredDeferredShading = 1;
 static FAutoConsoleVariableRef CVarUseClusteredDeferredShading(
 	TEXT("r.UseClusteredDeferredShading_ToBeRemoved"),
 	GUseClusteredDeferredShading,
 	TEXT("NOTE: The clustered deferred shading implementation will be removed in a future release due to low utility and thus use.\n")
-	TEXT("Toggle use of clustered deferred shading for lights that support it. 0 is off (default), 1 is on (also required is SM5 to actually turn on)."),
+	TEXT("Toggle use of clustered deferred shading for lights that support it. 0 is off, 1 is on (default on SM6, also requires SM6 + VSM platform support)."),
 	ECVF_RenderThreadSafe
 );
 
@@ -59,10 +59,9 @@ using namespace LightFunctionAtlas;
 
 bool FDeferredShadingSceneRenderer::ShouldUseClusteredDeferredShading(EShaderPlatform InPlatform) const
 {
-	// The feature level is the same as in the shader compile conditions below, maybe we don't need SM5?
-	// NOTE: should also take into account the conditions for building the light grid, since these 
-	//       shaders might have another feature level.
-	return CVarClusteredDeferredShadingEnableForProject.GetValueOnAnyThread() > 0 && GUseClusteredDeferredShading != 0 && Scene->GetFeatureLevel() >= ERHIFeatureLevel::SM6 && DoesPlatformSupportVirtualShadowMaps(InPlatform);
+	// Clustered deferred shading works for unshadowed local lights on SM6 even when Nanite/VSM are disabled
+	// (ShadowMaskBits binds a dummy zero texture and LocalLight.VirtualShadowMapId == INDEX_NONE skips VSM lookup).
+	return CVarClusteredDeferredShadingEnableForProject.GetValueOnAnyThread() > 0 && GUseClusteredDeferredShading != 0 && Scene->GetFeatureLevel() >= ERHIFeatureLevel::SM6;
 }
 
 bool FDeferredShadingSceneRenderer::AreLightsInLightGrid() const
@@ -110,9 +109,13 @@ class FClusteredShadingPS : public FGlobalShader
 	class FVisualizeLightCullingDim : SHADER_PERMUTATION_BOOL("VISUALIZE_LIGHT_CULLING");
 	class FHairStrandsLighting : SHADER_PERMUTATION_BOOL("USE_HAIR_LIGHTING");
 	class FLightFunctionAtlasDim : SHADER_PERMUTATION_BOOL("USE_LIGHT_FUNCTION_ATLAS");
-	class FRectLight : SHADER_PERMUTATION_BOOL("USE_RECT_LIGHT");
+	// 0 = No rect lights, 1 = Mixed point/spot/rect lights, 2 = Rect lights only (compiles out capsule/spot path)
+	class FRectLightMode : SHADER_PERMUTATION_RANGE_INT("CLUSTERED_RECT_LIGHT_MODE", 0, 3);
 	class FAnistropicMaterials : SHADER_PERMUTATION_BOOL("SUPPORTS_ANISOTROPIC_MATERIALS");
-	using FPermutationDomain = TShaderPermutationDomain<FVisualizeLightCullingDim, FHairStrandsLighting, Substrate::FSubstrateTileType, FLightFunctionAtlasDim, FRectLight, FAnistropicMaterials>;
+	class FVirtualShadowMapMask : SHADER_PERMUTATION_BOOL("USE_VIRTUAL_SHADOW_MAP_MASK");
+	class FIESProfile : SHADER_PERMUTATION_BOOL("USE_IES_PROFILE");
+	class FSimpleShadingModelsOnly : SHADER_PERMUTATION_BOOL("CLUSTERED_SIMPLE_SHADING_MODELS_ONLY");
+	using FPermutationDomain = TShaderPermutationDomain<FVisualizeLightCullingDim, FHairStrandsLighting, Substrate::FSubstrateTileType, FLightFunctionAtlasDim, FRectLightMode, FAnistropicMaterials, FVirtualShadowMapMask, FIESProfile, FSimpleShadingModelsOnly>;
 
 	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
 		SHADER_PARAMETER_RDG_UNIFORM_BUFFER(FForwardLightUniformParameters, ForwardLightStruct)
@@ -143,8 +146,17 @@ class FClusteredShadingPS : public FGlobalShader
 			return false;
 		}
 
-		// Cluster shading requires VSM support
-		if (!DoesPlatformSupportVirtualShadowMaps(Parameters.Platform))
+		// Keep permutation count compact: IES=0, SimpleShadingModelsOnly=1, and RectOnly(2) are only needed for non-Substrate, non-Hair GBuffer passes.
+		const bool bIsNonSubstrateGBuffer = !Substrate::IsSubstrateEnabled() && !PermutationVector.Get<FHairStrandsLighting>();
+		if (!bIsNonSubstrateGBuffer && (!PermutationVector.Get<FIESProfile>() || PermutationVector.Get<FSimpleShadingModelsOnly>() || PermutationVector.Get<FRectLightMode>() == 2))
+		{
+			return false;
+		}
+		if (PermutationVector.Get<FSimpleShadingModelsOnly>() && (PermutationVector.Get<FAnistropicMaterials>() || PermutationVector.Get<FVisualizeLightCullingDim>()))
+		{
+			return false;
+		}
+		if (PermutationVector.Get<FRectLightMode>() == 2 && !PermutationVector.Get<FSimpleShadingModelsOnly>())
 		{
 			return false;
 		}
@@ -160,6 +172,11 @@ class FClusteredShadingPS : public FGlobalShader
         OutEnvironment.SetDefine(TEXT("SSS_SUPPORT_SEPARATED_SUBSURFACE_DIFFUSE"), PlatformSupportsSeparatedSubsurfaceDiffuse(Parameters.Platform) ? 1 : 0);
 		// Occupancy is very poor on this shader - this helps a bit in the mean time
 		OutEnvironment.CompilerFlags.Add(CFLAG_Wave32);
+		if ((IsMetalMobileSM5Platform(Parameters.Platform) || IsAndroidPlatform(Parameters.Platform))
+			&& FDataDrivenShaderPlatformInfo::GetSupportsRealTypes(Parameters.Platform) == ERHIFeatureSupport::RuntimeGuaranteed)
+		{
+			OutEnvironment.CompilerFlags.Add(CFLAG_AllowRealTypes);
+		}
 	}
 
 	static EShaderCompileJobPriority GetOverrideJobPriority()
@@ -201,9 +218,49 @@ static void InternalAddClusteredDeferredShadingPass(
 	const FIntPoint SceneTextureExtent = SceneTextures.Config.Extent;
 	const bool bHairStrands = InputType == EClusterPassInputType::HairStrands;
 	const bool bSubstrate = Substrate::IsSubstrateEnabled() && !bHairStrands;
-	const bool bHasRectLights = SortedLightsSet.bHasRectLights;
-	const bool bLightFunctionAtlas = LightFunctionAtlas::IsEnabled(View, ELightFunctionAtlasSystem::DeferredLighting);	
+
+	// Inspect ONLY the lights actually shaded by ClusteredDeferredShading (0..ClusteredSupportedEnd-1) so shadowed
+	// RectLights / LightFunctions / IES lights in UnbatchedLights do not force heavy uber-shader features into the clustered loop.
+	bool bHasRectLights = false;
+	int32 NumRectLights = 0;
+	bool bHasClusteredLightFunctions = false;
+	bool bHasIESProfiles = false;
+	for (int32 LightIndex = 0; LightIndex < SortedLightsSet.ClusteredSupportedEnd; ++LightIndex)
+	{
+		const FSortedLightSceneInfo& LightInfo = SortedLightsSet.SortedLights[LightIndex];
+		if (LightInfo.SortKey.Fields.LightType == LightType_Rect)
+		{
+			bHasRectLights = true;
+			++NumRectLights;
+		}
+		if (LightInfo.SortKey.Fields.bLightFunction)
+		{
+			bHasClusteredLightFunctions = true;
+		}
+		if (LightInfo.LightSceneInfo && LightInfo.LightSceneInfo->Proxy && LightInfo.LightSceneInfo->Proxy->GetIESTexture() != nullptr)
+		{
+			bHasIESProfiles = true;
+		}
+	}
+	if (bSubstrate || bHairStrands)
+	{
+		bHasIESProfiles = true;
+	}
+	const bool bLightFunctionAtlas = bHasClusteredLightFunctions && LightFunctionAtlas::IsEnabled(View, ELightFunctionAtlasSystem::DeferredLighting);
 	const bool bSupportAnisotropyPermutation = ShouldRenderAnisotropyPass(View) && !Substrate::IsSubstrateEnabled(); // Strata managed anisotropy differently than legacy path. No need for special permutation.
+	const bool bHasVSMShadowMask = ShadowMaskBits != nullptr;
+	constexpr uint32 SimpleShadingModelsAllowedMask =
+		(1u << MSM_Unlit) |
+		(1u << MSM_DefaultLit) |
+		(1u << MSM_TwoSidedFoliage) |
+		(1u << MSM_SingleLayerWater) |
+		(1u << MSM_ThinTranslucent);
+	const bool bSimpleShadingModelsOnly = !bSubstrate
+		&& !bHairStrands
+		&& !bSupportAnisotropyPermutation
+		&& !View.Family->EngineShowFlags.VisualizeLightCulling
+		&& ((View.ShadingModelMaskInView & ~SimpleShadingModelsAllowedMask) == 0);
+	const int32 RectLightMode = !bHasRectLights ? 0 : ((bSimpleShadingModelsOnly && NumRectLights == SortedLightsSet.ClusteredSupportedEnd) ? 2 : 1);
 
 	FClusteredShadingParameters* PassParameters = GraphBuilder.AllocParameters<FClusteredShadingParameters>();
 	FClusteredShadingPS::FParameters* PSParameters = &PassParameters->PS;
@@ -244,10 +301,10 @@ static void InternalAddClusteredDeferredShadingPass(
 	
 	const TCHAR* TileTypeName = ToString(TileType);
 	GraphBuilder.AddPass(
-		RDG_EVENT_NAME("Light::ClusteredDeferredShading(%s,Lights:%d%s%s%s%s)", bHairStrands ? TEXT("HairStrands") : (bSubstrate ? TEXT("Substrate") : TEXT("GBuffer")), SortedLightsSet.ClusteredSupportedEnd, bSubstrate ? TEXT(",Tile:") : TEXT(""), bSubstrate ? TileTypeName : TEXT(""), bLightFunctionAtlas ? TEXT(",LFAtlas") : TEXT(""), bHasRectLights ? TEXT(",RectLight") : TEXT("")),
+		RDG_EVENT_NAME("Light::ClusteredDeferredShading(%s,Lights:%d%s%s%s%s%s%s)", bHairStrands ? TEXT("HairStrands") : (bSubstrate ? TEXT("Substrate") : TEXT("GBuffer")), SortedLightsSet.ClusteredSupportedEnd, bSubstrate ? TEXT(",Tile:") : TEXT(""), bSubstrate ? TileTypeName : TEXT(""), bLightFunctionAtlas ? TEXT(",LFAtlas") : TEXT(""), RectLightMode == 2 ? TEXT(",RectOnly") : (RectLightMode == 1 ? TEXT(",RectLight") : TEXT("")), bHasIESProfiles ? TEXT(",IES") : TEXT(""), bSimpleShadingModelsOnly ? TEXT(",SimpleSM") : TEXT("")),
 		PassParameters,
 		ERDGPassFlags::Raster,
-		[PassParameters, &View, SceneTextureExtent, bHasRectLights, bLightFunctionAtlas, bHairStrands, bSubstrate, bSupportAnisotropyPermutation, TileType, PrimitiveType](FRDGAsyncTask, FRHICommandList& InRHICmdList)
+		[PassParameters, &View, SceneTextureExtent, RectLightMode, bLightFunctionAtlas, bHasIESProfiles, bSimpleShadingModelsOnly, bHairStrands, bSubstrate, bSupportAnisotropyPermutation, bHasVSMShadowMask, TileType, PrimitiveType](FRDGAsyncTask, FRHICommandList& InRHICmdList)
 	{
 		TShaderMapRef<FClusteredShadingVS> HairVertexShader(View.ShaderMap);
 		TShaderMapRef<FPostProcessVS> VertexShader(View.ShaderMap);
@@ -261,9 +318,12 @@ static void InternalAddClusteredDeferredShadingPass(
 		PermutationVector.Set<FClusteredShadingPS::FVisualizeLightCullingDim>(View.Family->EngineShowFlags.VisualizeLightCulling);
 		PermutationVector.Set<FClusteredShadingPS::FHairStrandsLighting>(bHairStrands);
 		PermutationVector.Set<Substrate::FSubstrateTileType>(bSubstrate ? TileType : 0);
-		PermutationVector.Set<FClusteredShadingPS::FRectLight>(bHasRectLights);
+		PermutationVector.Set<FClusteredShadingPS::FRectLightMode>(RectLightMode);
 		PermutationVector.Set<FClusteredShadingPS::FLightFunctionAtlasDim>(bLightFunctionAtlas);
 		PermutationVector.Set<FClusteredShadingPS::FAnistropicMaterials>(bSupportAnisotropyPermutation);
+		PermutationVector.Set<FClusteredShadingPS::FVirtualShadowMapMask>(bHasVSMShadowMask);
+		PermutationVector.Set<FClusteredShadingPS::FIESProfile>(bHasIESProfiles);
+		PermutationVector.Set<FClusteredShadingPS::FSimpleShadingModelsOnly>(bSimpleShadingModelsOnly);
 		TShaderMapRef<FClusteredShadingPS> PixelShader(View.ShaderMap, PermutationVector);
 		{
 			FGraphicsPipelineStateInitializer GraphicsPSOInit;

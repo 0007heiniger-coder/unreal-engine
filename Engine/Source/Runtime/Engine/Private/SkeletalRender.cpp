@@ -457,6 +457,75 @@ void UpdateRefToLocalMatricesInner(
 	const bool bBoneVisibilityStatesValid = BoneVisibilityStates.Num() == ComponentTransform.Num();
 	const bool bCheckForValidMeshPoseOnLeader = UE::Anim::bUseSafeMeshPoseIndices && bIsLeaderCompValid && !DynamicData.GetLeaderValidMeshPoseTransforms()->IsEmpty();
 
+	// Fast single-pass fused path for standalone skeletons when all required bones are visible.
+	// Avoids double-precision FMatrix44d conversion and eliminates the second cache-busting loop over ReferenceToLocal.
+	if (!bIsLeaderCompValid && !LeaderBoneMappedComponentSpaceTransform && (ExtraRequiredBoneIndices == nullptr || ExtraRequiredBoneIndices->IsEmpty()))
+	{
+		const TArray<FBoneIndexType>& RequiredBoneIndices = LOD.ActiveBoneIndices;
+		const int32 NumRequiredBoneIndices = RequiredBoneIndices.Num();
+		const int32 NumComponentTransforms = ComponentTransform.Num();
+		const FMatrix44f* RESTRICT RefBasesInvData = RefBasesInvMatrix->GetData();
+		FMatrix44f* RESTRICT RefToLocalData = ReferenceToLocal.GetData();
+		const FTransform* RESTRICT ComponentTransformData = ComponentTransform.GetData();
+		const uint8* RESTRICT VisibilityData = bBoneVisibilityStatesValid ? BoneVisibilityStates.GetData() : nullptr;
+#if !UE_BUILD_SHIPPING
+		const bool bCheckVisibility = bBoneVisibilityStatesValid && !GSkinnedMeshForceShowHiddenBones;
+#else
+		const bool bCheckVisibility = bBoneVisibilityStatesValid;
+#endif
+		// Check whether any bone needs hiding (rare) and handle inline if needed.
+		bool bHasHiddenBone = false;
+		if (bCheckVisibility)
+		{
+			for (int32 BoneIndex = 0; BoneIndex < NumRequiredBoneIndices; ++BoneIndex)
+			{
+				const int32 ThisBoneIndex = RequiredBoneIndices[BoneIndex];
+				if (ThisBoneIndex < NumComponentTransforms && VisibilityData[ThisBoneIndex] != BVS_Visible)
+				{
+					bHasHiddenBone = true;
+					break;
+				}
+			}
+		}
+
+		if (!bHasHiddenBone)
+		{
+			if (NumRequiredBoneIndices == NumRefBasesInvMatrix && NumComponentTransforms >= NumRefBasesInvMatrix)
+			{
+				// Fast contiguous path: all bones are active & visible, so no BitsToReset scan needed.
+				for (int32 BoneIndex = 0; BoneIndex < NumRequiredBoneIndices; ++BoneIndex)
+				{
+					const int32 ThisBoneIndex = RequiredBoneIndices[BoneIndex];
+					if (ThisBoneIndex < NumRefBasesInvMatrix)
+					{
+						checkSlow(ComponentTransformData[ThisBoneIndex].IsRotationNormalized());
+						const FMatrix44f CompMat = FTransform3f(ComponentTransformData[ThisBoneIndex]).ToMatrixWithScale();
+						VectorMatrixMultiply(&RefToLocalData[ThisBoneIndex], &RefBasesInvData[ThisBoneIndex], &CompMat);
+					}
+				}
+				return;
+			}
+
+			for (int32 BoneIndex = 0; BoneIndex < NumRequiredBoneIndices; ++BoneIndex)
+			{
+				const int32 ThisBoneIndex = RequiredBoneIndices[BoneIndex];
+				if (ThisBoneIndex < NumRefBasesInvMatrix && ThisBoneIndex < NumComponentTransforms)
+				{
+					checkSlow(ComponentTransformData[ThisBoneIndex].IsRotationNormalized());
+					const FMatrix44f CompMat = FTransform3f(ComponentTransformData[ThisBoneIndex]).ToMatrixWithScale();
+					VectorMatrixMultiply(&RefToLocalData[ThisBoneIndex], &RefBasesInvData[ThisBoneIndex], &CompMat);
+					BitsToReset[ThisBoneIndex] = false;
+				}
+			}
+
+			for (TConstSetBitIterator BitIt(BitsToReset); BitIt; ++BitIt)
+			{
+				RefToLocalData[BitIt.GetIndex()] = FMatrix44f::Identity;
+			}
+			return;
+		}
+	}
+
 	for (int32 RequiredBoneSetIndex = 0; RequiredBoneSets[RequiredBoneSetIndex] != NULL; RequiredBoneSetIndex++)
 	{
 		const TArray<FBoneIndexType>& RequiredBoneIndices = *RequiredBoneSets[RequiredBoneSetIndex];

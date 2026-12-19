@@ -2100,11 +2100,6 @@ void MainPS(
 		TraceContext.TraceDir					= RenderVolumetricCloudParameters.CloudSkyAOTraceDir;
 	}
 
-	FMaterialPixelParameters MaterialParameters = MakeInitializedMaterialPixelParameters();
-	FPixelMaterialInputs PixelMaterialInputs;
-	CalcMaterialParameters(MaterialParameters, PixelMaterialInputs, SvPosition, true);
-
-
 	FCloudLayerParameters CloudLayerParams = GetCloudLayerParams(
 		RenderVolumetricCloudParameters.CloudLayerCenterKm, RenderVolumetricCloudParameters.PlanetRadiusKm,
 		RenderVolumetricCloudParameters.BottomRadiusKm, RenderVolumetricCloudParameters.TopRadiusKm);
@@ -2160,6 +2155,10 @@ void MainPS(
 		OutColor0 = float3(TraceContext.FarDepthKm, 0.0f, 0.0f);
 		return;
 	}
+
+	FMaterialPixelParameters MaterialParameters = MakeInitializedMaterialPixelParameters();
+	FPixelMaterialInputs PixelMaterialInputs;
+	CalcMaterialParameters(MaterialParameters, PixelMaterialInputs, SvPosition, true);
 
 	TMin = max(0.0f, TMin) * KILOMETER_TO_CENTIMETER;
 	TMax = max(0.0f, TMax) * KILOMETER_TO_CENTIMETER;

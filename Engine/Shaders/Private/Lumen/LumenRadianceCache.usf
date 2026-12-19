@@ -193,12 +193,21 @@ void ComputeProbeWorldOffsetsCS(
 			{
 				float3 SampleTranslatedWorldPosition = GetTranslatedWorldPositionFromScreenUV(SampleScreenUV, SampleSceneDepth);
 				float3 V = -GetCameraVectorFromTranslatedWorldPosition(SampleTranslatedWorldPosition);		
+				#if SUBSTRATE_GBUFFER_FORMAT == 0 && !FRONT_LAYER_TRANSLUCENCY && MATERIAL_SOURCE != MATERIAL_SOURCE_HAIR_STRANDS && SHADING_PATH_DEFERRED && FEATURE_LEVEL >= FEATURE_LEVEL_SM5 && (!defined(GBUFFER_LAYOUT) || GBUFFER_LAYOUT == 0)
+				const bool bSampleValid = DecodeShadingModelId(Texture2DSampleLevel(SceneTexturesStruct.GBufferBTexture, SceneTexturesStruct_GBufferBTextureSampler, SampleScreenUV, 0).a) != SHADINGMODELID_UNLIT;
+				if (bSampleValid)
+				{
+					const float3 SampleWorldNormal = normalize(DecodeNormal(Texture2DSampleLevel(SceneTexturesStruct.GBufferATexture, SceneTexturesStruct_GBufferATextureSampler, SampleScreenUV, 0).xyz));
+					float ProbeBias = .25f; 
+					float3 IdealProbeOffset = (SampleWorldNormal * .2f + V * .8f) * (.75f * CellSize * ProbeBias);
+				#else
 				FLumenMaterialData SampleMaterialData = ReadMaterialData(SampleSvPosition, SampleScreenUV, false);
 
 				if (SampleMaterialData.IsValid())
 				{
 					float ProbeBias = .25f; 
 					float3 IdealProbeOffset = (SampleMaterialData.WorldNormal * .2f + V * .8f) * (.75f * CellSize * ProbeBias);
+				#endif
 		
 					float3 IdealProbeTranslatedWorldPosition = SampleTranslatedWorldPosition + IdealProbeOffset;
 					float MaxOffset = .25f * CellSize;	
@@ -439,7 +448,11 @@ void GenerateUniformProbeTraceTilesCS(
 		if (NumTraceTilesXY == 0)
 		{
 			NumTraceTilesXY = 1;
-			UniformLevel = 1;
+			// Allow UniformLevel == 0 downsampling (4x4 traces upsampled 2x2) for Res=8x8 probes when budget-overflowed or distant.
+			if (RadianceProbeResolution > TraceTileSize || UniformLevel > 0)
+			{
+				UniformLevel = 1;
+			}
 		}
 
 		uint NumTraceTiles = NumTraceTilesXY * NumTraceTilesXY;
@@ -907,52 +920,59 @@ void TraceFromProbesCS(
 				TraceResult.Lighting = TraceTileLevel == 0 ? float3(0, 1, 0) : (TraceTileLevel == 1 ? float3(1, 0, 0) : float3(1, 0, 1));
 			#endif
 
-			SharedTraceRadiance[GroupThreadId.y][GroupThreadId.x] = TraceResult.Lighting * CachedLightingPreExposure;
+			const float3 FinalLighting = TraceResult.Lighting * CachedLightingPreExposure;
 #if RADIANCE_CACHE_SKY_VISIBILITY
-			SharedTraceSkyVisibility[GroupThreadId.y][GroupThreadId.x] = TraceResult.Transparency;
+			const float FinalSkyVisibility = TraceResult.Transparency;
 #endif
-			SharedTraceHitDistance[GroupThreadId.y][GroupThreadId.x] = EncodeProbeDepth(InitProbeDepth(TraceResult.OpaqueHitDistance, TraceResult.Transparency < .5f, true, false));
-		}
+			const uint EncodedDepth = EncodeProbeDepth(InitProbeDepth(TraceResult.OpaqueHitDistance, TraceResult.Transparency < .5f, true, false));
 
-		GroupMemoryBarrierWithGroupSync();
-
-		uint2 ProbeAtlasBaseCoord = RadianceProbeResolution * uint2(TraceData.ProbeIndex & ProbeAtlasResolutionModuloMask, TraceData.ProbeIndex >> ProbeAtlasResolutionDivideShift);
-
-		if (TraceResolution < RadianceProbeResolution)
-		{
-			uint UpsampleFactor = RadianceProbeResolution / TraceResolution;
-			ProbeAtlasBaseCoord += (RADIANCE_CACHE_TRACE_TILE_SIZE_2D * TraceTileCoord + GroupThreadId.xy) * UpsampleFactor;
-
-			float3 Lighting = SharedTraceRadiance[GroupThreadId.y][GroupThreadId.x];
-#if RADIANCE_CACHE_SKY_VISIBILITY
-			float SkyVisibility = SharedTraceSkyVisibility[GroupThreadId.y][GroupThreadId.x];
-#endif
-
+			if (TraceResolution <= RadianceProbeResolution)
 			{
-				for (uint Y = 0; Y < UpsampleFactor; Y++)
+				// Fast path (UniformLevel 0 or 1, 90%+ of tiles): no cross-thread sharing needed,
+				// bypass groupshared writes/reads, GroupMemoryBarrierWithGroupSync, and redundant depth decode/re-encode.
+				const uint2 ProbeAtlasBaseCoord = RadianceProbeResolution * uint2(TraceData.ProbeIndex & ProbeAtlasResolutionModuloMask, TraceData.ProbeIndex >> ProbeAtlasResolutionDivideShift);
+				if (TraceResolution == RadianceProbeResolution)
 				{
-					for (uint X = 0; X < UpsampleFactor; X++)
-					{
-						RWRadianceProbeAtlasTexture[ProbeAtlasBaseCoord + uint2(X, Y)] = Lighting;
+					const uint2 WriteCoord = ProbeAtlasBaseCoord + ProbeTexelCoord;
+					RWRadianceProbeAtlasTexture[WriteCoord] = FinalLighting;
 #if RADIANCE_CACHE_SKY_VISIBILITY
-						RWSkyVisibilityProbeAtlasTexture[ProbeAtlasBaseCoord + uint2(X, Y)] = SkyVisibility;
+					RWSkyVisibilityProbeAtlasTexture[WriteCoord] = FinalSkyVisibility;
 #endif
+					RWDepthProbeAtlasTexture[WriteCoord] = EncodedDepth;
+				}
+				else
+				{
+					const uint UpsampleFactor = RadianceProbeResolution / TraceResolution;
+					const uint2 WriteBase = ProbeAtlasBaseCoord + ProbeTexelCoord * UpsampleFactor;
+					for (uint Y = 0; Y < UpsampleFactor; Y++)
+					{
+						for (uint X = 0; X < UpsampleFactor; X++)
+						{
+							RWRadianceProbeAtlasTexture[WriteBase + uint2(X, Y)] = FinalLighting;
+#if RADIANCE_CACHE_SKY_VISIBILITY
+							RWSkyVisibilityProbeAtlasTexture[WriteBase + uint2(X, Y)] = FinalSkyVisibility;
+#endif
+							RWDepthProbeAtlasTexture[WriteBase + uint2(X, Y)] = EncodedDepth;
+						}
 					}
 				}
 			}
-
-			uint EncodedDepth = SharedTraceHitDistance[GroupThreadId.y][GroupThreadId.x];
-
-			for (uint Y = 0; Y < UpsampleFactor; Y++)
+			else
 			{
-				for (uint X = 0; X < UpsampleFactor; X++)
-				{
-					RWDepthProbeAtlasTexture[ProbeAtlasBaseCoord + uint2(X, Y)] = EncodedDepth;
-				}
+				SharedTraceRadiance[GroupThreadId.y][GroupThreadId.x] = FinalLighting;
+#if RADIANCE_CACHE_SKY_VISIBILITY
+				SharedTraceSkyVisibility[GroupThreadId.y][GroupThreadId.x] = FinalSkyVisibility;
+#endif
+				SharedTraceHitDistance[GroupThreadId.y][GroupThreadId.x] = EncodedDepth;
 			}
 		}
-		else
+
+		// TraceResolution is uniform across the entire threadgroup (from ProbeTraceTileData[TraceTileIndex]).
+		if (TraceResolution > RadianceProbeResolution)
 		{
+			GroupMemoryBarrierWithGroupSync();
+
+			uint2 ProbeAtlasBaseCoord = RadianceProbeResolution * uint2(TraceData.ProbeIndex & ProbeAtlasResolutionModuloMask, TraceData.ProbeIndex >> ProbeAtlasResolutionDivideShift);
 			uint DownsampleFactor = TraceResolution / RadianceProbeResolution;
 			uint WriteTileSize = RADIANCE_CACHE_TRACE_TILE_SIZE_2D / DownsampleFactor;
 

@@ -283,12 +283,14 @@ void ScreenProbeTraceScreenTexturesCS(
 				// Make the ray slightly longer as distance reported from screen space traces isn't very reliable.
 				// This way we can skip tracing if we reached trace max distance. If not, then the next pass will correct for it using RT pullback bias.
 				float HitDistanceOffset = !bHit && !bUncertain ? 2.0f : 0.0f;
-				float HitDistance = min(sqrt(ComputeRayHitSqrDistance(TranslatedWorldPosition, HitUVz)) + HitDistanceOffset, MaxTraceDistance);
+				float2 HitScreenPosition = (HitUVz.xy - View.ScreenPositionScaleBias.wz) / View.ScreenPositionScaleBias.xy;
+				float HitSceneDepth = ConvertFromDeviceZ(HitUVz.z);
+				float3 HitTranslatedWorldPosition = mul(float4(GetScreenPositionForProjectionType(HitScreenPosition, HitSceneDepth), HitSceneDepth, 1), View.ScreenToTranslatedWorld).xyz;
+				float HitDistance = min(length(TranslatedWorldPosition - HitTranslatedWorldPosition) + HitDistanceOffset, MaxTraceDistance);
 
 				if (bHit)
 				{
 					float2 HitScreenUV = HitUVz.xy;
-					float2 HitScreenPosition = (HitUVz.xy - View.ScreenPositionScaleBias.wz) / View.ScreenPositionScaleBias.xy;
 					float HitDeviceZ = HitUVz.z;
 
 					float3 HitHistoryScreenPosition = GetHistoryScreenPosition(HitScreenPosition, HitScreenUV, HitDeviceZ);
@@ -316,6 +318,21 @@ void ScreenProbeTraceScreenTexturesCS(
 
 					if (bHit && (SkipFoliageHits != 0 || SkipHairHits != 0 || SkipUnlitHits != 0))
 					{
+						#if SUBSTRATE_GBUFFER_FORMAT == 0 && (!defined(GBUFFER_LAYOUT) || GBUFFER_LAYOUT == 0)
+						const uint HitShadingModelID = DecodeShadingModelId(GBufferBTexture.SampleLevel(GBufferBTextureSampler, HitScreenUV, 0).a);
+						if ((HitShadingModelID == SHADINGMODELID_TWOSIDED_FOLIAGE || HitShadingModelID == SHADINGMODELID_SUBSURFACE) && SkipFoliageHits != 0)
+						{
+							bHit = false;
+						}
+						if (HitShadingModelID == SHADINGMODELID_HAIR && SkipHairHits != 0)
+						{
+							bHit = false;
+						}
+						if (HitShadingModelID == SHADINGMODELID_UNLIT && SkipUnlitHits != 0)
+						{
+							bHit = false;
+						}
+						#else
 						FLumenMaterialData LumenMaterial = ReadMaterialDataFromSceneTextures(HitScreenUV * View.BufferSizeAndInvSize.xy, HitScreenUV);
 
 						if (LumenMaterial.bHasBackfaceDiffuse && SkipFoliageHits != 0)
@@ -332,6 +349,7 @@ void ScreenProbeTraceScreenTexturesCS(
 						{
 							bHit = false;
 						}
+						#endif
 					}
 
 					if (bHit)
@@ -349,8 +367,6 @@ void ScreenProbeTraceScreenTexturesCS(
 						#endif
 
 						{
-							float HitSceneDepth = ConvertFromDeviceZ(HitUVz.z);
-							float3 HitTranslatedWorldPosition = mul(float4(GetScreenPositionForProjectionType(HitScreenPosition, HitSceneDepth), HitSceneDepth, 1), View.ScreenToTranslatedWorld).xyz;
 							//Note: this will be affected by TAA jitter, should use GetHistoryScreenPositionIncludingTAAJitter instead but costs too much
 							float3 HitWorldVelocity = HitTranslatedWorldPosition - GetPrevTranslatedWorldPosition(HitHistoryScreenPosition);
 

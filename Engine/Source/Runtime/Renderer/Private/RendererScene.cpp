@@ -3490,7 +3490,18 @@ void FScene::UpdateLightTransform_RenderThread(FLightSceneId LightId, FLightScen
 		checkSlow(Lights[LightId].LightSceneInfo == LightSceneInfo);
 		Lights[LightId].Init(LightSceneInfo);
 
-		if (bUpdatePrimitiveInteractions && DoesPlatformNeedLocalLightPrimitiveInteraction(GetShaderPlatform()))
+		const FLightSceneProxy* LightProxy = LightSceneInfo->Proxy;
+		const bool bIsValidLightTypeMobile = (GetShadingPath() == EShadingPath::Mobile && LightSceneInfo->ShouldRenderLightViewIndependent()
+			&& (LightProxy->GetLightType() == LightType_Rect || LightProxy->GetLightType() == LightType_Point || LightProxy->GetLightType() == LightType_Spot));
+		const bool bNeedsPrimitiveInteractions = LightProxy->CastsDynamicShadow()
+			|| LightProxy->CastsStaticShadow()
+			|| LightProxy->HasStaticLighting()
+			|| bIsValidLightTypeMobile
+			|| LightSceneInfo->OctreeId.IsValidId()
+			|| LightSceneInfo->GetDynamicInteractionOftenMovingPrimitiveList() != nullptr
+			|| LightSceneInfo->GetDynamicInteractionStaticPrimitiveList() != nullptr;
+
+		if (bUpdatePrimitiveInteractions && bNeedsPrimitiveInteractions && DoesPlatformNeedLocalLightPrimitiveInteraction(GetShaderPlatform()))
 		{
 			using PrimitiveSceneInfoSet = TSet<FPrimitiveSceneInfo*, DefaultKeyFuncs<FPrimitiveSceneInfo*>, SceneRenderingSetAllocator>;
 			PrimitiveSceneInfoSet PrevPrimitivesInBounds;
@@ -5659,12 +5670,6 @@ void FScene::Update(FRDGBuilder& GraphBuilder, const FUpdateParameters& Paramete
 		GPUSkinUpdateTask = SkeletalMeshSubmitData->GetSkinCacheTask();
 	}
 
-	// Check if the skin cache is available here, because we might be midway through a feature level change
-	if (GPUSkinCache && IsGPUSkinCacheAvailable(GetFeatureLevelShaderPlatform(GetFeatureLevel())))
-	{
-		GPUSkinCacheTask = GPUSkinCache->Dispatch(GraphBuilder, SkeletalMeshSubmitData->GetSkinCacheTask(), GPUSkinCachePipeline);
-	}
-
 	UE::Tasks::FTask UpdateUniformExpressionsTask;
 	FMaterialRenderProxy::UpdateDeferredCachedUniformExpressions(GraphBuilder.RHICmdList, EnumHasAnyFlags(Parameters.AsyncOps, EUpdateAllPrimitiveSceneInfosAsyncOps::CacheMaterialUniformExpressions) ? &UpdateUniformExpressionsTask : nullptr);
 
@@ -6335,6 +6340,13 @@ void FScene::Update(FRDGBuilder& GraphBuilder, const FUpdateParameters& Paramete
 
 		// Resolve against the surviving primitive and final transform after ordinary overrides.
 		VelocityData.ResolvePendingTeleports(this);
+	}
+
+	// Dispatch GPU skin cache after UpdateLights and UpdatedTransforms have updated light state and skeletal mesh bounds
+	// for this frame so visibility-gated skinning uses exact current-frame views, lights, and bounds.
+	if (GPUSkinCache && IsGPUSkinCacheAvailable(GetFeatureLevelShaderPlatform(GetFeatureLevel())))
+	{
+		GPUSkinCacheTask = GPUSkinCache->Dispatch(GraphBuilder, SkeletalMeshSubmitData->GetSkinCacheTask(), GPUSkinCachePipeline);
 	}
 
 

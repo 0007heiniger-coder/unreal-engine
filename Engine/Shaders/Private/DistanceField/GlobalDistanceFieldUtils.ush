@@ -96,7 +96,6 @@ FGlobalSDFTraceResult RayTraceGlobalDistanceField(FGlobalSDFTraceInput TraceInpu
 	TraceResult.TotalStepsTaken = 0;
 	TraceResult.ExpandSurfaceAmount = 0;
 
-	float TraceNoise = InterleavedGradientNoise(TraceInput.DitherScreenCoord.xy, View.StateFrameIndexMod8);
 	uint MinClipmapIndex = ComputeGlobalDistanceFieldClipmapIndex(TraceInput.TranslatedWorldRayStart + TraceInput.MinTraceDistance * TraceInput.WorldRayDirection);
 	float MaxDistance = TraceInput.InitialMaxDistance;
 	float MinRayTime = TraceInput.MinTraceDistance;
@@ -107,6 +106,7 @@ FGlobalSDFTraceResult RayTraceGlobalDistanceField(FGlobalSDFTraceInput TraceInpu
 		float ClipmapVoxelExtent = GlobalVolumeTranslatedCenterAndExtent[ClipmapIndex].w * GlobalVolumeTexelSize;
 		float MinStepSize = TraceInput.MinStepFactor * ClipmapVoxelExtent;
 		float ExpandSurfaceDistance = ClipmapVoxelExtent;
+		const float InvExpandSurfaceFalloff = 0.5f / ExpandSurfaceDistance;
 		float ClipmapRayBias = ClipmapVoxelExtent * TraceInput.VoxelSizeRelativeBias;
 		float ClipmapRayLength = TraceInput.MaxTraceDistance - ClipmapVoxelExtent * TraceInput.VoxelSizeRelativeRayEndBias;
 
@@ -124,7 +124,31 @@ FGlobalSDFTraceResult RayTraceGlobalDistanceField(FGlobalSDFTraceInput TraceInpu
 			MinRayTime = IntersectionTimes.y;
 
 			float SampleRayTime = IntersectionTimes.x;
-			const float ClipmapInfluenceRange = GLOBAL_DISTANCE_FIELD_INFLUENCE_RANGE_IN_VOXELS * 2.0f * GlobalVolumeTranslatedCenterAndExtent[ClipmapIndex].w * GlobalVolumeTexelSize;
+			const float ClipmapInfluenceRange = GLOBAL_DISTANCE_FIELD_INFLUENCE_RANGE_IN_VOXELS * 2.0f * ClipmapVoxelExtent;
+			const float MipInfluenceRange = GlobalDistanceFieldMipFactor * ClipmapInfluenceRange;
+
+			// Hoist clipmap UV affine transforms out of the 256-step raymarch loop.
+			const float4 MipScale = GlobalDistanceFieldMipTranslatedWorldToUVScale[ClipmapIndex];
+			const float4 MipBias = GlobalDistanceFieldMipTranslatedWorldToUVBias[ClipmapIndex];
+			const float3 MipUVStart = TraceInput.TranslatedWorldRayStart * MipScale.xyz + MipBias.xyz;
+			const float3 MipUVDir = TraceInput.WorldRayDirection * MipScale.xyz;
+			const float MipUVMinZ = MipScale.w;
+			const float MipUVMaxZ = MipBias.w;
+
+			const float4 WorldToUVAddAndMul = GlobalVolumeTranslatedWorldToUVAddAndMul[ClipmapIndex];
+			const float3 VolumeUVStart = TraceInput.TranslatedWorldRayStart * WorldToUVAddAndMul.www + WorldToUVAddAndMul.xyz;
+			const float3 VolumeUVDir = TraceInput.WorldRayDirection * WorldToUVAddAndMul.www;
+			const float MipDistScale = 2.0f * MipInfluenceRange;
+			const float MipDistBias = -MipInfluenceRange;
+			const float FineDistScale = 2.0f * ClipmapInfluenceRange;
+			const float FineDistBias = -ClipmapInfluenceRange;
+			const float MaxCoveredExpand = ExpandSurfaceDistance * CoveredExpandSurfaceScale;
+			const float MaxExpandSurfaceScale = max(NotCoveredExpandSurfaceScale, CoveredExpandSurfaceScale);
+			const float MaxLocalMinStepSize = MinStepSize * max(NotCoveredMinStepScale, 1.0f);
+			const int ClipmapPageZOffset = int(ClipmapIndex * GlobalDistanceFieldClipmapSizeInPages);
+
+			uint CachedPageCoordKey = 0xFFFFFFFFu;
+			uint CachedPackedPage = GLOBAL_DISTANCE_FIELD_INVALID_PAGE_ID;
 
 			uint StepIndex = 0;
 			const uint MaxSteps = 256;
@@ -132,54 +156,100 @@ FGlobalSDFTraceResult RayTraceGlobalDistanceField(FGlobalSDFTraceInput TraceInpu
 			LOOP
 			for (; StepIndex < MaxSteps; ++StepIndex)
 			{
-				float3 SampleTranslatedWorldPosition = TraceInput.TranslatedWorldRayStart + TraceInput.WorldRayDirection * SampleRayTime;
-
-				float3 ClipmapVolumeUV = ComputeGlobalUV(SampleTranslatedWorldPosition, ClipmapIndex);
-				float3 MipUV = ComputeGlobalMipUV(SampleTranslatedWorldPosition, ClipmapIndex);
+				float3 MipUV = saturate(MipUVStart + MipUVDir * SampleRayTime);
+				MipUV.z = clamp(MipUV.z, MipUVMinZ, MipUVMaxZ);
 
 				float DistanceFieldMipValue = Texture3DSampleLevel(GlobalDistanceFieldMipTexture, GlobalDistanceFieldMipTextureSampler, MipUV, 0).x;
-				float DistanceField = DecodeGlobalDistanceFieldPageDistance(DistanceFieldMipValue, GlobalDistanceFieldMipFactor * ClipmapInfluenceRange);
-				float Coverage = 1;
-				FGlobalDistanceFieldPage Page = GetGlobalDistanceFieldPage(ClipmapVolumeUV, ClipmapIndex);
+				float DistanceField = DistanceFieldMipValue * MipDistScale + MipDistBias;
 
-				if (Page.bValid && DistanceFieldMipValue < GlobalDistanceFieldMipTransition)
+				// Fast-step through coarse empty space where coverage is guaranteed 1.0 and DistanceField strictly exceeds max surface expansion.
+				if (DistanceFieldMipValue >= GlobalDistanceFieldMipTransition)
 				{
-					float3 PageUV = ComputeGlobalDistanceFieldPageUV(ClipmapVolumeUV, Page);
-
-					#if GLOBALSDF_USE_COVERAGE_BASED_EXPAND
-					if (Page.bCoverage)
+					MaxDistance = max(DistanceField, MaxDistance);
+					if (DistanceField >= MaxCoveredExpand)
 					{
-					#if GLOBALSDF_SIMPLE_COVERAGE_BASED_EXPAND
-						Coverage = 0;
-					#else
-						float3 CoveragePageUV;
-						ComputeGlobalDistanceFieldPageUV(ClipmapVolumeUV, Page, PageUV, CoveragePageUV);
-						Coverage = Texture3DSampleLevel(GlobalDistanceFieldCoverageAtlasTexture, GlobalDistanceFieldCoverageAtlasTextureSampler, CoveragePageUV, 0).x;
-					#endif
+						SampleRayTime += max(DistanceField * TraceInput.StepFactor, MinStepSize);
+						if (SampleRayTime > IntersectionTimes.y)
+						{
+							break;
+						}
+						continue;
 					}
-					#endif
+				}
 
-					float DistanceFieldValue = Texture3DSampleLevel(GlobalDistanceFieldPageAtlasTexture, GlobalDistanceFieldPageAtlasTextureSampler, PageUV, 0).x;
-					DistanceField = DecodeGlobalDistanceFieldPageDistance(DistanceFieldValue, ClipmapInfluenceRange);
+				float Coverage = 1.0f;
+				bool bNeedCoverageSample = false;
+				float3 VolumePageUV = 0.0f;
+				FGlobalDistanceFieldPage CachedPage = (FGlobalDistanceFieldPage)0;
+
+				// Only fetch the 3D page table and fine SDF atlas when the coarse mip indicates proximity to a surface.
+				if (DistanceFieldMipValue < GlobalDistanceFieldMipTransition)
+				{
+					float3 ClipmapVolumeUV = frac(VolumeUVStart + VolumeUVDir * SampleRayTime);
+					ClipmapVolumeUV = frac(ClipmapVolumeUV);
+					float3 ScaledVolumeUV = ClipmapVolumeUV * GlobalDistanceFieldClipmapSizeInPages;
+					uint3 PageCoord = uint3(ScaledVolumeUV);
+					const uint PageCoordKey = PageCoord.x | (PageCoord.y << 10) | (PageCoord.z << 20);
+					if (PageCoordKey != CachedPageCoordKey)
+					{
+						CachedPageCoordKey = PageCoordKey;
+						CachedPackedPage = GlobalDistanceFieldPageTableTexture.Load(int4(PageCoord.x, PageCoord.y, PageCoord.z + ClipmapPageZOffset, 0));
+					}
+
+					CachedPage = UnpackGlobalDistanceFieldPage(CachedPackedPage);
+					if (CachedPage.bValid)
+					{
+						VolumePageUV = ScaledVolumeUV - float3(PageCoord);
+						uint3 PageAtlasOffset = GlobalDistanceFieldPageLinearIndexToPageAtlasOffset(CachedPage);
+						float3 PageUV = (PageAtlasOffset * GLOBAL_DISTANCE_FIELD_PAGE_RESOLUTION_IN_ATLAS + VolumePageUV * GLOBAL_DISTANCE_FIELD_PAGE_RESOLUTION + 0.5f) * GlobalDistanceFieldInvPageAtlasSize;
+						float DistanceFieldValue = Texture3DSampleLevel(GlobalDistanceFieldPageAtlasTexture, GlobalDistanceFieldPageAtlasTextureSampler, PageUV, 0).x;
+						DistanceField = DistanceFieldValue * FineDistScale + FineDistBias;
+						bNeedCoverageSample = CachedPage.bCoverage;
+					}
 				}
 
 				MaxDistance = max(DistanceField, MaxDistance);
 
 				float ExpandSurfaceTime = TraceInput.bExpandSurfaceUsingRayTimeInsteadOfMaxDistance ? SampleRayTime - ClipmapRayBias : MaxDistance;
-				float ExpandSurfaceScale = lerp(NotCoveredExpandSurfaceScale, CoveredExpandSurfaceScale, Coverage);
+				const float ExpandSurfaceBase = ExpandSurfaceDistance * saturate(ExpandSurfaceTime * InvExpandSurfaceFalloff);
 
-				const float ExpandSurfaceFalloff = 2.0f * ExpandSurfaceDistance;
-				const float ExpandSurfaceAmount = ExpandSurfaceDistance * saturate(ExpandSurfaceTime / ExpandSurfaceFalloff) * ExpandSurfaceScale;
-
-				float StepNoise = InterleavedGradientNoise(TraceInput.DitherScreenCoord.xy, View.StateFrameIndexMod8 * MaxSteps + StepIndex);
-
-				if (DistanceField < ExpandSurfaceAmount 
-					&& (!TraceInput.bDitheredTransparency || (StepNoise * (1 - Coverage) <= DitheredTransparencyStepThreshold && TraceNoise * (1 - Coverage) <= DitheredTransparencyTraceThreshold)))
+				#if GLOBALSDF_USE_COVERAGE_BASED_EXPAND
+				if (bNeedCoverageSample)
 				{
-					TraceResult.HitTime = max(SampleRayTime + DistanceField - ExpandSurfaceAmount, 0.0f);
-					TraceResult.HitClipmapIndex = ClipmapIndex;
-					TraceResult.ExpandSurfaceAmount = ExpandSurfaceAmount;
-					break;
+					// Defer the 3D coverage atlas fetch until Coverage in [0, 1] can actually affect either the hit test or min step size.
+					if (DistanceField < ExpandSurfaceBase * MaxExpandSurfaceScale || DistanceField * TraceInput.StepFactor < MaxLocalMinStepSize)
+					{
+						#if GLOBALSDF_SIMPLE_COVERAGE_BASED_EXPAND
+						Coverage = 0.0f;
+						#else
+						uint3 PageAtlasOffset = GlobalDistanceFieldPageLinearIndexToPageAtlasOffset(CachedPage);
+						float3 CoveragePageUV = (PageAtlasOffset * GLOBAL_DISTANCE_FIELD_COVERAGE_PAGE_RESOLUTION_IN_ATLAS + VolumePageUV * GLOBAL_DISTANCE_FIELD_COVERAGE_PAGE_RESOLUTION + 0.5f) * GlobalDistanceFieldInvCoverageAtlasSize;
+						Coverage = Texture3DSampleLevel(GlobalDistanceFieldCoverageAtlasTexture, GlobalDistanceFieldCoverageAtlasTextureSampler, CoveragePageUV, 0).x;
+						#endif
+					}
+				}
+				#endif
+
+				float ExpandSurfaceScale = lerp(NotCoveredExpandSurfaceScale, CoveredExpandSurfaceScale, Coverage);
+				const float ExpandSurfaceAmount = ExpandSurfaceBase * ExpandSurfaceScale;
+
+				if (DistanceField < ExpandSurfaceAmount)
+				{
+					bool bAcceptHit = true;
+					if (TraceInput.bDitheredTransparency && Coverage < 1.0f)
+					{
+						const float TraceNoise = InterleavedGradientNoise(TraceInput.DitherScreenCoord.xy, View.StateFrameIndexMod8);
+						const float StepNoise = InterleavedGradientNoise(TraceInput.DitherScreenCoord.xy, View.StateFrameIndexMod8 * MaxSteps + StepIndex);
+						const float InvCoverage = 1.0f - Coverage;
+						bAcceptHit = (StepNoise * InvCoverage <= DitheredTransparencyStepThreshold && TraceNoise * InvCoverage <= DitheredTransparencyTraceThreshold);
+					}
+					if (bAcceptHit)
+					{
+						TraceResult.HitTime = max(SampleRayTime + DistanceField - ExpandSurfaceAmount, 0.0f);
+						TraceResult.HitClipmapIndex = ClipmapIndex;
+						TraceResult.ExpandSurfaceAmount = ExpandSurfaceAmount;
+						break;
+					}
 				}
 
 				float LocalMinStepSize = MinStepSize * lerp(NotCoveredMinStepScale, 1.0f, Coverage);
@@ -187,7 +257,7 @@ FGlobalSDFTraceResult RayTraceGlobalDistanceField(FGlobalSDFTraceInput TraceInpu
 				SampleRayTime += StepDistance;
 
 				// Terminate the trace if we went past the end of the ray or achieved enough occlusion
-				if (SampleRayTime > IntersectionTimes.y || TraceResult.HitTime >= 0.0f)
+				if (SampleRayTime > IntersectionTimes.y)
 				{
 					break;
 				}

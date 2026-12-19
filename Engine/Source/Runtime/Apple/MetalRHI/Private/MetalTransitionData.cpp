@@ -31,11 +31,52 @@ FMetalTransitionData::FMetalTransitionData(ERHIPipeline                         
 	bCrossPipeline   = (SrcPipelines != DstPipelines);
 	bHasAliasingInfo = !InAliasingInfos.IsEmpty();
 
+	if (GSupportsEfficientAsyncCompute
+		&& bCrossPipeline
+		&& !EnumHasAnyFlags(CreateFlags, ERHITransitionCreateFlags::NoFence))
+	{
+		for (ERHIPipeline SrcPipeline : MakeFlagsRange(SrcPipelines))
+		{
+			// Only allocate a sync point when a different destination pipeline will wait on this source pipeline.
+			if ((DstPipelines & ~SrcPipeline) != ERHIPipeline::None)
+			{
+				SyncPoints[SrcPipeline] = FMetalSyncPoint::Create(EMetalSyncPointType::GPUOnly);
+				bHasSyncPoints = true;
+			}
+		}
+	}
+
 	Infos.Append(InInfos.GetData(), InInfos.Num());
 }
 
-void FMetalTransitionData::BeginResourceTransitions() const
+void FMetalTransitionData::BeginResourceTransitions(FMetalRHICommandContext& Context) const
 {
+	if (bHasSyncPoints)
+	{
+		const ERHIPipeline CurrentPipeline = Context.GetPipeline();
+		if (FMetalSyncPoint* SyncPoint = SyncPoints[CurrentPipeline])
+		{
+			Context.SignalSyncPoint(SyncPoint);
+		}
+	}
+}
+
+void FMetalTransitionData::WaitCrossPipelineSyncPoints(FMetalRHICommandContext& Context) const
+{
+	if (bHasSyncPoints)
+	{
+		const ERHIPipeline CurrentPipeline = Context.GetPipeline();
+		for (ERHIPipeline SrcPipeline : MakeFlagsRange(SrcPipelines))
+		{
+			if (SrcPipeline != CurrentPipeline)
+			{
+				if (FMetalSyncPoint* SyncPoint = SyncPoints[SrcPipeline])
+				{
+					Context.WaitSyncPoint(SyncPoint);
+				}
+			}
+		}
+	}
 }
 
 static FORCEINLINE MTL::BarrierScope GetComputeBarrierScopeForInfo(const FRHITransitionInfo& Info)
@@ -66,7 +107,10 @@ static FORCEINLINE MTL::BarrierScope GetComputeBarrierScopeForInfo(const FRHITra
 
 void FMetalTransitionData::EndResourceTransitions(FMetalCommandEncoder& CurrentEncoder, MTL::BarrierScope& OutBarrierScope) const
 {
-	check(SrcPipelines == DstPipelines);
+	if (!GSupportsEfficientAsyncCompute)
+	{
+		check(SrcPipelines == DstPipelines);
+	}
 
 	if (bHasAliasingInfo)
 	{
@@ -168,12 +212,17 @@ void FMetalRHICommandContext::RHIBeginTransitions(TArrayView<const FRHITransitio
 {
 	for (auto Transition : Transitions)
 	{
-		Transition->GetPrivateData<FMetalTransitionData>()->BeginResourceTransitions();
+		Transition->GetPrivateData<FMetalTransitionData>()->BeginResourceTransitions(*this);
 	}
 }
 
 void FMetalRHICommandContext::RHIEndTransitions(TArrayView<const FRHITransition*> Transitions)
 {
+	for (auto Transition : Transitions)
+	{
+		Transition->GetPrivateData<FMetalTransitionData>()->WaitCrossPipelineSyncPoints(*this);
+	}
+
 	MTL::BarrierScope BarrierScope = MTL::BarrierScope(0);
 	
 	for (auto Transition : Transitions)

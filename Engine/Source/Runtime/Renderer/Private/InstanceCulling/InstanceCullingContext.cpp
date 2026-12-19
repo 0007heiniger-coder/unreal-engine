@@ -634,6 +634,10 @@ public:
 
 		SHADER_PARAMETER_RDG_BUFFER_SRV(Buffer<uint>, InstanceOcclusionQueryBuffer)
 
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<FUintVector4>, ViewStaticMinDepthMeta)
+		SHADER_PARAMETER_RDG_BUFFER_SRV(StructuredBuffer<float>, StaticMinDepthGridData)
+		SHADER_PARAMETER(uint32, NumStaticMinDepthViews)
+
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<uint>, InstanceIdsBufferOut)
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWStructuredBuffer<float4>, BatchedInstanceDataOut)
 		SHADER_PARAMETER_RDG_BUFFER_UAV(RWBuffer<uint>, DrawIndirectArgsBufferOut)
@@ -960,6 +964,21 @@ void FInstanceCullingContext::BuildRenderingCommandsInternal(
 	{
 		FRDGBufferRef DummyBuffer = GSystemTextures.GetDefaultBuffer(GraphBuilder, 4, 0u);
 		PassParametersTmp.InstanceOcclusionQueryBuffer = GraphBuilder.CreateSRV(DummyBuffer, PF_R32_UINT);
+	}
+
+	if (InstanceCullingManager)
+	{
+		InstanceCullingManager->GetStaticMinDepthBuffers(
+			GraphBuilder,
+			PassParametersTmp.ViewStaticMinDepthMeta,
+			PassParametersTmp.StaticMinDepthGridData,
+			PassParametersTmp.NumStaticMinDepthViews);
+	}
+	else
+	{
+		PassParametersTmp.ViewStaticMinDepthMeta = GraphBuilder.CreateSRV(GSystemTextures.GetDefaultStructuredBuffer(GraphBuilder, sizeof(FUintVector4), FUintVector4(0xFFFFFFFFu, 0u, 0u, 0u)));
+		PassParametersTmp.StaticMinDepthGridData = GraphBuilder.CreateSRV(GSystemTextures.GetDefaultStructuredBuffer(GraphBuilder, sizeof(float), 0.0f));
+		PassParametersTmp.NumStaticMinDepthViews = 0u;
 	}
 
 	// Mobile UBO path: write BatchedPrimitiveData in a dedicated dispatch (one thread per unique primitive)
@@ -1327,6 +1346,12 @@ FInstanceCullingDeferredContext *FInstanceCullingContext::CreateDeferredContext(
 		FRDGBufferRef DummyBuffer = GSystemTextures.GetDefaultBuffer(GraphBuilder, 4, 0u);
 		PassParametersTmp.InstanceOcclusionQueryBuffer = GraphBuilder.CreateSRV(DummyBuffer, PF_R32_UINT);
 	}
+
+	InstanceCullingManager.GetStaticMinDepthBuffers(
+		GraphBuilder,
+		PassParametersTmp.ViewStaticMinDepthMeta,
+		PassParametersTmp.StaticMinDepthGridData,
+		PassParametersTmp.NumStaticMinDepthViews);
 
 	// Record the number of culling views to be able to check that no views referencing out-of bounds views are queued up
 	DeferredContext->NumCullingViews = InstanceCullingManager.ViewDataManager.GetNumCullingViews();

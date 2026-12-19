@@ -41,6 +41,7 @@
 #include "DepthCopy.h"
 #include "PSOPrecacheSettings.h"
 #include "VelocityRendering.h"
+#include "LocalVertexFactory.h"
 
 static TAutoConsoleVariable<int32> CVarParallelPrePass(
 	TEXT("r.ParallelPrePass"),
@@ -988,7 +989,15 @@ bool FDepthPassMeshProcessor::TryAddMeshBatch(const FMeshBatch& RESTRICT MeshBat
 		&& ShouldIncludeDomainInMeshPass(Material.GetMaterialDomain())
 		&& ShouldIncludeMaterialInDefaultOpaquePass(Material))
 	{
-		const bool bSupportPositionOnlyStream = MeshBatch.VertexFactory->SupportsPositionOnlyStream();
+		bool bSupportPositionOnlyStream = MeshBatch.VertexFactory->SupportsPositionOnlyStream();
+		if (!bSupportPositionOnlyStream
+			&& MeshBatch.VertexFactory->GetType() == &FLocalVertexFactory::StaticType
+			&& MeshBatch.VertexFactory->SupportsManualVertexFetch(FeatureLevel))
+		{
+			const FLocalVertexFactory* LocalVF = static_cast<const FLocalVertexFactory*>(MeshBatch.VertexFactory);
+			bSupportPositionOnlyStream = LocalVF->IsGPUSkinPassThrough()
+				&& LocalVF->GetDeclaration(EVertexInputStreamType::PositionOnly) != nullptr;
+		}
 		const bool bVFTypeSupportsNullPixelShader = MeshBatch.VertexFactory->SupportsNullPixelShader();
 		const bool bModifiesMeshPosition = DoMaterialAndPrimitiveModifyMeshPosition(Material, PrimitiveSceneProxy, MeshBatch);
 		bool bPositionOnly = false;

@@ -48,6 +48,10 @@
 #include "Misc/Fork.h"
 #include "Misc/LargeWorldCoordinates.h"
 #include "Misc/ScopeLock.h"
+#include "Misc/ScopeRWLock.h"
+#include "SkinningSceneExtensionProxy.h"
+#include "Rendering/SkeletalMeshRenderData.h"
+#include "Rendering/SkeletalMeshLODRenderData.h"
 #include "MultiGPU.h"
 #include "Nanite/NaniteShared.h"
 #include "PrimitiveComponentId.h"
@@ -206,6 +210,27 @@ static TAutoConsoleVariable<float> CVarShadowFadeExponent(
 	TEXT("r.Shadow.FadeExponent"),
 	0.25f,
 	TEXT("Controls the rate at which shadows are faded out"),
+	ECVF_RenderThreadSafe);
+
+extern ENGINE_API bool EvaluateSkeletalProxyShadowSubBoundsWorld(
+	const FPrimitiveSceneProxy* Proxy,
+	TArray<FBoxSphereBounds, TInlineAllocator<32>>& OutWorldClusterBounds,
+	TArray<uint64, TInlineAllocator<32>>& OutClusterSectionMasks,
+	int32& OutEvaluatedLODIndex);
+
+static thread_local uint64 GCurrentShadowSubjectVisibleSectionMask = ~0ull;
+static thread_local int32 GCurrentShadowSubjectSectionMaskLOD = INDEX_NONE;
+
+static TAutoConsoleVariable<int32> CVarShadowSkeletalSubBoundsCulling(
+	TEXT("r.Shadow.SkeletalSubBoundsCulling"),
+	1,
+	TEXT("Enables exact conservative spatial-cluster sub-bounds CPU shadow culling for large GPU-skinned skeletal meshes."),
+	ECVF_RenderThreadSafe);
+
+static TAutoConsoleVariable<int32> CVarShadowMaxLocalAtlasResolution(
+	TEXT("r.Shadow.MaxLocalAtlasResolution"),
+	4096,
+	TEXT("Maximum atlas dimension for local 2D shadow maps on SM5+ (0 uses r.Shadow.MaxResolution)."),
 	ECVF_RenderThreadSafe);
 
 static int32 GShadowLightViewConvexHullCull = 1;
@@ -442,9 +467,9 @@ static TAutoConsoleVariable<int32> CVarMobileShadowmapRoundUpToPowerOfTwo(
 
 static TAutoConsoleVariable<int32> CVarCSMCaching(
 	TEXT("r.Shadow.CSMCaching"),
-	0,
+	1,
 	TEXT("0: Render CSM every frame.\n")
-	TEXT("1: Enable CSM caching. (default)"),
+	TEXT("1: Enable CSM caching (caches static primitives + scrolling/blit reuse for movable primitives)."),
 	ECVF_RenderThreadSafe);
 
 static TAutoConsoleVariable<float> CVarCSMScrollingOverlapAreaThrottle(
@@ -506,7 +531,7 @@ TAutoConsoleVariable<int32> CVarCSMShadowDepthReuseDynamicCascadeMask(
 
 static TAutoConsoleVariable<bool> CVarCSMScissorOptim(
 	TEXT("r.Shadow.CSMScissorOptim"),
-	false,
+	true,
 	TEXT("Compute optimized scissor rect size to exclude portions of the CSM slices outside the view frustum"),
 	ECVF_RenderThreadSafe
 );
@@ -1620,6 +1645,12 @@ bool FProjectedShadowInfo::SetupPerObjectProjection(
 	return false;
 }
 
+static TAutoConsoleVariable<int32> CVarCSMShadowMovableLastCascadeUseSplitNear(
+	TEXT("r.Shadow.CSM.MovableLastCascadeUseSplitNear"),
+	1,
+	TEXT("When a directional light overlays movable casters onto a static cached last cascade, restrict the movable scissor/frustum to [SplitNear - SplitNearFadeRegion, SplitFar] since static cached shadows already cover [0, SplitNear] for atmosphere and earlier cascades cover [0, SplitNear] for scene receivers.\n"),
+	ECVF_RenderThreadSafe);
+
 void FProjectedShadowInfo::SetupWholeSceneProjection(
 	FLightSceneInfo* InLightSceneInfo,
 	FViewInfo* InDependentView,
@@ -1789,12 +1820,94 @@ void FProjectedShadowInfo::SetupWholeSceneProjection(
 			// Add plane representing cube face to bounding volume
 			CasterOuterFrustum.Planes.Add(FPlane(CubeDirections[FaceIndex], LightProxy.GetRadius()));
 		}
+		if (LightProxy.GetLightType() == LightType_Rect)
+		{
+			// Rect lights only illuminate the +GetDirection() front hemisphere; cull casters strictly behind the emitter plane
+			// with a conservative margin for PCF taps grazing the horizon.
+			const double RectLightBackMargin = FMath::Max(16.0, 0.06 * (double)LightProxy.GetRadius());
+			CasterOuterFrustum.Planes.Add(FPlane(-LightProxy.GetDirection(), RectLightBackMargin));
+		}
 		CasterOuterFrustum.Init();
+	}
+
+	if (CacheMode == SDCM_MovablePrimitivesOnly &&
+		IsWholeSceneDirectionalShadow() &&
+		!bRayTracedDistanceField &&
+		DependentView &&
+		DependentView->IsPerspectiveProjection() &&
+		CascadeSettings.ShadowSplitIndex > 0 &&
+		CVarCSMShadowMovableLastCascadeUseSplitNear.GetValueOnRenderThread() != 0)
+	{
+		const FLightSceneProxy* DirLightProxy = GetLightSceneInfo().Proxy;
+		if (DirLightProxy && (DirLightProxy->GetCastShadowsOnClouds() || DirLightProxy->GetCastShadowsOnAtmosphere()))
+		{
+			const uint32 NumNearAndFarCascades = GetNumViewDependentWholeSceneShadows(
+				GetLightSceneInfo(), *DependentView, GetLightSceneInfo().IsPrecomputedLightingValid());
+			if ((uint32)(CascadeSettings.ShadowSplitIndex + 1) >= NumNearAndFarCascades)
+			{
+				const float EffectiveSplitNear = FMath::Max(0.0f, CascadeSettings.SplitNear - CascadeSettings.SplitNearFadeRegion);
+				if (EffectiveSplitNear > 0.0f && CascadeSettings.SplitFar > EffectiveSplitNear)
+				{
+					FShadowCascadeSettings TightSettings = CascadeSettings;
+					GetShadowSplitBoundsDepthRange(
+						GetLightSceneInfo(),
+						*DependentView,
+						DependentView->ViewMatrices.GetViewOrigin(),
+						EffectiveSplitNear,
+						CascadeSettings.SplitFar,
+						&TightSettings);
+					CascadeSettings.ShadowBoundsAccurate = MoveTemp(TightSettings.ShadowBoundsAccurate);
+				}
+			}
+		}
 	}
 
 	if (ShouldUseCSMScissorOptim())
 	{
 		ComputeScissorRectOptim();
+
+		// Tighten CasterOuterFrustum to the exact ScissorRectOptim X/Y clip bounds for non-cached / movable-only
+		// cascades so off-frustum casters whose pixels would be 100% clipped by hardware scissor are culled before
+		// CPU mesh-pass building and GPU vertex shading. Never crop SDCM_StaticPrimitivesOnly or SDCM_CSMScrolling.
+		if (CacheMode == SDCM_MovablePrimitivesOnly || CacheMode == SDCM_Uncached)
+		{
+			const int32 FullResX = (int32)(ResolutionX + BorderSize * 2);
+			const int32 FullResY = (int32)(ResolutionY + BorderSize * 2);
+			const int32 CropMinX = FMath::Max(0, ScissorRectOptim.Min.X - 2);
+			const int32 CropMinY = FMath::Max(0, ScissorRectOptim.Min.Y - 2);
+			const int32 CropMaxX = FMath::Min(FullResX, ScissorRectOptim.Max.X + 2);
+			const int32 CropMaxY = FMath::Min(FullResY, ScissorRectOptim.Max.Y + 2);
+
+			if (CropMaxX > CropMinX && CropMaxY > CropMinY &&
+				(CropMinX > 0 || CropMaxX < FullResX || CropMinY > 0 || CropMaxY < FullResY))
+			{
+				const double MinNdcX = (double)CropMinX / (double)FullResX * 2.0 - 1.0;
+				const double MaxNdcX = (double)CropMaxX / (double)FullResX * 2.0 - 1.0;
+				const double MaxNdcY = 1.0 - (double)CropMinY / (double)FullResY * 2.0;
+				const double MinNdcY = 1.0 - (double)CropMaxY / (double)FullResY * 2.0;
+
+				FMatrix ScissorCropMatrix = FMatrix::Identity;
+				ScissorCropMatrix.M[0][0] = 2.0 / (MaxNdcX - MinNdcX);
+				ScissorCropMatrix.M[1][1] = 2.0 / (MaxNdcY - MinNdcY);
+				ScissorCropMatrix.M[3][0] = -(MaxNdcX + MinNdcX) / (MaxNdcX - MinNdcX);
+				ScissorCropMatrix.M[3][1] = -(MaxNdcY + MinNdcY) / (MaxNdcY - MinNdcY);
+
+				GetViewFrustumBounds(CasterOuterFrustum, CasterOuterMatrix * ScissorCropMatrix, true);
+
+				// Also tighten world-space ShadowBoundsAccurate (used by GetCullingVolume for directional CSM cascades)
+				// with the exact 4 world-space X/Y scissor clip planes so off-scissor casters are culled before vertex shading.
+				if (!CascadeSettings.ShadowBoundsAccurate.Planes.IsEmpty())
+				{
+					FConvexVolume WorldScissorXY;
+					GetViewFrustumBounds(WorldScissorXY, FTranslationMatrix(PreShadowTranslation) * CasterOuterMatrix * ScissorCropMatrix, false, false);
+					for (const FPlane& Plane : WorldScissorXY.Planes)
+					{
+						CascadeSettings.ShadowBoundsAccurate.Planes.Add(Plane);
+					}
+					CascadeSettings.ShadowBoundsAccurate.Init();
+				}
+			}
+		}
 	}
 }
 
@@ -2037,6 +2150,19 @@ struct FDynamicShadowsTaskData
 
 	// Whether static actors with a static shadowing should be rendered into CSM on mobile
 	bool bMobileAllowStaticCSM = false;
+
+	// Minimum Z across scene shadow-receiving geometry for conservative directional CSM shadow-extrusion culling
+	double SceneMinReceiverZ = -1.0e8;
+
+	struct FSkeletalSubBoundsCacheEntry
+	{
+		TArray<FBoxSphereBounds, TInlineAllocator<32>> Bounds;
+		TArray<uint64, TInlineAllocator<32>> SectionMasks;
+		int32 EvaluatedLODIndex = INDEX_NONE;
+	};
+	// Per-frame thread-safe cache of conservative world-space skeletal cluster sub-bounds keyed by PrimitiveIndex.
+	FRWLock SkeletalSubBoundsCacheLock;
+	TMap<int32, FSkeletalSubBoundsCacheEntry> SkeletalSubBoundsCache;
 
 	// Generated from prepare task
 	TArray<FProjectedShadowInfo*, SceneRenderingAllocator> PreShadows;
@@ -2478,7 +2604,14 @@ FLODMask FProjectedShadowInfo::CalcAndUpdateLODToRender(FViewInfo& CurrentView, 
 
 bool FProjectedShadowInfo::ShouldUseCSMScissorOptim() const
 {
-	return CVarCSMScissorOptim.GetValueOnRenderThread() != 0 && bWholeSceneShadow && bDirectionalLight && !bOnePassPointLightShadow && !bRayTracedDistanceField;
+	return CVarCSMScissorOptim.GetValueOnRenderThread() != 0
+		&& bWholeSceneShadow
+		&& bDirectionalLight
+		&& !bOnePassPointLightShadow
+		&& !bRayTracedDistanceField
+		&& CacheMode != SDCM_StaticPrimitivesOnly
+		&& DependentView != nullptr
+		&& DependentView->IsPerspectiveProjection();
 }
 
 FORCEINLINE bool FProjectedShadowInfo::ShouldDrawStaticMesh(const FStaticMeshBatchRelevance& StaticMeshRelevance, const FLODMask& ShadowLODToRender, bool& bOutDrawingStaticMeshes) const
@@ -2518,6 +2651,14 @@ bool FProjectedShadowInfo::ShouldDrawStaticMeshes(FViewInfo& InCurrentView, FPri
 			const FStaticMeshBatchRelevance& StaticMeshRelevance = InPrimitiveSceneInfo->StaticMeshRelevances[MeshIndex];
 			const FStaticMeshBatch& StaticMesh = InPrimitiveSceneInfo->StaticMeshes[MeshIndex];
 
+			if (GCurrentShadowSubjectSectionMaskLOD != INDEX_NONE
+				&& StaticMeshRelevance.GetLODIndex() == GCurrentShadowSubjectSectionMaskLOD
+				&& (uint32)StaticMesh.SegmentIndex < 64u
+				&& ((GCurrentShadowSubjectVisibleSectionMask >> (uint32)StaticMesh.SegmentIndex) & 1ull) == 0ull)
+			{
+				continue;
+			}
+
 			if (ShouldDrawStaticMesh(StaticMeshRelevance, ShadowLODToRender, bDrawingStaticMeshes))
 			{
 				const EMeshDrawCommandCullingPayloadFlags CullingPayloadFlags = GetCullingPayloadFlags(ShadowLODToRender, StaticMeshRelevance.GetLODIndex());
@@ -2543,6 +2684,14 @@ bool FProjectedShadowInfo::ShouldDrawStaticMeshes(FViewInfo& InCurrentView, FPri
 		{
 			const FStaticMeshBatchRelevance& StaticMeshRelevance = InPrimitiveSceneInfo->StaticMeshRelevances[MeshIndex];
 			const FStaticMeshBatch& StaticMesh = InPrimitiveSceneInfo->StaticMeshes[MeshIndex];
+
+			if (GCurrentShadowSubjectSectionMaskLOD != INDEX_NONE
+				&& StaticMeshRelevance.GetLODIndex() == GCurrentShadowSubjectSectionMaskLOD
+				&& (uint32)StaticMesh.SegmentIndex < 64u
+				&& ((GCurrentShadowSubjectVisibleSectionMask >> (uint32)StaticMesh.SegmentIndex) & 1ull) == 0ull)
+			{
+				continue;
+			}
 
 			if (ShouldDrawStaticMesh(StaticMeshRelevance, ShadowLODToRender, bDrawingStaticMeshes))
 			{
@@ -2588,6 +2737,14 @@ bool FProjectedShadowInfo::ShouldDrawStaticMeshes_AnyThread(
 				const FStaticMeshBatchRelevance& StaticMeshRelevance = PrimitiveSceneInfo->StaticMeshRelevances[MeshIndex];
 				const FStaticMeshBatch& StaticMesh = PrimitiveSceneInfo->StaticMeshes[MeshIndex];
 
+				if (GCurrentShadowSubjectSectionMaskLOD != INDEX_NONE
+					&& StaticMeshRelevance.GetLODIndex() == GCurrentShadowSubjectSectionMaskLOD
+					&& (uint32)StaticMesh.SegmentIndex < 64u
+					&& ((GCurrentShadowSubjectVisibleSectionMask >> (uint32)StaticMesh.SegmentIndex) & 1ull) == 0ull)
+				{
+					continue;
+				}
+
 				if (ShouldDrawStaticMesh(StaticMeshRelevance, ShadowLODToRender, bDrawingStaticMeshes))
 				{
 					AddCachedMeshDrawCommands_AnyThread(PrimitiveSceneInfo->Scene, StaticMeshRelevance, MeshIndex, NumAcceptedStaticMeshes, OutResult, OutStats, OverflowBuffer);
@@ -2602,6 +2759,14 @@ bool FProjectedShadowInfo::ShouldDrawStaticMeshes_AnyThread(
 			{
 				const FStaticMeshBatchRelevance& StaticMeshRelevance = PrimitiveSceneInfo->StaticMeshRelevances[MeshIndex];
 				const FStaticMeshBatch& StaticMesh = PrimitiveSceneInfo->StaticMeshes[MeshIndex];
+
+				if (GCurrentShadowSubjectSectionMaskLOD != INDEX_NONE
+					&& StaticMeshRelevance.GetLODIndex() == GCurrentShadowSubjectSectionMaskLOD
+					&& (uint32)StaticMesh.SegmentIndex < 64u
+					&& ((GCurrentShadowSubjectVisibleSectionMask >> (uint32)StaticMesh.SegmentIndex) & 1ull) == 0ull)
+				{
+					continue;
+				}
 
 				if (ShouldDrawStaticMesh(StaticMeshRelevance, ShadowLODToRender, bDrawingStaticMeshes))
 				{
@@ -3202,6 +3367,11 @@ void FProjectedShadowInfo::SetupMeshDrawCommandsForShadowDepth(FSceneRenderer& R
 {
 	QUICK_SCOPE_CYCLE_COUNTER(STAT_SetupMeshDrawCommandsForShadowDepth);
 
+	if (bOnePassPointLightShadow && ShadowDepthView)
+	{
+		ShadowDepthView->SetPreShadowTranslation(PreShadowTranslation);
+	}
+
 	FShadowDepthPassMeshProcessor* MeshPassProcessor = new FShadowDepthPassMeshProcessor(
 		Renderer.Scene,
 		Renderer.Scene->GetFeatureLevel(),
@@ -3231,8 +3401,29 @@ void FProjectedShadowInfo::SetupMeshDrawCommandsForShadowDepth(FSceneRenderer& R
 		BaseParams.MinBoundsRadius = GMinScreenRadiusForShadowCaster;
 	}
 
+	bool bEnableSingleInstanceGPUCulling = HasVirtualShadowMap() || bOnePassPointLightShadow;
 	if (bOnePassPointLightShadow)
 	{
+		const FLightSceneProxy* LightProxy = GetLightSceneInfo().Proxy;
+		const bool bIsRectLight = LightProxy && (LightProxy->GetLightType() == LightType_Rect);
+		const FVector RectLightDir = bIsRectLight ? LightProxy->GetDirection() : FVector::ZeroVector;
+		const double InvSqrt3 = 1.0 / FMath::Sqrt(3.0);
+
+		const FCachedShadowMapData* CubeStaticMinDepthData = nullptr;
+		if (CacheMode == SDCM_MovablePrimitivesOnly && Renderer.Scene)
+		{
+			static const auto CVarStaticMinDepthCull = IConsoleManager::Get().FindTConsoleVariableDataInt(TEXT("r.Shadow.CachedStaticMinDepthCull"));
+			if (!CVarStaticMinDepthCull || CVarStaticMinDepthCull->GetValueOnAnyThread() != 0)
+			{
+				const FCachedShadowMapData* CachedData = Renderer.Scene->GetExtension<FCSMSceneExtension>().GetCachedShadowMapData(GetLightSceneInfo().Id, GetCachedShadowMapIndex());
+				if (CachedData && CachedData->bStaticMinDepthReady && CachedData->bStaticMinDepthIsCubemap && CachedData->bCachedShadowMapHasPrimitives &&
+					CachedData->StaticMinDepthGrid.Num() == 6 * FCachedShadowMapData::StaticMinDepthCubeGridDim * FCachedShadowMapData::StaticMinDepthCubeGridDim)
+				{
+					CubeStaticMinDepthData = CachedData;
+				}
+			}
+		}
+
 		ViewIds.AddDefaulted(6);
 		for (int32 CubemapFaceIndex = 0; CubemapFaceIndex < 6; CubemapFaceIndex++)
 		{
@@ -3247,7 +3438,42 @@ void FProjectedShadowInfo::SetupMeshDrawCommandsForShadowDepth(FSceneRenderer& R
 				Params.PrevViewMatrices = Params.ViewMatrices;
 				Params.ViewRect = ShadowViewRect;
 				Nanite::SetCullingViewOverrides(ShadowDepthView, Params);
-				ViewIds[CubemapFaceIndex] = InstanceCullingManager.RegisterView(Params);
+				bool bFaceCulled = false;
+				if (bIsRectLight)
+				{
+					// Skip GPU-scene instances on any cubemap face whose entire 90-degree frustum pyramid lies strictly behind the rect light plane.
+					const int32 Axis = CubemapFaceIndex >> 1;
+					const double Sign = (CubemapFaceIndex & 1) ? 1.0 : -1.0;
+					const int32 Other1 = (Axis + 1) % 3;
+					const int32 Other2 = (Axis + 2) % 3;
+					const double MaxCornerDot = (Sign * RectLightDir[Axis] + FMath::Abs(RectLightDir[Other1]) + FMath::Abs(RectLightDir[Other2])) * InvSqrt3;
+					if (MaxCornerDot < -0.06)
+					{
+						Params.Flags |= NANITE_VIEW_MIN_SCREEN_RADIUS_CULL;
+						Params.MinBoundsRadius = 1.0e9f;
+						bFaceCulled = true;
+					}
+				}
+				if ((CachedStaticVisibleCubeFaceMask & (1u << CubemapFaceIndex)) == 0)
+				{
+					// No movable caster survived cached static min-depth occlusion on this cubemap face.
+					Params.Flags |= NANITE_VIEW_MIN_SCREEN_RADIUS_CULL;
+					Params.MinBoundsRadius = 1.0e9f;
+					bFaceCulled = true;
+				}
+				const int32 RegisteredViewId = InstanceCullingManager.RegisterView(Params);
+				ViewIds[CubemapFaceIndex] = RegisteredViewId;
+				if (!bFaceCulled && CubeStaticMinDepthData)
+				{
+					constexpr uint32 GridDim = (uint32)FCachedShadowMapData::StaticMinDepthCubeGridDim;
+					const int32 FaceOffset = CubemapFaceIndex * (int32)(GridDim * GridDim);
+					const float TexelPad = 2.0f / (float)FMath::Max(1, CubeStaticMinDepthData->StaticMinDepthResolution.X);
+					InstanceCullingManager.RegisterViewStaticMinDepthGrid(
+						RegisteredViewId,
+						TConstArrayView<float>(CubeStaticMinDepthData->StaticMinDepthGrid.GetData() + FaceOffset, GridDim * GridDim),
+						GridDim,
+						TexelPad);
+				}
 			}
 		}
 	}
@@ -3267,23 +3493,112 @@ void FProjectedShadowInfo::SetupMeshDrawCommandsForShadowDepth(FSceneRenderer& R
 	{
 		Nanite::FPackedViewParams Params = BaseParams;
 		Params.ViewMatrices = GetShadowDepthRenderingViewMatrices();
-		// TODO: Real prev frame matrices
-		Params.PrevViewMatrices = Params.ViewMatrices;
-		Params.ViewRect = GetInnerViewRect();
+
+		const bool bIsMovableOrUncachedCSM =
+			IsWholeSceneDirectionalShadow() && !bPreShadow &&
+			(CacheMode == SDCM_MovablePrimitivesOnly || CacheMode == SDCM_Uncached);
+
+		const bool bIs2DPerspectiveSpotMovable =
+			!bOnePassPointLightShadow && !IsWholeSceneDirectionalShadow() &&
+			!bPreShadow && bWholeSceneShadow && CacheMode == SDCM_MovablePrimitivesOnly &&
+			ViewToClipOuter.M[2][3] > 0.5 && ViewToClipOuter.M[3][3] < 0.5 &&
+			MinSubjectZ > 0.0f && MaxSubjectZ > MinSubjectZ;
+
 		if (IsWholeSceneDirectionalShadow())
 		{
 			Params.Flags &= ~NANITE_VIEW_FLAG_NEAR_CLIP;
 		}
+
+		if (bIsMovableOrUncachedCSM)
+		{
+			// Apply tight ScissorRectOptim crop matrix to the culling view so GPU per-section DynamicMeshBounds
+			// frustum culling skips every off-scissor skeletal/dynamic section before vertex shading.
+			if (ShouldUseCSMScissorOptim())
+			{
+				const int32 FullResX = (int32)(ResolutionX + BorderSize * 2);
+				const int32 FullResY = (int32)(ResolutionY + BorderSize * 2);
+				constexpr int32 Pad = 4;
+				const int32 CropMinX = FMath::Max(0, ScissorRectOptim.Min.X - Pad);
+				const int32 CropMinY = FMath::Max(0, ScissorRectOptim.Min.Y - Pad);
+				const int32 CropMaxX = FMath::Min(FullResX, ScissorRectOptim.Max.X + Pad);
+				const int32 CropMaxY = FMath::Min(FullResY, ScissorRectOptim.Max.Y + Pad);
+
+				if (CropMaxX > CropMinX && CropMaxY > CropMinY &&
+					(CropMinX > 0 || CropMaxX < FullResX || CropMinY > 0 || CropMaxY < FullResY))
+				{
+					const double MinNdcX = (double)CropMinX / (double)FullResX * 2.0 - 1.0;
+					const double MaxNdcX = (double)CropMaxX / (double)FullResX * 2.0 - 1.0;
+					const double MaxNdcY = 1.0 - (double)CropMinY / (double)FullResY * 2.0;
+					const double MinNdcY = 1.0 - (double)CropMaxY / (double)FullResY * 2.0;
+
+					FMatrix ScissorCropMatrix = FMatrix::Identity;
+					ScissorCropMatrix.M[0][0] = 2.0 / (MaxNdcX - MinNdcX);
+					ScissorCropMatrix.M[1][1] = 2.0 / (MaxNdcY - MinNdcY);
+					ScissorCropMatrix.M[3][0] = -(MaxNdcX + MinNdcX) / (MaxNdcX - MinNdcX);
+					ScissorCropMatrix.M[3][1] = -(MaxNdcY + MinNdcY) / (MaxNdcY - MinNdcY);
+
+					FViewMatrices::FMinimalInitializer CroppedInit;
+					CroppedInit.ViewOrigin = -PreShadowTranslation;
+					CroppedInit.ConstrainedViewRect = GetOuterViewRect();
+					CroppedInit.ViewRotationMatrix = TranslatedWorldToView;
+					CroppedInit.ProjectionMatrix = ViewToClipOuter * ScissorCropMatrix;
+					Params.ViewMatrices = FViewMatrices(CroppedInit);
+				}
+			}
+
+			// Preserve 100% parity for small skeletal sections (e.g. leaves/branches) by disabling min-radius drop.
+			Params.Flags &= ~NANITE_VIEW_MIN_SCREEN_RADIUS_CULL;
+			bEnableSingleInstanceGPUCulling = true;
+		}
+		else if (bIs2DPerspectiveSpotMovable)
+		{
+			Params.Flags &= ~NANITE_VIEW_MIN_SCREEN_RADIUS_CULL;
+			bEnableSingleInstanceGPUCulling = true;
+		}
+
+		// TODO: Real prev frame matrices
+		Params.PrevViewMatrices = Params.ViewMatrices;
+		Params.ViewRect = GetInnerViewRect();
 		Nanite::SetCullingViewOverrides(ShadowDepthView, Params);
-		ViewIds.Add(InstanceCullingManager.RegisterView(Params));
+		const int32 RegisteredViewId = InstanceCullingManager.RegisterView(Params);
+		ViewIds.Add(RegisteredViewId);
+
+		if (bIs2DPerspectiveSpotMovable && Renderer.Scene)
+		{
+			static const auto CVarStaticMinDepthCull = IConsoleManager::Get().FindTConsoleVariableDataInt(TEXT("r.Shadow.CachedStaticMinDepthCull"));
+			if (!CVarStaticMinDepthCull || CVarStaticMinDepthCull->GetValueOnAnyThread() != 0)
+			{
+				const FCachedShadowMapData* CachedData = Renderer.Scene->GetExtension<FCSMSceneExtension>().GetCachedShadowMapData(GetLightSceneInfo().Id, GetCachedShadowMapIndex());
+				constexpr uint32 GridDim = (uint32)FCachedShadowMapData::StaticMinDepth2DGridDim;
+				if (CachedData && CachedData->bStaticMinDepthReady && !CachedData->bStaticMinDepthIsCubemap && CachedData->bCachedShadowMapHasPrimitives &&
+					CachedData->StaticMinDepthGrid.Num() == (int32)(GridDim * GridDim))
+				{
+					// Convert forward-Z max-depth grid (0=near, 1=far/empty) to reversed linear depth (1=near, 0=far/empty).
+					float RevLinearGrid[FCachedShadowMapData::StaticMinDepth2DGridDim * FCachedShadowMapData::StaticMinDepth2DGridDim];
+					for (uint32 i = 0; i < GridDim * GridDim; ++i)
+					{
+						RevLinearGrid[i] = FMath::Clamp(1.0f - CachedData->StaticMinDepthGrid[i], 0.0f, 1.0f);
+					}
+					const float TexelPad = 2.0f / (float)FMath::Max(1, FMath::Min(CachedData->StaticMinDepthResolution.X, CachedData->StaticMinDepthResolution.Y));
+					const float SpotMinOverMax = FMath::Clamp(MinSubjectZ / FMath::Max(MaxSubjectZ, 1.0f), 1.0e-5f, 0.99999f);
+					InstanceCullingManager.RegisterViewStaticMinDepthGrid(
+						RegisteredViewId,
+						TConstArrayView<float>(RevLinearGrid, GridDim * GridDim),
+						GridDim,
+						TexelPad,
+						SpotMinOverMax);
+				}
+			}
+		}
 	}
 	// Note: Needed to support legacy, non-GPU-Scene culled, primitives, this is merely used to allocate enough space for CPU-side replication.
 	const bool bMayUseHostCubeFaceReplication = bOnePassPointLightShadow && !HasVirtualShadowMap();
 	// Note: Iteracts with FShadowDepthPassMeshProcessor::Process and must be an overestimate of the actual replication done there.
 	const uint32 InstanceFactor = bMayUseHostCubeFaceReplication ? 6 : 1;
 
-	// Ensure all work goes down the one path to simplify processing
-	EBatchProcessingMode SingleInstanceProcessingMode = HasVirtualShadowMap() ? EBatchProcessingMode::Generic : EBatchProcessingMode::UnCulled;
+	// Ensure all work goes down the one path to simplify processing.
+	// Enable GPU per-view frustum & static-min-depth culling for one-pass cubemaps, movable CSM cascades, and cached 2D spot shadows.
+	EBatchProcessingMode SingleInstanceProcessingMode = bEnableSingleInstanceGPUCulling ? EBatchProcessingMode::Generic : EBatchProcessingMode::UnCulled;
 
 	ShadowDepthPass.DispatchPassSetup(
 		Renderer.Scene,
@@ -3637,156 +3952,120 @@ void FProjectedShadowInfo::ClearTransientArrays()
 
 void FProjectedShadowInfo::ComputeScissorRectOptim()
 {
-	ScissorRectOptim.Min = FIntPoint(0, 0);
-	ScissorRectOptim.Max = FIntPoint(ResolutionX, ResolutionY);
+	const int32 FullResX = ResolutionX + BorderSize * 2;
+	const int32 FullResY = ResolutionY + BorderSize * 2;
+	const FIntRect FullInnerRect(BorderSize, BorderSize, ResolutionX + BorderSize, ResolutionY + BorderSize);
+	ScissorRectOptim = FullInnerRect;
+
+	if (!DependentView || !DependentView->IsPerspectiveProjection())
+	{
+		return;
+	}
 
 	// Skip the scissor-rect optimization for frozen / captured shadows — clipped depth would void the cached atlas.
 	FScene* Scene = GetLightSceneInfo().Scene;
 	check(Scene);
 	if (Scene->GetExtension<FCSMSceneExtension>().GetCapturedView(GetLightSceneInfo().Id) != nullptr)
 	{
-		ScissorRectOptim.Min = FIntPoint(BorderSize, BorderSize);
-		ScissorRectOptim.Max = FIntPoint(ResolutionX + BorderSize, ResolutionY + BorderSize);
 		return;
 	}
 
-	// get the far plane corners in world space
 	const FMatrix& ViewMatrix = DependentView->ViewMatrices.GetWorldToView();
 	const FMatrix& ProjectionMatrix = DependentView->ViewMatrices.GetViewToClip();
+	if (FMath::Abs(ProjectionMatrix.M[0][0]) <= UE_SMALL_NUMBER || FMath::Abs(ProjectionMatrix.M[1][1]) <= UE_SMALL_NUMBER)
+	{
+		return;
+	}
+
+	const FVector CameraRight = ViewMatrix.GetColumn(0);
+	const FVector CameraUp = ViewMatrix.GetColumn(1);
 	const FVector CameraDirection = ViewMatrix.GetColumn(2);
 	const FVector ViewOrigin = DependentView->ViewMatrices.GetViewOrigin();
 
-	// Support asymmetric projection
-	// Get FOV and AspectRatio from the view's projection matrix.
-	float AspectRatio = ProjectionMatrix.M[1][1] / ProjectionMatrix.M[0][0];
-	bool bIsPerspectiveProjection = true;
+	const double TanHalfHoriz = 1.0 / (double)ProjectionMatrix.M[0][0];
+	const double TanHalfVert = 1.0 / (double)ProjectionMatrix.M[1][1];
+	const double AsymmetricX = (double)ProjectionMatrix.M[2][0];
+	const double AsymmetricY = (double)ProjectionMatrix.M[2][1];
 
-	// Build the camera frustum for this cascade
-	float HalfHorizontalFOV = bIsPerspectiveProjection ? FMath::Atan(1.0f / ProjectionMatrix.M[0][0]) : UE_PI / 4.0f;
-	float HalfVerticalFOV = bIsPerspectiveProjection ? FMath::Atan(1.0f / ProjectionMatrix.M[1][1]) : FMath::Atan((FMath::Tan(UE_PI / 4.0f) / AspectRatio));
-	float AsymmetricFOVScaleX = ProjectionMatrix.M[2][0];
-	float AsymmetricFOVScaleY = ProjectionMatrix.M[2][1];
-
-	// Far plane
-	const float EndHorizontalTotalLength = CascadeSettings.SplitFar * FMath::Tan(HalfHorizontalFOV);
-	const float EndVerticalTotalLength = CascadeSettings.SplitFar * FMath::Tan(HalfVerticalFOV);
-	const FVector EndCameraLeftOffset = ViewMatrix.GetColumn(0) * -EndHorizontalTotalLength * (1 + AsymmetricFOVScaleX);
-	const FVector EndCameraRightOffset = ViewMatrix.GetColumn(0) * EndHorizontalTotalLength * (1 - AsymmetricFOVScaleX);
-	const FVector EndCameraBottomOffset = ViewMatrix.GetColumn(1) * -EndVerticalTotalLength * (1 + AsymmetricFOVScaleY);
-	const FVector EndCameraTopOffset = ViewMatrix.GetColumn(1) * EndVerticalTotalLength * (1 - AsymmetricFOVScaleY);
-
-	FVector FrustumCorners[5];
-	FrustumCorners[0] = ViewOrigin + CameraDirection * CascadeSettings.SplitFar + EndCameraRightOffset + EndCameraTopOffset;//Far  Top    Right
-	FrustumCorners[1] = ViewOrigin + CameraDirection * CascadeSettings.SplitFar + EndCameraRightOffset + EndCameraBottomOffset;//Far  Bottom Right
-	FrustumCorners[2] = ViewOrigin + CameraDirection * CascadeSettings.SplitFar + EndCameraLeftOffset + EndCameraTopOffset;//Far  Top    Left
-	FrustumCorners[3] = ViewOrigin + CameraDirection * CascadeSettings.SplitFar + EndCameraLeftOffset + EndCameraBottomOffset;//Far  Bottom Left
-	FrustumCorners[4] = ViewOrigin + CameraDirection * CascadeSettings.SplitFar;//view direction
-
-	FMatrix WorldToShadow = FTranslationMatrix(PreShadowTranslation) *
-		FMatrix(TranslatedWorldToClipInnerMatrix) *
-		FMatrix(
-			FPlane(0.5f, 0, 0, 0),
-			FPlane(0, -0.5f, 0, 0),
-			FPlane(0, 0, InvMaxSubjectDepth, 0),
-			FPlane(
-				1.0f / (ResolutionX + BorderSize * 2) + 0.5f,
-				1.0f / (ResolutionY + BorderSize * 2) + 0.5f,
-				0,
-				1
-			)
-		);
-
-	int32 FullResX = ResolutionX + BorderSize * 2;
-	int32 FullResY = ResolutionY + BorderSize * 2;
-	FVector4 FrustumClipShadowCorners[6];
-	FVector4 ScaleView = FVector4(FullResX, FullResY, 1.0, 1.0);
-
-	// Transform each corners of the view frustum in Shadow clip space
-	for (int Index = 0; Index < 5; Index++)
+	// Respect near override only on the last cascade when uncached/static. For SDCM_MovablePrimitivesOnly overlays on a
+	// cached static last cascade, the cached static map already provides full [0, SplitFar] coverage for atmosphere while
+	// earlier cascades cover [0, SplitNear] for opaque, translucent, and volumetric fog receivers.
+	double SplitNear = FMath::Max(0.0, (double)CascadeSettings.SplitNear - (double)CascadeSettings.SplitNearFadeRegion);
+	const double SplitFar = FMath::Max(SplitNear, (double)CascadeSettings.SplitFar);
+	const FLightSceneProxy* LightProxy = GetLightSceneInfo().Proxy;
+	const bool bMovableOverlayUsesSplitNear =
+		CacheMode == SDCM_MovablePrimitivesOnly &&
+		CVarCSMShadowMovableLastCascadeUseSplitNear.GetValueOnRenderThread() != 0;
+	if (!bMovableOverlayUsesSplitNear && LightProxy && (LightProxy->GetCastShadowsOnClouds() || LightProxy->GetCastShadowsOnAtmosphere()))
 	{
-		FrustumClipShadowCorners[Index] = WorldToShadow.TransformPosition(FrustumCorners[Index]);
-		FrustumClipShadowCorners[Index] /= FrustumClipShadowCorners[Index].W;
-		FrustumClipShadowCorners[Index] *= ScaleView;
+		const uint32 NumNearAndFarCascades = GetNumViewDependentWholeSceneShadows(
+			GetLightSceneInfo(), *DependentView, GetLightSceneInfo().IsPrecomputedLightingValid());
+		if ((uint32)(CascadeSettings.ShadowSplitIndex + 1) >= NumNearAndFarCascades)
+		{
+			SplitNear = 0.0;
+		}
 	}
 
-	// Transform the origin of the view frustum in Shadow Clip Space
-	FrustumClipShadowCorners[5] = WorldToShadow.TransformPosition(ViewOrigin);
-	FrustumClipShadowCorners[5] /= FrustumClipShadowCorners[4].W;
-	FrustumClipShadowCorners[5] *= ScaleView;
+	const double NearHoriz = SplitNear * TanHalfHoriz;
+	const double NearVert = SplitNear * TanHalfVert;
+	const FVector NearLeft = CameraRight * (-NearHoriz * (1.0 + AsymmetricX));
+	const FVector NearRight = CameraRight * (NearHoriz * (1.0 - AsymmetricX));
+	const FVector NearBottom = CameraUp * (-NearVert * (1.0 + AsymmetricY));
+	const FVector NearTop = CameraUp * (NearVert * (1.0 - AsymmetricY));
+	const FVector NearCenter = ViewOrigin + CameraDirection * SplitNear;
 
-	auto ComputeScissorIntersection = [FullResX, FullResY](const FLine2d& Line)
-	{
-		FLine2d Borders[4] = { FLine2d(FVector2d(0.0, 0.0), FVector2d(1.0, 0.0)),
-			FLine2d(FVector2d(FullResX, 0.0), FVector2d(0.0, 1.0)),
-			FLine2d(FVector2d(FullResX, FullResY), FVector2d(-1.0, 0.0)),
-			FLine2d(FVector2d(0.0, FullResY), FVector2d(0.0, -1.0)) };
+	const double FarHoriz = SplitFar * TanHalfHoriz;
+	const double FarVert = SplitFar * TanHalfVert;
+	const FVector FarLeft = CameraRight * (-FarHoriz * (1.0 + AsymmetricX));
+	const FVector FarRight = CameraRight * (FarHoriz * (1.0 - AsymmetricX));
+	const FVector FarBottom = CameraUp * (-FarVert * (1.0 + AsymmetricY));
+	const FVector FarTop = CameraUp * (FarVert * (1.0 - AsymmetricY));
+	const FVector FarCenter = ViewOrigin + CameraDirection * SplitFar;
 
-		FVector2D Result = FVector2D::ZeroVector;
-
-		float MinDistance = 100000.0f;
-		bool bIntersectionvalid = false;
-
-		for (int Index = 0; Index < 4; Index++)
-		{
-			FVector2D IntPoint;
-			if (Line.IntersectionPoint(Borders[Index], IntPoint))
-			{
-				//check if the point is behind
-				FVector2D IntVector = (IntPoint - Line.Origin);
-				if (FVector2D::DotProduct(IntVector.GetSafeNormal(), Line.Direction) > 0.0)
-				{
-					float IntersectionDistance = FVector2D::Distance(IntPoint, Line.Origin);
-					if (IntersectionDistance < MinDistance)
-					{
-						Result = IntPoint;
-						MinDistance = IntersectionDistance;
-						bIntersectionvalid = true;
-					}
-				}
-			}
-		}
-		return FVector4(Result.X, Result.Y, 0.0, 0.0);
+	const FVector FrustumCorners[8] = {
+		NearCenter + NearRight + NearTop,
+		NearCenter + NearRight + NearBottom,
+		NearCenter + NearLeft + NearTop,
+		NearCenter + NearLeft + NearBottom,
+		FarCenter + FarRight + FarTop,
+		FarCenter + FarRight + FarBottom,
+		FarCenter + FarLeft + FarTop,
+		FarCenter + FarLeft + FarBottom,
 	};
 
-	// compute the intersection with shadow render target borders
-	FVector2D FrustrumOrigin2D = FVector2D(FrustumClipShadowCorners[5].X, FrustumClipShadowCorners[5].Y);
+	const FMatrix WorldToClipOuter = FTranslationMatrix(PreShadowTranslation) * FMatrix(TranslatedWorldToClipOuterMatrix);
 
-	if (FrustrumOrigin2D.X >= 0.0 && FrustrumOrigin2D.X <= FullResX &&
-		FrustrumOrigin2D.Y >= 0.0 && FrustrumOrigin2D.Y <= FullResY)
+	double MinPixelX = (double)FullResX;
+	double MinPixelY = (double)FullResY;
+	double MaxPixelX = 0.0;
+	double MaxPixelY = 0.0;
+
+	for (int32 CornerIndex = 0; CornerIndex < 8; ++CornerIndex)
 	{
-		// Compute the intersection of the view frustum corners in shadow clip space
-		for (int Index = 0; Index < 5; Index++)
-		{			
-			FLine2d FrustumLine = FLine2d(FrustrumOrigin2D, (FVector2D(FrustumClipShadowCorners[Index].X, FrustumClipShadowCorners[Index].Y) - FrustrumOrigin2D).GetSafeNormal());
-			FrustumClipShadowCorners[Index] = ComputeScissorIntersection(FrustumLine);
-		}
-
-		// Get the scissor rect min and max values from the intersection result
-		FIntRect ScissorMinMax(FIntPoint(FullResX, FullResX), FIntPoint(0, 0));
-
-		for (int Index = 0; Index < 6; Index++)
+		const FVector4 ClipPos = WorldToClipOuter.TransformFVector4(FVector4(FrustumCorners[CornerIndex], 1.0));
+		if (FMath::Abs(ClipPos.W) <= UE_SMALL_NUMBER)
 		{
-			if (FrustumClipShadowCorners[Index].X < ScissorMinMax.Min.X)
-			{
-				ScissorMinMax.Min.X = FMath::Clamp(FrustumClipShadowCorners[Index].X, 0, FullResX);
-			}
-			if (FrustumClipShadowCorners[Index].Y < ScissorMinMax.Min.Y)
-			{
-				ScissorMinMax.Min.Y = FMath::Clamp(FrustumClipShadowCorners[Index].Y, 0, FullResY);
-			}
-			if (FrustumClipShadowCorners[Index].X > ScissorMinMax.Max.X)
-			{
-				ScissorMinMax.Max.X = FMath::Clamp(FrustumClipShadowCorners[Index].X, 0, FullResX);
-			}
-			if (FrustumClipShadowCorners[Index].Y > ScissorMinMax.Max.Y)
-			{
-				ScissorMinMax.Max.Y = FMath::Clamp(FrustumClipShadowCorners[Index].Y, 0, FullResY);
-			}
+			return;
 		}
-		
-		ScissorRectOptim = ScissorMinMax;
-		ScissorRectOptim += FIntPoint(X, Y);
+		const double InvW = 1.0 / ClipPos.W;
+		const double PixelX = (ClipPos.X * InvW * 0.5 + 0.5) * (double)FullResX;
+		const double PixelY = (-ClipPos.Y * InvW * 0.5 + 0.5) * (double)FullResY;
+
+		MinPixelX = FMath::Min(MinPixelX, PixelX);
+		MinPixelY = FMath::Min(MinPixelY, PixelY);
+		MaxPixelX = FMath::Max(MaxPixelX, PixelX);
+		MaxPixelY = FMath::Max(MaxPixelY, PixelY);
 	}
+
+	// Conservative 16-texel margin covers PCF/SSS filter kernels, TAA jitter, and volumetric fog half-froxel jitter.
+	// Coordinates remain tile-local because FProjectedShadowInfo::SetStateForView adds (X, Y).
+	const int32 FilterPadding = 16;
+	const int32 ClampedMinX = FMath::Clamp(FMath::FloorToInt(MinPixelX) - FilterPadding, FullInnerRect.Min.X, FullInnerRect.Max.X);
+	const int32 ClampedMinY = FMath::Clamp(FMath::FloorToInt(MinPixelY) - FilterPadding, FullInnerRect.Min.Y, FullInnerRect.Max.Y);
+	const int32 ClampedMaxX = FMath::Clamp(FMath::CeilToInt(MaxPixelX) + FilterPadding, ClampedMinX, FullInnerRect.Max.X);
+	const int32 ClampedMaxY = FMath::Clamp(FMath::CeilToInt(MaxPixelY) + FilterPadding, ClampedMinY, FullInnerRect.Max.Y);
+
+	ScissorRectOptim = FIntRect(ClampedMinX, ClampedMinY, ClampedMaxX, ClampedMaxY);
 }
 
 bool FProjectedShadowInfo::ShouldCSMRenderDepthThisFrame(
@@ -4891,6 +5170,47 @@ void BuildLightViewFrustumConvexHulls(const FVector& LightOrigin, const TArray<F
 	}
 }
 
+static bool GetOrEvaluateSkeletalShadowSubBounds(
+	FDynamicShadowsTaskData& TaskData,
+	const FPrimitiveSceneInfo* PrimitiveSceneInfo,
+	TArray<FBoxSphereBounds, TInlineAllocator<32>>& OutSubBounds,
+	TArray<uint64, TInlineAllocator<32>>& OutSectionMasks,
+	int32& OutEvaluatedLODIndex)
+{
+	OutSubBounds.Reset();
+	OutSectionMasks.Reset();
+	OutEvaluatedLODIndex = INDEX_NONE;
+	if (CVarShadowSkeletalSubBoundsCulling.GetValueOnAnyThread() == 0 || !PrimitiveSceneInfo || !PrimitiveSceneInfo->Proxy)
+	{
+		return false;
+	}
+
+	const int32 PrimIdx = PrimitiveSceneInfo->GetIndex();
+	{
+		FRWScopeLock ReadLock(TaskData.SkeletalSubBoundsCacheLock, SLT_ReadOnly);
+		if (const FDynamicShadowsTaskData::FSkeletalSubBoundsCacheEntry* Cached = TaskData.SkeletalSubBoundsCache.Find(PrimIdx))
+		{
+			OutSubBounds = Cached->Bounds;
+			OutSectionMasks = Cached->SectionMasks;
+			OutEvaluatedLODIndex = Cached->EvaluatedLODIndex;
+			return !OutSubBounds.IsEmpty();
+		}
+	}
+
+	FDynamicShadowsTaskData::FSkeletalSubBoundsCacheEntry Computed;
+	EvaluateSkeletalProxyShadowSubBoundsWorld(PrimitiveSceneInfo->Proxy, Computed.Bounds, Computed.SectionMasks, Computed.EvaluatedLODIndex);
+
+	{
+		FRWScopeLock WriteLock(TaskData.SkeletalSubBoundsCacheLock, SLT_Write);
+		TaskData.SkeletalSubBoundsCache.FindOrAdd(PrimIdx) = Computed;
+	}
+
+	OutSubBounds = MoveTemp(Computed.Bounds);
+	OutSectionMasks = MoveTemp(Computed.SectionMasks);
+	OutEvaluatedLODIndex = Computed.EvaluatedLODIndex;
+	return !OutSubBounds.IsEmpty();
+}
+
 bool IntersectsConvexHulls(FLightViewFrustumConvexHulls const& ConvexHulls, FBoxSphereBounds const& Bounds)
 {
 	if (ConvexHulls.Num() == 0)
@@ -5028,14 +5348,456 @@ void FSceneRenderer::CreateWholeSceneProjectedShadow(
 				FWholeSceneProjectedShadowInitializer& ProjectedShadowInitializer = ProjectedShadowInitializers[ShadowIndex];
 				
 				// Consolidate repeated operation into a single site.
-				auto AddInteractingPrimitives = [bStaticSceneOnly, &Views = this->Views, FeatureLevel = this->FeatureLevel, &TaskData]
+				const FSphere LightBoundingSphere = LightSceneInfo->Proxy->GetBoundingSphere();
+				const bool bHasFiniteLightSphere = (LightBoundingSphere.W > 0.0 && LightBoundingSphere.W < 1.0e8);
+				const bool bIsRectLight = (LightSceneInfo->Proxy->GetLightType() == LightType_Rect);
+				const FVector RectLightOrigin = bIsRectLight ? LightSceneInfo->Proxy->GetOrigin() : FVector::ZeroVector;
+				const FVector RectLightDir = bIsRectLight ? LightSceneInfo->Proxy->GetDirection() : FVector::ZeroVector;
+				const FVector RectLightAbsDir = RectLightDir.GetAbs();
+				const double RectLightBackMargin = bIsRectLight ? FMath::Max(16.0, 0.06 * (double)LightSceneInfo->Proxy->GetRadius()) : 0.0;
+				bool bHasRectBarnDoors = false;
+				FVector RectBarnNormals[4];
+				FVector RectBarnAbsNormals[4];
+				double RectBarnOffsets[4] = { 0.0, 0.0, 0.0, 0.0 };
+				if (bIsRectLight)
+				{
+					FLightRenderParameters RectLightParams;
+					LightSceneInfo->Proxy->GetLightShaderParameters(RectLightParams);
+					if (RectLightParams.RectLightBarnCosAngle > 0.035f && RectLightParams.RectLightBarnLength > 0.01f)
+					{
+						const double CosTheta = (double)RectLightParams.RectLightBarnCosAngle;
+						const double SinTheta = FMath::Sqrt(FMath::Max(0.0, 1.0 - CosTheta * CosTheta));
+						const double BarnDepth = CosTheta * (double)RectLightParams.RectLightBarnLength;
+						const double BarnOut = SinTheta * (double)RectLightParams.RectLightBarnLength;
+						if (BarnDepth > 0.01)
+						{
+							const FVector AxisY = FVector(RectLightParams.Tangent).GetSafeNormal();
+							const FVector AxisX = FVector::CrossProduct(AxisY, RectLightDir).GetSafeNormal();
+							if (!AxisX.IsNearlyZero() && !AxisY.IsNearlyZero())
+							{
+								const double Ex = FMath::Max(0.0, (double)RectLightParams.SourceRadius);
+								const double Ey = FMath::Max(0.0, (double)RectLightParams.SourceLength);
+								const double SlopeX = (2.0 * Ex + BarnOut) / BarnDepth;
+								const double SlopeY = (2.0 * Ey + BarnOut) / BarnDepth;
+								const double InvLenX = 1.0 / FMath::Sqrt(1.0 + SlopeX * SlopeX);
+								const double InvLenY = 1.0 / FMath::Sqrt(1.0 + SlopeY * SlopeY);
+
+								RectBarnNormals[0] = ( AxisX - RectLightDir * SlopeX) * InvLenX;
+								RectBarnNormals[1] = (-AxisX - RectLightDir * SlopeX) * InvLenX;
+								RectBarnNormals[2] = ( AxisY - RectLightDir * SlopeY) * InvLenY;
+								RectBarnNormals[3] = (-AxisY - RectLightDir * SlopeY) * InvLenY;
+								RectBarnOffsets[0] = (Ex + RectLightBackMargin) * InvLenX;
+								RectBarnOffsets[1] = (Ex + RectLightBackMargin) * InvLenX;
+								RectBarnOffsets[2] = (Ey + RectLightBackMargin) * InvLenY;
+								RectBarnOffsets[3] = (Ey + RectLightBackMargin) * InvLenY;
+								for (int32 PlaneIdx = 0; PlaneIdx < 4; ++PlaneIdx)
+								{
+									RectBarnAbsNormals[PlaneIdx] = RectBarnNormals[PlaneIdx].GetAbs();
+								}
+								bHasRectBarnDoors = true;
+							}
+						}
+					}
+				}
+
+				// Returns 0 when the primitive is conservatively occluded by cached static geometry across all projected faces/regions.
+				// For one-pass point light cubemaps, returns the 6-bit mask of cubemap faces where the primitive may be unoccluded.
+				// For 2D shadows (or when static min-depth data is unavailable / light lies inside bounds), returns 0x3Fu.
+				auto GetVisibleFaceMaskFromCachedStaticShadow = [](const FCachedShadowMapData& CachedData, const FProjectedShadowInfo* ProjectedShadowInfo, const FBoxSphereBounds& Bounds) -> uint8
+				{
+					if (!CachedData.bStaticMinDepthReady || CachedData.StaticMinDepthGrid.IsEmpty() || !ProjectedShadowInfo)
+					{
+						return 0x3Fu;
+					}
+
+					const FVector Center = Bounds.Origin + ProjectedShadowInfo->PreShadowTranslation;
+					const FVector ExpExtent = Bounds.BoxExtent + FVector(16.0);
+					const FVector RelMin = Center - ExpExtent;
+					const FVector RelMax = Center + ExpExtent;
+					const FVector Corners[8] = {
+						FVector(RelMin.X, RelMin.Y, RelMin.Z),
+						FVector(RelMax.X, RelMin.Y, RelMin.Z),
+						FVector(RelMin.X, RelMax.Y, RelMin.Z),
+						FVector(RelMax.X, RelMax.Y, RelMin.Z),
+						FVector(RelMin.X, RelMin.Y, RelMax.Z),
+						FVector(RelMax.X, RelMin.Y, RelMax.Z),
+						FVector(RelMin.X, RelMax.Y, RelMax.Z),
+						FVector(RelMax.X, RelMax.Y, RelMax.Z),
+					};
+
+					if (ProjectedShadowInfo->bOnePassPointLightShadow)
+					{
+						if (!CachedData.bStaticMinDepthIsCubemap || CachedData.StaticMinDepthGrid.Num() != 6 * FCachedShadowMapData::StaticMinDepthCubeGridDim * FCachedShadowMapData::StaticMinDepthCubeGridDim)
+						{
+							return 0x3Fu;
+						}
+						if (FMath::Abs(Center.X) <= ExpExtent.X && FMath::Abs(Center.Y) <= ExpExtent.Y && FMath::Abs(Center.Z) <= ExpExtent.Z)
+						{
+							return 0x3Fu;
+						}
+
+						constexpr int32 GridDim = FCachedShadowMapData::StaticMinDepthCubeGridDim;
+						const double TexelPad = 1.0 / (double)FMath::Max(1, CachedData.StaticMinDepthResolution.X);
+						uint8 VisibleFaceMask = 0u;
+						for (int32 FaceIndex = 0; FaceIndex < 6; ++FaceIndex)
+						{
+							// Exact conservative 90-degree pyramid check and clip against CubeDirections[FaceIndex]:
+							// Face 0=-X, 1=+X, 2=-Y, 3=+Y, 4=-Z, 5=+Z. Clipping the AABB to the face's 90-degree pyramid
+							// guarantees all 8 clipped corners satisfy Clip.W >= max(1.0, MinAbsO1, MinAbsO2) > 1.0 while
+							// strictly containing every point of the AABB that projects onto this cubemap face.
+							const int32 Axis = FaceIndex >> 1;
+							const bool bPos = (FaceIndex & 1) != 0;
+							const int32 O1 = (Axis + 1) % 3;
+							const int32 O2 = (Axis + 2) % 3;
+							const double FarAlongAxis = bPos ? RelMax[Axis] : -RelMin[Axis];
+							if (FarAlongAxis <= 1.0)
+							{
+								continue;
+							}
+							const double MinAbsO1 = (RelMin[O1] <= 0.0 && RelMax[O1] >= 0.0) ? 0.0 : FMath::Min(FMath::Abs(RelMin[O1]), FMath::Abs(RelMax[O1]));
+							const double MinAbsO2 = (RelMin[O2] <= 0.0 && RelMax[O2] >= 0.0) ? 0.0 : FMath::Min(FMath::Abs(RelMin[O2]), FMath::Abs(RelMax[O2]));
+							const double MinAxis = FMath::Max(1.0, FMath::Max(MinAbsO1, MinAbsO2));
+							if (FarAlongAxis < MinAxis)
+							{
+								continue;
+							}
+
+							FVector ClipMin = RelMin;
+							FVector ClipMax = RelMax;
+							if (bPos)
+							{
+								ClipMin[Axis] = FMath::Max(ClipMin[Axis], MinAxis);
+							}
+							else
+							{
+								ClipMax[Axis] = FMath::Min(ClipMax[Axis], -MinAxis);
+							}
+							ClipMin[O1] = FMath::Max(ClipMin[O1], -FarAlongAxis);
+							ClipMax[O1] = FMath::Min(ClipMax[O1],  FarAlongAxis);
+							ClipMin[O2] = FMath::Max(ClipMin[O2], -FarAlongAxis);
+							ClipMax[O2] = FMath::Min(ClipMax[O2],  FarAlongAxis);
+							if (ClipMin.X > ClipMax.X || ClipMin.Y > ClipMax.Y || ClipMin.Z > ClipMax.Z)
+							{
+								continue;
+							}
+
+							const FVector FaceCorners[8] = {
+								FVector(ClipMin.X, ClipMin.Y, ClipMin.Z),
+								FVector(ClipMax.X, ClipMin.Y, ClipMin.Z),
+								FVector(ClipMin.X, ClipMax.Y, ClipMin.Z),
+								FVector(ClipMax.X, ClipMax.Y, ClipMin.Z),
+								FVector(ClipMin.X, ClipMin.Y, ClipMax.Z),
+								FVector(ClipMax.X, ClipMin.Y, ClipMax.Z),
+								FVector(ClipMin.X, ClipMax.Y, ClipMax.Z),
+								FVector(ClipMax.X, ClipMax.Y, ClipMax.Z),
+							};
+
+							const FMatrix& FaceVP = ProjectedShadowInfo->OnePassShadowViewProjectionMatrices[FaceIndex];
+							double MinU = 2.0, MaxU = -1.0, MinV = 2.0, MaxV = -1.0;
+							double MaxRevZ = 0.0;
+							bool bClipUnderflow = false;
+							for (int32 c = 0; c < 8; ++c)
+							{
+								const FVector4 Clip = FaceVP.TransformFVector4(FVector4(FaceCorners[c], 1.0));
+								if (Clip.W <= 0.5)
+								{
+									bClipUnderflow = true;
+									break;
+								}
+								const double InvW = 1.0 / Clip.W;
+								const double U = Clip.X * InvW * 0.5 + 0.5;
+								const double V = -Clip.Y * InvW * 0.5 + 0.5;
+								const double RevZ = Clip.Z * InvW;
+								MinU = FMath::Min(MinU, U);
+								MaxU = FMath::Max(MaxU, U);
+								MinV = FMath::Min(MinV, V);
+								MaxV = FMath::Max(MaxV, V);
+								MaxRevZ = FMath::Max(MaxRevZ, RevZ);
+							}
+							if (bClipUnderflow)
+							{
+								VisibleFaceMask |= (1u << FaceIndex);
+								continue;
+							}
+							if (MaxU < 0.0 || MinU > 1.0 || MaxV < 0.0 || MinV > 1.0)
+							{
+								continue;
+							}
+
+							const int32 cx0 = FMath::Clamp(FMath::FloorToInt((MinU - TexelPad) * (double)GridDim), 0, GridDim - 1);
+							const int32 cx1 = FMath::Clamp(FMath::FloorToInt((MaxU + TexelPad) * (double)GridDim), 0, GridDim - 1);
+							const int32 cy0 = FMath::Clamp(FMath::FloorToInt((MinV - TexelPad) * (double)GridDim), 0, GridDim - 1);
+							const int32 cy1 = FMath::Clamp(FMath::FloorToInt((MaxV + TexelPad) * (double)GridDim), 0, GridDim - 1);
+							// Reverse-Z cubemap depth scales as ~1/z (Near=1cm); use a relative tolerance on top of the 16cm AABB padding.
+							const float ThresholdZ = (float)MaxRevZ * 1.02f + 1.0e-5f;
+							const int32 FaceBase = FaceIndex * (GridDim * GridDim);
+							bool bFaceVisible = false;
+							for (int32 cy = cy0; cy <= cy1 && !bFaceVisible; ++cy)
+							{
+								const int32 RowBase = FaceBase + cy * GridDim;
+								for (int32 cx = cx0; cx <= cx1; ++cx)
+								{
+									if (CachedData.StaticMinDepthGrid[RowBase + cx] <= ThresholdZ)
+									{
+										bFaceVisible = true;
+										break;
+									}
+								}
+							}
+							if (bFaceVisible)
+							{
+								VisibleFaceMask |= (1u << FaceIndex);
+							}
+						}
+						return VisibleFaceMask;
+					}
+					else
+					{
+						if (CachedData.bStaticMinDepthIsCubemap || CachedData.StaticMinDepthGrid.Num() != FCachedShadowMapData::StaticMinDepth2DGridDim * FCachedShadowMapData::StaticMinDepth2DGridDim)
+						{
+							return 0x3Fu;
+						}
+						if (FMath::Abs(Center.X) <= ExpExtent.X && FMath::Abs(Center.Y) <= ExpExtent.Y && FMath::Abs(Center.Z) <= ExpExtent.Z)
+						{
+							return 0x3Fu;
+						}
+
+						constexpr int32 GridDim = FCachedShadowMapData::StaticMinDepth2DGridDim;
+						const FMatrix SpotVP(ProjectedShadowInfo->TranslatedWorldToClipOuterMatrix);
+						const double NearW = FMath::Max(1.0, (double)ProjectedShadowInfo->MinSubjectZ * 0.5);
+
+						FVector4 ClipCorners[8];
+						bool bAllInsideClip = true;
+						for (int32 c = 0; c < 8; ++c)
+						{
+							const FVector4 Clip = SpotVP.TransformFVector4(FVector4(Corners[c], 1.0));
+							ClipCorners[c] = Clip;
+							if (Clip.W <= NearW || Clip.X < -Clip.W || Clip.X > Clip.W || Clip.Y < -Clip.W || Clip.Y > Clip.W || Clip.Z < 0.0)
+							{
+								bAllInsideClip = false;
+							}
+						}
+
+						double MinU = 2.0, MaxU = -1.0, MinV = 2.0, MaxV = -1.0;
+						double MaxClipZ = -TNumericLimits<double>::Max();
+						bool bAnyVisibleVertex = false;
+
+						auto AccumulateClipPoint = [&](const FVector4& Clip)
+						{
+							if (Clip.W <= 0.5)
+							{
+								return;
+							}
+							const double InvW = 1.0 / Clip.W;
+							const double U = FMath::Clamp(Clip.X * InvW * 0.5 + 0.5, 0.0, 1.0);
+							const double V = FMath::Clamp(-Clip.Y * InvW * 0.5 + 0.5, 0.0, 1.0);
+							MinU = FMath::Min(MinU, U);
+							MaxU = FMath::Max(MaxU, U);
+							MinV = FMath::Min(MinV, V);
+							MaxV = FMath::Max(MaxV, V);
+							MaxClipZ = FMath::Max(MaxClipZ, Clip.Z);
+							bAnyVisibleVertex = true;
+						};
+
+						if (bAllInsideClip)
+						{
+							for (int32 c = 0; c < 8; ++c)
+							{
+								AccumulateClipPoint(ClipCorners[c]);
+							}
+						}
+						else
+						{
+							// Exact Sutherland-Hodgman clipping of the 6 AABB faces in homogeneous clip space against all 6 frustum planes
+							// (NearW, Left, Right, Bottom, Top, Far), plus slab intersection of the 4 frustum corner edges with the AABB.
+							static constexpr int32 BoxFaces[6][4] = {
+								{ 0, 1, 3, 2 }, { 4, 6, 7, 5 },
+								{ 0, 4, 5, 1 }, { 2, 3, 7, 6 },
+								{ 0, 2, 6, 4 }, { 1, 5, 7, 3 },
+							};
+							auto EvalPlane = [NearW](int32 PlaneIdx, const FVector4& P) -> double
+							{
+								switch (PlaneIdx)
+								{
+								case 0: return P.W - NearW;
+								case 1: return P.X + P.W;
+								case 2: return P.W - P.X;
+								case 3: return P.Y + P.W;
+								case 4: return P.W - P.Y;
+								default: return P.Z + 1.0e-4;
+								}
+							};
+
+							FVector4 PolyA[12];
+							FVector4 PolyB[12];
+							for (int32 FaceIdx = 0; FaceIdx < 6; ++FaceIdx)
+							{
+								int32 Count = 4;
+								for (int32 k = 0; k < 4; ++k)
+								{
+									PolyA[k] = ClipCorners[BoxFaces[FaceIdx][k]];
+								}
+								FVector4* Src = PolyA;
+								FVector4* Dst = PolyB;
+								for (int32 PlaneIdx = 0; PlaneIdx < 6 && Count > 0; ++PlaneIdx)
+								{
+									int32 OutCount = 0;
+									FVector4 Prev = Src[Count - 1];
+									double PrevD = EvalPlane(PlaneIdx, Prev);
+									for (int32 k = 0; k < Count; ++k)
+									{
+										const FVector4 Curr = Src[k];
+										const double CurrD = EvalPlane(PlaneIdx, Curr);
+										if (CurrD >= 0.0)
+										{
+											if (PrevD < 0.0)
+											{
+												const double T = PrevD / (PrevD - CurrD);
+												Dst[OutCount++] = Prev + (Curr - Prev) * T;
+											}
+											Dst[OutCount++] = Curr;
+										}
+										else if (PrevD >= 0.0)
+										{
+											const double T = PrevD / (PrevD - CurrD);
+											Dst[OutCount++] = Prev + (Curr - Prev) * T;
+										}
+										Prev = Curr;
+										PrevD = CurrD;
+									}
+									Count = OutCount;
+									Swap(Src, Dst);
+								}
+								for (int32 k = 0; k < Count; ++k)
+								{
+									AccumulateClipPoint(Src[k]);
+								}
+							}
+
+							// Intersect the 4 frustum corner segments (NearW..MaxSubjectZ) with the padded AABB to capture
+							// vertices where a frustum edge pierces the AABB without any AABB face intersecting the frustum interior.
+							const FMatrix InvSpotVP = SpotVP.Inverse();
+							const double MaxZ = FMath::Max((double)ProjectedShadowInfo->MaxSubjectZ, NearW + 1.0);
+							const double MinZ = FMath::Max(1.0, (double)ProjectedShadowInfo->MinSubjectZ);
+							const double NearClipZ = (MaxZ - NearW) * MinZ / FMath::Max(MaxZ - MinZ, 1.0e-4);
+							for (int32 CornerIdx = 0; CornerIdx < 4; ++CornerIdx)
+							{
+								const double SignX = (CornerIdx & 1) ? 1.0 : -1.0;
+								const double SignY = (CornerIdx & 2) ? 1.0 : -1.0;
+								const FVector4 NearWorld4 = InvSpotVP.TransformFVector4(FVector4(SignX * NearW, SignY * NearW, NearClipZ, NearW));
+								const FVector4 FarWorld4 = InvSpotVP.TransformFVector4(FVector4(SignX * MaxZ, SignY * MaxZ, 0.0, MaxZ));
+								if (FMath::Abs(NearWorld4.W) <= 1.0e-6 || FMath::Abs(FarWorld4.W) <= 1.0e-6)
+								{
+									return 0x3Fu;
+								}
+								const FVector P0 = FVector(NearWorld4.X, NearWorld4.Y, NearWorld4.Z) / NearWorld4.W;
+								const FVector P1 = FVector(FarWorld4.X, FarWorld4.Y, FarWorld4.Z) / FarWorld4.W;
+								const FVector Dir = P1 - P0;
+								double tMin = 0.0;
+								double tMax = 1.0;
+								bool bHitBox = true;
+								for (int32 Axis = 0; Axis < 3; ++Axis)
+								{
+									if (FMath::Abs(Dir[Axis]) < 1.0e-8)
+									{
+										if (P0[Axis] < RelMin[Axis] || P0[Axis] > RelMax[Axis])
+										{
+											bHitBox = false;
+											break;
+										}
+									}
+									else
+									{
+										const double InvD = 1.0 / Dir[Axis];
+										double t0 = (RelMin[Axis] - P0[Axis]) * InvD;
+										double t1 = (RelMax[Axis] - P0[Axis]) * InvD;
+										if (t0 > t1) { Swap(t0, t1); }
+										tMin = FMath::Max(tMin, t0);
+										tMax = FMath::Min(tMax, t1);
+										if (tMin > tMax)
+										{
+											bHitBox = false;
+											break;
+										}
+									}
+								}
+								if (bHitBox)
+								{
+									AccumulateClipPoint(SpotVP.TransformFVector4(FVector4(FMath::Lerp(P0, P1, tMin), 1.0)));
+									AccumulateClipPoint(SpotVP.TransformFVector4(FVector4(FMath::Lerp(P0, P1, tMax), 1.0)));
+								}
+							}
+						}
+
+						if (!bAnyVisibleVertex || MaxU < 0.0 || MinU > 1.0 || MaxV < 0.0 || MinV > 1.0)
+						{
+							return 0u;
+						}
+
+						const double TexelPadX = 1.0 / (double)FMath::Max(1, CachedData.StaticMinDepthResolution.X);
+						const double TexelPadY = 1.0 / (double)FMath::Max(1, CachedData.StaticMinDepthResolution.Y);
+						const int32 cx0 = FMath::Clamp(FMath::FloorToInt((MinU - TexelPadX) * (double)GridDim), 0, GridDim - 1);
+						const int32 cx1 = FMath::Clamp(FMath::FloorToInt((MaxU + TexelPadX) * (double)GridDim), 0, GridDim - 1);
+						const int32 cy0 = FMath::Clamp(FMath::FloorToInt((MinV - TexelPadY) * (double)GridDim), 0, GridDim - 1);
+						const int32 cy1 = FMath::Clamp(FMath::FloorToInt((MaxV + TexelPadY) * (double)GridDim), 0, GridDim - 1);
+						// Forward linear depth of the closest clipped frustum point (0=near, 1=far), conservatively biased closer by 0.008.
+						// StaticMinDepthGrid stores per-cell MAX forward static depth (1.0 if any texel is empty); unoccluded if ANY cell >= ThresholdZ.
+						const float ThresholdZ = (float)FMath::Clamp(1.0 - MaxClipZ * (double)ProjectedShadowInfo->InvMaxSubjectDepth - 0.008, 0.0, 1.0);
+						for (int32 cy = cy0; cy <= cy1; ++cy)
+						{
+							const int32 RowBase = cy * GridDim;
+							for (int32 cx = cx0; cx <= cx1; ++cx)
+							{
+								if (CachedData.StaticMinDepthGrid[RowBase + cx] >= ThresholdZ)
+								{
+									return 0x3Fu;
+								}
+							}
+						}
+						return 0u;
+					}
+				};
+
+				auto AddInteractingPrimitives = [bStaticSceneOnly, &Views = this->Views, FeatureLevel = this->FeatureLevel, &TaskData, LightBoundingSphere, bHasFiniteLightSphere, bIsRectLight, RectLightOrigin, RectLightDir, RectLightAbsDir, RectLightBackMargin, bHasRectBarnDoors, &RectBarnNormals, &RectBarnAbsNormals, &RectBarnOffsets, &GetVisibleFaceMaskFromCachedStaticShadow]
 				(FLightPrimitiveInteraction* InteractionList, 
 					FProjectedShadowInfo* ProjectedShadowInfo, 
 					bool& bContainsNaniteSubjectsOut, 
 					const FLightViewFrustumConvexHulls& LightViewFrustumConvexHulls,
-					const TSharedPtr<FVirtualShadowMapPerLightCacheEntry> &VirtualSmCacheEntry
+					const TSharedPtr<FVirtualShadowMapPerLightCacheEntry> &VirtualSmCacheEntry,
+					const FCachedShadowMapData* StaticOcclusionData = nullptr,
+					uint8* InOutVisibleCubeFaceMask = nullptr
 				)
 				{
+					auto PassesRectLightBounds = [&](const FBoxSphereBounds& TestBounds) -> bool
+					{
+						if (!bIsRectLight)
+						{
+							return true;
+						}
+						const FVector RelOrigin = TestBounds.Origin - RectLightOrigin;
+						const double MaxForwardDist =
+							FVector::DotProduct(RelOrigin, RectLightDir)
+							+ FVector::DotProduct(TestBounds.BoxExtent, RectLightAbsDir);
+						if (MaxForwardDist < -RectLightBackMargin)
+						{
+							return false;
+						}
+						if (bHasRectBarnDoors)
+						{
+							for (int32 PlaneIdx = 0; PlaneIdx < 4; ++PlaneIdx)
+							{
+								const double MinSignedDist =
+									FVector::DotProduct(RelOrigin, RectBarnNormals[PlaneIdx])
+									- FVector::DotProduct(TestBounds.BoxExtent, RectBarnAbsNormals[PlaneIdx]);
+								if (MinSignedDist > RectBarnOffsets[PlaneIdx])
+								{
+									return false;
+								}
+							}
+						}
+						return true;
+					};
+
 					for (FLightPrimitiveInteraction* Interaction = InteractionList; Interaction; Interaction = Interaction->GetNextPrimitive())
 					{
 						if (Interaction->HasShadow()
@@ -5054,10 +5816,94 @@ void FSceneRenderer::CreateWholeSceneProjectedShadow(
 							{
 								const FPrimitiveSceneInfo* PrimitiveSceneInfo = Interaction->GetPrimitiveSceneInfo();
 								FBoxSphereBounds const& Bounds = PrimitiveSceneInfo->Proxy->GetBounds();
-								if (IntersectsConvexHulls(LightViewFrustumConvexHulls, Bounds))
+								if (!PassesRectLightBounds(Bounds))
 								{
-									if (ProjectedShadowInfo->AddSubjectPrimitive(Interaction->GetPrimitiveSceneInfo(), Views, false)
-										&& VirtualSmCacheEntry.IsValid())
+									continue;
+								}
+								uint8 PrimVisibleFaceMask = 0x3Fu;
+								if (StaticOcclusionData)
+								{
+									PrimVisibleFaceMask = GetVisibleFaceMaskFromCachedStaticShadow(*StaticOcclusionData, ProjectedShadowInfo, Bounds);
+									if (PrimVisibleFaceMask == 0u)
+									{
+										continue;
+									}
+								}
+								if (!IntersectsConvexHulls(LightViewFrustumConvexHulls, Bounds))
+								{
+									continue;
+								}
+
+								// Refine large GPU-skinned skeletal meshes using exact triangle-conservative spatial & per-section cluster sub-bounds
+								// so empty space inside a whole-actor AABB (and non-overlapping sections) do not defeat light-sphere, rect-light,
+								// frustum, or static shadow depth-grid culling.
+								uint64 VisibleSectionMask = ~0ull;
+								int32 VisibleSectionLOD = INDEX_NONE;
+								if ((StaticOcclusionData != nullptr || bIsRectLight || bHasFiniteLightSphere) && Bounds.BoxExtent.GetMax() >= 100.0)
+								{
+									TArray<FBoxSphereBounds, TInlineAllocator<32>> SubBounds;
+									TArray<uint64, TInlineAllocator<32>> SectionMasks;
+									int32 EvaluatedLODIndex = INDEX_NONE;
+									if (GetOrEvaluateSkeletalShadowSubBounds(TaskData, PrimitiveSceneInfo, SubBounds, SectionMasks, EvaluatedLODIndex))
+									{
+										uint8 CombinedFaceMask = 0u;
+										uint64 CombinedSectionMask = 0ull;
+										const double PaddedLightRadiusSq = bHasFiniteLightSphere ? FMath::Square(LightBoundingSphere.W + 16.0) : 0.0;
+										for (int32 ClusterIdx = 0; ClusterIdx < SubBounds.Num(); ++ClusterIdx)
+										{
+											const FBoxSphereBounds& Sub = SubBounds[ClusterIdx];
+											if (bHasFiniteLightSphere)
+											{
+												const FVector Delta = (Sub.Origin - LightBoundingSphere.Center).GetAbs() - Sub.BoxExtent;
+												const FVector Clamped(FMath::Max(0.0, Delta.X), FMath::Max(0.0, Delta.Y), FMath::Max(0.0, Delta.Z));
+												if (Clamped.SizeSquared() > PaddedLightRadiusSq)
+												{
+													continue;
+												}
+											}
+											if (!PassesRectLightBounds(Sub))
+											{
+												continue;
+											}
+											uint8 SubFaceMask = 0x3Fu;
+											if (StaticOcclusionData)
+											{
+												SubFaceMask = GetVisibleFaceMaskFromCachedStaticShadow(*StaticOcclusionData, ProjectedShadowInfo, Sub);
+												if (SubFaceMask == 0u)
+												{
+													continue;
+												}
+											}
+											if (!IntersectsConvexHulls(LightViewFrustumConvexHulls, Sub))
+											{
+												continue;
+											}
+											CombinedFaceMask |= SubFaceMask;
+											CombinedSectionMask |= SectionMasks[ClusterIdx];
+										}
+										if (CombinedFaceMask == 0u || CombinedSectionMask == 0ull)
+										{
+											continue;
+										}
+										PrimVisibleFaceMask = CombinedFaceMask;
+										VisibleSectionMask = CombinedSectionMask;
+										VisibleSectionLOD = EvaluatedLODIndex;
+									}
+								}
+
+								bool bSubjectAdded = false;
+								{
+									TGuardValue<uint64> SectionMaskGuard(GCurrentShadowSubjectVisibleSectionMask, VisibleSectionMask);
+									TGuardValue<int32> SectionLODGuard(GCurrentShadowSubjectSectionMaskLOD, VisibleSectionLOD);
+									bSubjectAdded = ProjectedShadowInfo->AddSubjectPrimitive(Interaction->GetPrimitiveSceneInfo(), Views, false);
+								}
+								if (bSubjectAdded)
+								{
+									if (InOutVisibleCubeFaceMask)
+									{
+										*InOutVisibleCubeFaceMask |= PrimVisibleFaceMask;
+									}
+									if (VirtualSmCacheEntry.IsValid())
 									{
 										// NOTE: We don't track revealed primitives for local lights
 										VirtualSmCacheEntry->OnPrimitiveRendered(PrimitiveSceneInfo, false);
@@ -5169,6 +6015,7 @@ void FSceneRenderer::CreateWholeSceneProjectedShadow(
 					{
 						// Create the projected shadow info.
 						FProjectedShadowInfo* ProjectedShadowInfo = Allocator.Create<FProjectedShadowInfo>();
+						ProjectedShadowInfo->CacheMode = CacheMode[CacheModeIndex];
 
 						ProjectedShadowInfo->SetupWholeSceneProjection(
 							LightSceneInfo,
@@ -5182,7 +6029,6 @@ void FSceneRenderer::CreateWholeSceneProjectedShadow(
 							SelectedViewIndex
 							);
 
-						ProjectedShadowInfo->CacheMode = CacheMode[CacheModeIndex];
 						ProjectedShadowInfo->CubeFaceShadowIndex = CubeFaceShadowIndex;
 						ProjectedShadowInfo->FadeAlphas = FadeAlphas;
 
@@ -5222,12 +6068,32 @@ void FSceneRenderer::CreateWholeSceneProjectedShadow(
 								BuildLightViewFrustumConvexHulls(LightOrigin, Views, LightViewFrustumConvexHulls);
 							}
 
+							const FCachedShadowMapData* StaticOcclusionData = nullptr;
+							if (CacheMode[CacheModeIndex] == SDCM_MovablePrimitivesOnly && !ProjectedShadowInfo->IsWholeSceneDirectionalShadow())
+							{
+								static const auto CVarStaticMinDepthCull = IConsoleManager::Get().FindTConsoleVariableDataInt(TEXT("r.Shadow.CachedStaticMinDepthCull"));
+								if (!CVarStaticMinDepthCull || CVarStaticMinDepthCull->GetValueOnAnyThread() != 0)
+								{
+									const FCachedShadowMapData* CachedData = Scene->GetExtension<FCSMSceneExtension>().GetCachedShadowMapData(LightSceneInfo->Id, ProjectedShadowInfo->GetCachedShadowMapIndex());
+									if (CachedData && CachedData->bStaticMinDepthReady && CachedData->bCachedShadowMapHasPrimitives)
+									{
+										StaticOcclusionData = CachedData;
+									}
+								}
+							}
+
 							bool bCastCachedShadowFromMovablePrimitives = GCachedShadowsCastFromMovablePrimitives || LightSceneInfo->Proxy->GetForceCachedShadowsForMovablePrimitives();
 							if (CacheMode[CacheModeIndex] != SDCM_StaticPrimitivesOnly 
 								&& (CacheMode[CacheModeIndex] != SDCM_MovablePrimitivesOnly || bCastCachedShadowFromMovablePrimitives))
 							{
+								uint8 AccumulatedCubeFaceMask = 0u;
+								const bool bTrackCubeFaceMask = (CacheMode[CacheModeIndex] == SDCM_MovablePrimitivesOnly && ProjectedShadowInfo->bOnePassPointLightShadow && StaticOcclusionData != nullptr);
 								// Add all the shadow casting primitives affected by the light to the shadow's subject primitive list.
-								AddInteractingPrimitives(LightSceneInfo->GetDynamicInteractionOftenMovingPrimitiveList(), ProjectedShadowInfo, bContainsNaniteSubjects, LightViewFrustumConvexHulls, nullptr);
+								AddInteractingPrimitives(LightSceneInfo->GetDynamicInteractionOftenMovingPrimitiveList(), ProjectedShadowInfo, bContainsNaniteSubjects, LightViewFrustumConvexHulls, nullptr, StaticOcclusionData, bTrackCubeFaceMask ? &AccumulatedCubeFaceMask : nullptr);
+								if (bTrackCubeFaceMask)
+								{
+									ProjectedShadowInfo->CachedStaticVisibleCubeFaceMask = AccumulatedCubeFaceMask;
+								}
 							}
 						
 							if (CacheMode[CacheModeIndex] != SDCM_MovablePrimitivesOnly)
@@ -5867,11 +6733,100 @@ struct FGatherShadowPrimitivesPacket
 				}
 
 				bool bShadowRelevance = true;
+				uint64 CSMVisibleSectionMask = ~0ull;
+				int32 CSMVisibleSectionLOD = INDEX_NONE;
 
 				if (ProjectedShadowInfo->CacheMode == SDCM_MovablePrimitivesOnly)
 				{
 					// if the mesh is dynamic, it should cast csm.
 					bShadowRelevance = PrimitiveProxy->IsMeshShapeOftenMoving();
+
+					// Conservative finite-height directional shadow extrusion cull:
+					// For movable-only overlays on cascades Split > 0, a caster whose ray along LightDirection reaches
+					// SceneMinReceiverZ before ever entering [SplitNear - SplitNearFadeRegion, SplitFar] cannot cast
+					// a shadow onto any receiver in this cascade (earlier cascades cover [0, SplitNear]).
+					if (bShadowRelevance
+						&& ProjectedShadowInfo->CascadeSettings.ShadowSplitIndex > 0
+						&& LightDirection.Z < -0.05
+						&& TaskData.SceneMinReceiverZ > -1.0e7
+						&& CVarCSMShadowMovableLastCascadeUseSplitNear.GetValueOnRenderThread() != 0)
+					{
+						const double EffectiveSplitNear = FMath::Max(0.0, (double)ProjectedShadowInfo->CascadeSettings.SplitNear - (double)ProjectedShadowInfo->CascadeSettings.SplitNearFadeRegion);
+						if (EffectiveSplitNear > 16.0 && ProjectedShadowInfo->DependentView && ProjectedShadowInfo->DependentView->IsPerspectiveProjection())
+						{
+							const FViewMatrices& ShadowViewMatrices = ProjectedShadowInfo->DependentView->GetShadowViewMatrices();
+							const FVector CamOrigin = ShadowViewMatrices.GetViewOrigin();
+							const FVector CamForward = ShadowViewMatrices.GetWorldToView().GetColumn(2);
+							const double MaxCasterZ = (double)PrimitiveBounds.Origin.Z + (double)PrimitiveBounds.BoxExtent.Z;
+							const double MaxShadowTravel = FMath::Max(0.0, (MaxCasterZ - TaskData.SceneMinReceiverZ) / (-LightDirection.Z));
+							const double BoxMaxCamDepth = FVector::DotProduct(PrimitiveBounds.Origin - CamOrigin, CamForward)
+								+ FVector::DotProduct(PrimitiveBounds.BoxExtent, CamForward.GetAbs());
+							const double DirDotFwd = FVector::DotProduct(LightDirection, CamForward);
+							const double MaxReceiverCamDepth = BoxMaxCamDepth + FMath::Max(0.0, DirDotFwd) * MaxShadowTravel;
+							if (MaxReceiverCamDepth < EffectiveSplitNear - 16.0)
+							{
+								bShadowRelevance = false;
+							}
+						}
+					}
+
+					// Refine large GPU-skinned skeletal meshes (e.g. wide canopy/forest rigs) against cascade frustum & split-near extrusion.
+					if (bShadowRelevance && !bScreenSpaceSizeCulled && PrimitiveBounds.BoxExtent.GetMax() >= 150.0)
+					{
+						TArray<FBoxSphereBounds, TInlineAllocator<32>> SubBounds;
+						TArray<uint64, TInlineAllocator<32>> SectionMasks;
+						int32 EvaluatedLODIndex = INDEX_NONE;
+						if (GetOrEvaluateSkeletalShadowSubBounds(TaskData, PrimitiveSceneInfo, SubBounds, SectionMasks, EvaluatedLODIndex))
+						{
+							const bool bCheckSplitNear =
+								ProjectedShadowInfo->CascadeSettings.ShadowSplitIndex > 0
+								&& LightDirection.Z < -0.05
+								&& TaskData.SceneMinReceiverZ > -1.0e7
+								&& CVarCSMShadowMovableLastCascadeUseSplitNear.GetValueOnRenderThread() != 0
+								&& ProjectedShadowInfo->DependentView
+								&& ProjectedShadowInfo->DependentView->IsPerspectiveProjection();
+							const double EffectiveSplitNear = bCheckSplitNear
+								? FMath::Max(0.0, (double)ProjectedShadowInfo->CascadeSettings.SplitNear - (double)ProjectedShadowInfo->CascadeSettings.SplitNearFadeRegion)
+								: 0.0;
+							const FViewMatrices* ShadowViewMatrices = bCheckSplitNear ? &ProjectedShadowInfo->DependentView->GetShadowViewMatrices() : nullptr;
+							const FVector CamOrigin = ShadowViewMatrices ? ShadowViewMatrices->GetViewOrigin() : FVector::ZeroVector;
+							const FVector CamForward = ShadowViewMatrices ? ShadowViewMatrices->GetWorldToView().GetColumn(2) : FVector::ZeroVector;
+							const FVector CamForwardAbs = CamForward.GetAbs();
+							const double PosDirDotFwd = ShadowViewMatrices ? FMath::Max(0.0, FVector::DotProduct(LightDirection, CamForward)) : 0.0;
+							const double InvNegLightZ = (LightDirection.Z < -0.05) ? (1.0 / (-LightDirection.Z)) : 0.0;
+
+							uint64 CombinedSectionMask = 0ull;
+							for (int32 ClusterIdx = 0; ClusterIdx < SubBounds.Num(); ++ClusterIdx)
+							{
+								const FBoxSphereBounds& Sub = SubBounds[ClusterIdx];
+								if (!ProjectedShadowInfo->CascadeSettings.ShadowBoundsAccurate.IntersectBox(Sub.Origin, Sub.BoxExtent))
+								{
+									continue;
+								}
+								if (bCheckSplitNear && EffectiveSplitNear > 16.0)
+								{
+									const double SubMaxZ = (double)Sub.Origin.Z + (double)Sub.BoxExtent.Z;
+									const double SubShadowTravel = FMath::Max(0.0, (SubMaxZ - TaskData.SceneMinReceiverZ) * InvNegLightZ);
+									const double SubMaxCamDepth = FVector::DotProduct(Sub.Origin - CamOrigin, CamForward)
+										+ FVector::DotProduct(Sub.BoxExtent, CamForwardAbs);
+									if (SubMaxCamDepth + PosDirDotFwd * SubShadowTravel < EffectiveSplitNear - 16.0)
+									{
+										continue;
+									}
+								}
+								CombinedSectionMask |= SectionMasks[ClusterIdx];
+							}
+							if (CombinedSectionMask == 0ull)
+							{
+								bShadowRelevance = false;
+							}
+							else
+							{
+								CSMVisibleSectionMask = CombinedSectionMask;
+								CSMVisibleSectionLOD = EvaluatedLODIndex;
+							}
+						}
+					}
 				}
 				else if (ProjectedShadowInfo->CacheMode == SDCM_StaticPrimitivesOnly)
 				{
@@ -5929,12 +6884,16 @@ struct FGatherShadowPrimitivesPacket
 					&& (!LightProxy.UseCSMForDynamicObjects() || !PrimitiveProxy->HasStaticLighting() || TaskData.bMobileAllowStaticCSM))
 				{
 					FAddSubjectPrimitiveResult Result;
-					Result.Qword = ProjectedShadowInfo->AddSubjectPrimitive_AnyThread(
-						PrimitiveSceneInfoCompact,
-						TArrayView<FViewInfo>(),
-						TaskData.FeatureLevel,
-						ViewDependentWholeSceneShadowStats[ShadowIndex],
-						ViewDependentWholeSceneShadowOverflowedIndices[ShadowIndex]);
+					{
+						TGuardValue<uint64> SectionMaskGuard(GCurrentShadowSubjectVisibleSectionMask, CSMVisibleSectionMask);
+						TGuardValue<int32> SectionLODGuard(GCurrentShadowSubjectSectionMaskLOD, CSMVisibleSectionLOD);
+						Result.Qword = ProjectedShadowInfo->AddSubjectPrimitive_AnyThread(
+							PrimitiveSceneInfoCompact,
+							TArrayView<FViewInfo>(),
+							TaskData.FeatureLevel,
+							ViewDependentWholeSceneShadowStats[ShadowIndex],
+							ViewDependentWholeSceneShadowOverflowedIndices[ShadowIndex]);
+					}
 
 					if (Result.Qword != 0)
 					{
@@ -6113,6 +7072,25 @@ struct FGatherShadowPrimitivesPrepareTask
 	void AnyThreadTask()
 	{
 		TaskData.GatherStats.AddDefaulted(TaskData.ViewDependentWholeSceneShadows.Num());
+
+		{
+			double MinReceiverZ = TNumericLimits<double>::Max();
+			const int32 NumBounds = TaskData.Scene->PrimitiveBounds.Num();
+			for (int32 BoundIdx = 0; BoundIdx < NumBounds; ++BoundIdx)
+			{
+				const FBoxSphereBounds& B = TaskData.Scene->PrimitiveBounds[BoundIdx].BoxSphereBounds;
+				// Exclude huge sky domes/atmosphere proxies (>1 km vertical half-extent) that don't receive ground shadows.
+				if (B.BoxExtent.Z < 100000.0)
+				{
+					const double PrimMinZ = (double)B.Origin.Z - (double)B.BoxExtent.Z;
+					if (PrimMinZ < MinReceiverZ)
+					{
+						MinReceiverZ = PrimMinZ;
+					}
+				}
+			}
+			TaskData.SceneMinReceiverZ = (MinReceiverZ < TNumericLimits<double>::Max()) ? MinReceiverZ : -1.0e8;
+		}
 
 		if (GUseOctreeForShadowCulling)
 		{
@@ -6485,6 +7463,7 @@ void FSceneRenderer::AddViewDependentWholeSceneShadowsForView(
 							{
 								// Create the projected shadow info.
 								FProjectedShadowInfo* ProjectedShadowInfo = Allocator.Create<FProjectedShadowInfo>();
+								ProjectedShadowInfo->CacheMode = CacheMode[CacheModeIndex];
 								ProjectedShadowInfo->SetupWholeSceneProjection(
 									&LightSceneInfo,
 									&View,
@@ -6497,7 +7476,6 @@ void FSceneRenderer::AddViewDependentWholeSceneShadowsForView(
 								);
 								ProjectedShadowInfo->FadeAlphas = FadeAlphas;
 								ProjectedShadowInfo->ProjectionIndex = Index;
-								ProjectedShadowInfo->CacheMode = CacheMode[CacheModeIndex];
 
 								ProjectedShadowInfo->bIsDynamicOnly = (SplitIndex == 1);
 								ProjectedShadowInfo->CSMShadowDepthReuseIndex = BaseDepthReuseIndex + SplitIndex;
@@ -6731,18 +7709,25 @@ void FSceneRenderer::AllocateAtlasedShadowDepthTargets(
 		return;
 	}
 
-	const FIntPoint MaxTextureSize = GetShadowDepthTextureResolution(FeatureLevel);
-
-	TArray<FLayoutAndAssignedShadows, SceneRenderingAllocator> Layouts;
+	const FIntPoint BaseMaxTextureSize = GetShadowDepthTextureResolution(FeatureLevel);
+	FIntPoint MaxTextureSize = BaseMaxTextureSize;
 
 	// If shadow casters use stencil culling they can share a depth atlas
 	bool bCanUseShadowDepthAtlas = FProjectedShadowInfo::SupportsShadowStencilCulling(ShaderPlatform);
 
-	// Allocate shared atlas
-	if (bCanUseShadowDepthAtlas)
+	if (bCanUseShadowDepthAtlas && FeatureLevel >= ERHIFeatureLevel::SM5)
 	{
-		Layouts.Add(FLayoutAndAssignedShadows(MaxTextureSize));
+		const int32 MaxLocalAtlasRes = CVarShadowMaxLocalAtlasResolution.GetValueOnRenderThread();
+		if (MaxLocalAtlasRes > 0)
+		{
+			MaxTextureSize.X = FMath::Clamp(FMath::Max(BaseMaxTextureSize.X, MaxLocalAtlasRes), 1, (int32)GMaxShadowDepthBufferSizeX);
+			MaxTextureSize.Y = FMath::Clamp(FMath::Max(BaseMaxTextureSize.Y, MaxLocalAtlasRes), 1, (int32)GMaxShadowDepthBufferSizeY);
+		}
 	}
+
+	TArray<FLayoutAndAssignedShadows, SceneRenderingAllocator> Layouts;
+	TArray<FProjectedShadowInfo*, SceneRenderingAllocator> ShadowsToPack;
+	ShadowsToPack.Reserve(Shadows.Num());
 
 	for (int32 ShadowIndex = 0; ShadowIndex < Shadows.Num(); ShadowIndex++)
 	{
@@ -6762,48 +7747,69 @@ void FSceneRenderer::AllocateAtlasedShadowDepthTargets(
 		}
 		else
 		{
-			auto addCaster = [&](FLayoutAndAssignedShadows& Layout, FProjectedShadowInfo* ProjectedShadowInfo) -> bool
+			ShadowsToPack.Add(ProjectedShadowInfo);
+		}
+	}
+
+	if (bCanUseShadowDepthAtlas && ShadowsToPack.Num() > 1)
+	{
+		// First-Fit Decreasing bin packing minimizes total atlas count and Metal/D3D12 render pass transitions.
+		ShadowsToPack.Sort([](const FProjectedShadowInfo& A, const FProjectedShadowInfo& B)
+		{
+			const int64 AreaA = (int64)(A.ResolutionX + A.BorderSize * 2) * (int64)(A.ResolutionY + A.BorderSize * 2);
+			const int64 AreaB = (int64)(B.ResolutionX + B.BorderSize * 2) * (int64)(B.ResolutionY + B.BorderSize * 2);
+			if (AreaA != AreaB)
 			{
-				if (Layout.TextureLayout.AddElement(
-					ProjectedShadowInfo->X,
-					ProjectedShadowInfo->Y,
-					ProjectedShadowInfo->ResolutionX + ProjectedShadowInfo->BorderSize * 2,
-					ProjectedShadowInfo->ResolutionY + ProjectedShadowInfo->BorderSize * 2)
-					)
-				{
-					ProjectedShadowInfo->bAllocated = true;
-					Layout.Shadows.Add(ProjectedShadowInfo);
-					return true;
-				}
+				return AreaA > AreaB;
+			}
+			return A.ResolutionX > B.ResolutionX;
+		});
+	}
 
-				return false;
-			};
-
-			if (bCanUseShadowDepthAtlas)
+	for (FProjectedShadowInfo* ProjectedShadowInfo : ShadowsToPack)
+	{
+		auto addCaster = [&](FLayoutAndAssignedShadows& Layout, FProjectedShadowInfo* InShadow) -> bool
+		{
+			if (Layout.TextureLayout.AddElement(
+				InShadow->X,
+				InShadow->Y,
+				InShadow->ResolutionX + InShadow->BorderSize * 2,
+				InShadow->ResolutionY + InShadow->BorderSize * 2)
+				)
 			{
-				// Avoid infinite loop if texture cannot be allocated even on a fresh atlas
-				// This should not occur, but good to have a safeguard and will still trigger the check() below
-				for (int32 Attempt = 0; Attempt < 2; ++Attempt)
-				{
-					if (!addCaster(Layouts.Last(), ProjectedShadowInfo))
-					{
-						// Out of space, add a new atlas and try again
-						Layouts.Add(FLayoutAndAssignedShadows(MaxTextureSize));
-						continue;
-					}
+				InShadow->bAllocated = true;
+				Layout.Shadows.Add(InShadow);
+				return true;
+			}
 
+			return false;
+		};
+
+		if (bCanUseShadowDepthAtlas)
+		{
+			bool bPlaced = false;
+			for (FLayoutAndAssignedShadows& ExistingLayout : Layouts)
+			{
+				if (addCaster(ExistingLayout, ProjectedShadowInfo))
+				{
+					bPlaced = true;
 					break;
 				}
 			}
-			else
+			if (!bPlaced)
 			{
-				// Unique shadow map per caster
 				Layouts.Add(FLayoutAndAssignedShadows(MaxTextureSize));
 				addCaster(Layouts.Last(), ProjectedShadowInfo);
 			}
-
-			check(ProjectedShadowInfo->bAllocated);
 		}
+		else
+		{
+			// Unique shadow map per caster
+			Layouts.Add(FLayoutAndAssignedShadows(MaxTextureSize));
+			addCaster(Layouts.Last(), ProjectedShadowInfo);
+		}
+
+		check(ProjectedShadowInfo->bAllocated);
 	}
 
 	const TCHAR *ShadowMapName = bCanUseShadowDepthAtlas ? TEXT("ShadowDepthAtlas") : TEXT("ShadowDepth");
@@ -6811,6 +7817,10 @@ void FSceneRenderer::AllocateAtlasedShadowDepthTargets(
 	for (int32 LayoutIndex = 0; LayoutIndex < Layouts.Num(); LayoutIndex++)
 	{
 		const FLayoutAndAssignedShadows& CurrentLayout = Layouts[LayoutIndex];
+		if (CurrentLayout.Shadows.IsEmpty())
+		{
+			continue;
+		}
 
 		OutAtlases.AddDefaulted();
 		FSortedShadowMapAtlas& ShadowMapAtlas = OutAtlases.Last();

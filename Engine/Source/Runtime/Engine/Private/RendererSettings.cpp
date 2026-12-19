@@ -76,7 +76,7 @@ URendererSettings::URendererSettings(const FObjectInitializer& ObjectInitializer
 	bSupportPointLightWholeSceneShadows = true;
 	MorphTargetMaxBlendWeight = 5.f;
 	bSupportSkyAtmosphere = true;
-	SkinningShaderSupport = ESkinningShaderSupportMode::InlineShadersOnly;
+	SkinningShaderSupport = ESkinningShaderSupportMode::InlineAndSkinCacheShaders;
 	GPUSimulationTextureSizeX = 1024;
 	GPUSimulationTextureSizeY = 1024;
 	bEnableRayTracing = 0;

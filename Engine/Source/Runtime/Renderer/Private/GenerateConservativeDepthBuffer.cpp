@@ -35,7 +35,7 @@ IMPLEMENT_GLOBAL_SHADER(FGenerateConservativeDepthBufferCS, "/Engine/Private/Gen
 
 
 
-void AddGenerateConservativeDepthBufferPass(FViewInfo& View, FRDGBuilder& GraphBuilder, FRDGTextureRef ConservativeDepthTexture, FIntPoint ConservativeDepthFillSize, int32 DestinationPixelSizeAtFullRes)
+void AddGenerateConservativeDepthBufferPass(FViewInfo& View, FRDGBuilder& GraphBuilder, FRDGTextureRef ConservativeDepthTexture, FIntPoint ConservativeDepthFillSize, int32 DestinationPixelSizeAtFullRes, ERDGPassFlags PassFlags)
 {
 	if (View.HZB)
 	{
@@ -52,6 +52,7 @@ void AddGenerateConservativeDepthBufferPass(FViewInfo& View, FRDGBuilder& GraphB
 		const FIntVector DispatchCount = FIntVector::DivideAndRoundUp(FIntVector(ConservativeDepthFillSize.X, ConservativeDepthFillSize.Y, 1), FIntVector(8, 8, 1));
 		FComputeShaderUtils::AddPass(
 			GraphBuilder, RDG_EVENT_NAME("GenerateConservativeDepthBuffer"),
+			PassFlags,
 			ComputeShader, Parameters, DispatchCount);
 	}
 	else

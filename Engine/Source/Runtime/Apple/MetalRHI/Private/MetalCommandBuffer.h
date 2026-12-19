@@ -15,6 +15,7 @@ class FMetalCommandBuffer
 public:
     FMetalCommandBuffer(MTL::CommandBuffer* InCommandBuffer, FMetalCommandQueue& Queue) 
 	: EventStream(Queue.GetProfilerQueue())
+	, QueueType(Queue.GetQueueType())
     {
         CommandBuffer = InCommandBuffer;
 		CommandBuffer->retain();
@@ -26,6 +27,7 @@ public:
 	}
     
     FORCEINLINE MTL::CommandBuffer*& GetMTLCmdBuffer() { return CommandBuffer; }
+    FORCEINLINE EMetalQueueType GetQueueType() const { return QueueType; }
 	
 #if WITH_RHI_BREADCRUMBS
 	void BeginBreadcrumb(FMetalBreadcrumbInstance* Instance)
@@ -116,4 +118,5 @@ public:
 	
 private:
     MTL::CommandBuffer* CommandBuffer;
+    EMetalQueueType QueueType;
 };

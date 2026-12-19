@@ -4,6 +4,7 @@
 #pragma once
 
 #include "CoreMinimal.h"
+#include "RHIGPUReadback.h"
 #include "ShadowDepthCaptureView.h"
 #include "SceneExtensions.h"
 #include "SceneManagement.h"
@@ -50,10 +51,29 @@ public:
 	 */
 	int32 LastFrameExtraStaticShadowSubjects;
 
+	/**
+	 * Conservative per-tile minimum static reverse-Z depth (farthest static occluder) read back once after
+	 * SDCM_StaticPrimitivesOnly renders, used to CPU-cull SDCM_MovablePrimitivesOnly casters strictly behind static walls.
+	 */
+	static constexpr int32 StaticMinDepthCubeGridDim = 32;
+	static constexpr int32 StaticMinDepth2DGridDim = 32;
+	TArray<float> StaticMinDepthGrid;
+	TSharedPtr<FRHIGPUBufferReadback> StaticMinDepthReadback;
+	FIntPoint StaticMinDepthResolution = FIntPoint::ZeroValue;
+	bool bStaticMinDepthIsCubemap = false;
+	bool bStaticMinDepthReady = false;
+	bool bStaticMinDepthCaptureRequested = false;
+
 	void InvalidateCachedShadow()
 	{
 		ShadowMap.Release();
 		StaticShadowSubjectPersistentPrimitiveIdMap.SetRange(0, StaticShadowSubjectPersistentPrimitiveIdMap.Num(), false);
+		StaticMinDepthGrid.Reset();
+		StaticMinDepthReadback.Reset();
+		StaticMinDepthResolution = FIntPoint::ZeroValue;
+		bStaticMinDepthIsCubemap = false;
+		bStaticMinDepthReady = false;
+		bStaticMinDepthCaptureRequested = false;
 	}
 
 	FCachedShadowMapData(const FWholeSceneProjectedShadowInitializer& InInitializer, float InLastUsedTime);

@@ -123,8 +123,25 @@ FMetalShaderResourceView::FMetalShaderResourceView(FMetalDevice& InDevice, FRHIC
 	RHICmdList.RHIThreadFence(true);
 }
 
+void FMetalShaderResourceView::ReleaseCachedTypedViews()
+{
+	for (uint32 i = 0; i < CachedTypedViewCount; ++i)
+	{
+		if (CachedTypedViews[i].Texture)
+		{
+			FMetalDynamicRHI::Get().DeferredDelete(CachedTypedViews[i].Texture);
+			CachedTypedViews[i].Texture.reset();
+		}
+		CachedTypedViews[i].BufferPtr = nullptr;
+		CachedTypedViews[i].RingGeneration = 0;
+	}
+	CachedTypedViewCount = 0;
+	CachedTypedViewCursor = 0;
+}
+
 FMetalShaderResourceView::~FMetalShaderResourceView()
 {
+	ReleaseCachedTypedViews();
 #if PLATFORM_SUPPORTS_BINDLESS_RENDERING
 	if (IsMetalBindlessEnabled())
 	{
@@ -192,8 +209,6 @@ MTL::TextureType SRVDimensionToMetalTextureType(FMetalDevice& Device, FRHIViewDe
 
 void FMetalShaderResourceView::UpdateView(FMetalRHICommandContext* Context, const bool bConstructing)
 {
-    MTL_SCOPED_AUTORELEASE_POOL;
-    
 	Invalidate();
 
 	if (IsBuffer())
@@ -211,26 +226,83 @@ void FMetalShaderResourceView::UpdateView(FMetalRHICommandContext* Context, cons
 			case FRHIViewDesc::EBufferType::Typed:
 			{
 				MTL::PixelFormat Format = (MTL::PixelFormat)GMetalBufferFormats[Info.Format].LinearTextureFormat;
-				NS::UInteger Options = ((NS::UInteger)Buffer->Mode) << MTL::ResourceStorageModeShift;
-
 				const uint32 MinimumByteAlignment = Device.GetDevice()->minimumLinearTextureAlignmentForPixelFormat(Format);
 				const uint32 MinimumElementAlignment = MinimumByteAlignment / Info.StrideInBytes;
 				uint32 NumElements = Align(Info.NumElements, MinimumElementAlignment);
 				uint32 SizeInBytes = NumElements * Info.StrideInBytes;
-				
-				MTL::TextureDescriptor* Desc = MTL::TextureDescriptor::textureBufferDescriptor(
-					  Format
-					, NumElements
-					, MTL::ResourceOptions(Options)
-					, MTL::TextureUsageShaderRead
-				);
 
-				Desc->setAllowGPUOptimizedContents(false);
+				const FMetalBufferPtr& TransferBuffer = Buffer->GetCurrentBuffer();
+				const uint32 BackingOffset = Info.OffsetInBytes + TransferBuffer->GetOffset();
 
-				FMetalBufferPtr TransferBuffer = Buffer->GetCurrentBuffer();
-				MTLTexturePtr View = NS::TransferPtr(TransferBuffer->GetMTLBuffer()->newTexture(Desc, Info.OffsetInBytes+TransferBuffer->GetOffset(), SizeInBytes));
-				
-				InitAsTextureView(View);
+				if (Buffer->CanUseDynamicRing())
+				{
+					const FMetalBuffer* RawBufPtr = TransferBuffer.Get();
+					const uint32 RingGen = Buffer->DynamicRingGeneration;
+					bool bFoundCached = false;
+					for (uint32 i = 0; i < CachedTypedViewCount; ++i)
+					{
+						const FCachedTypedBufferView& Entry = CachedTypedViews[i];
+						if (Entry.BufferPtr == RawBufPtr
+							&& Entry.RingGeneration == RingGen
+							&& Entry.BackingOffset == BackingOffset
+							&& Entry.SizeInBytes == SizeInBytes
+							&& Entry.Format == Format
+							&& Entry.Texture)
+						{
+							InitAsTextureView(Entry.Texture);
+							bOwnsResource = false;
+							bFoundCached = true;
+							break;
+						}
+					}
+
+					if (!bFoundCached)
+					{
+						MTL_SCOPED_AUTORELEASE_POOL;
+						NS::UInteger Options = ((NS::UInteger)Buffer->Mode) << MTL::ResourceStorageModeShift;
+						MTL::TextureDescriptor* Desc = MTL::TextureDescriptor::textureBufferDescriptor(
+							  Format
+							, NumElements
+							, MTL::ResourceOptions(Options)
+							, MTL::TextureUsageShaderRead
+						);
+						Desc->setAllowGPUOptimizedContents(false);
+						MTLTexturePtr View = NS::TransferPtr(TransferBuffer->GetMTLBuffer()->newTexture(Desc, BackingOffset, SizeInBytes));
+
+						uint32 Slot = 0;
+						if (CachedTypedViewCount < CachedTypedViewCapacity)
+						{
+							Slot = CachedTypedViewCount++;
+						}
+						else
+						{
+							Slot = CachedTypedViewCursor;
+							CachedTypedViewCursor = (CachedTypedViewCursor + 1u) % CachedTypedViewCapacity;
+							if (CachedTypedViews[Slot].Texture)
+							{
+								FMetalDynamicRHI::Get().DeferredDelete(CachedTypedViews[Slot].Texture);
+							}
+						}
+						CachedTypedViews[Slot] = { RawBufPtr, RingGen, BackingOffset, SizeInBytes, Format, View };
+						InitAsTextureView(View);
+						bOwnsResource = false;
+					}
+					break;
+				}
+
+				{
+					MTL_SCOPED_AUTORELEASE_POOL;
+					NS::UInteger Options = ((NS::UInteger)Buffer->Mode) << MTL::ResourceStorageModeShift;
+					MTL::TextureDescriptor* Desc = MTL::TextureDescriptor::textureBufferDescriptor(
+						  Format
+						, NumElements
+						, MTL::ResourceOptions(Options)
+						, MTL::TextureUsageShaderRead
+					);
+					Desc->setAllowGPUOptimizedContents(false);
+					MTLTexturePtr View = NS::TransferPtr(TransferBuffer->GetMTLBuffer()->newTexture(Desc, BackingOffset, SizeInBytes));
+					InitAsTextureView(View);
+				}
 				break;
 			}
 			case FRHIViewDesc::EBufferType::Raw:
@@ -302,7 +374,8 @@ void FMetalShaderResourceView::UpdateView(FMetalRHICommandContext* Context, cons
 		}
 		else
 		{
-            uint32_t ArrayStart = Info.ArrayRange.First;
+			MTL_SCOPED_AUTORELEASE_POOL;
+			uint32_t ArrayStart = Info.ArrayRange.First;
             uint32_t ArraySize = Info.ArrayRange.Num;
             
 			if (Info.Dimension == FRHIViewDesc::EDimension::TextureCube || Info.Dimension == FRHIViewDesc::EDimension::TextureCubeArray)
@@ -523,7 +596,8 @@ void FMetalUnorderedAccessView::UpdateView(FMetalRHICommandContext* Context, con
 		}
 		else
 		{
-            uint32_t ArrayStart = Info.ArrayRange.First;
+			MTL_SCOPED_AUTORELEASE_POOL;
+			uint32_t ArrayStart = Info.ArrayRange.First;
             uint32_t ArraySize = Info.ArrayRange.Num;
             
             // Check the incoming texture type for whether this a cube or cube array

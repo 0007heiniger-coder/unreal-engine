@@ -217,7 +217,7 @@ FDynamicRHI::FRHIFinalizeContextsResult FMetalDynamicRHI::RHIFinalizeContexts(FR
 			Context->Finalize(Commands);
 			Context->ResetContext();
 
-			MetalCommandContextPool.Push(Context);
+			MetalCommandContextPool[(uint32)Context->GetQueueType()].Push(Context);
 		
 			Result.CommandLists[Pipeline] = new FMetalFinalizedCommands(MoveTemp(Commands));
 		}
@@ -519,10 +519,30 @@ void FMetalDynamicRHI::FlushBatchedPayloads(FMetalCommandQueue::FPayloadArray& P
 			FMetalPayload* Payload = PayloadsToSubmit[Index];
 			check(&Payload->Queue == &Queue);
 
-			for (FMetalCommandBuffer* CommandBuffer : Payload->CommandBuffersToExecute)
+			const int32 NumCBs = Payload->CommandBuffersToExecute.Num();
+			const bool bFuseSignalIntoLastCB = (Index == LastPayload - 1) && Payload->RequiresQueueFenceSignal() && (NumCBs > 0);
+			for (int32 CBIdx = 0; CBIdx < NumCBs; ++CBIdx)
 			{
+				FMetalCommandBuffer* CommandBuffer = Payload->CommandBuffersToExecute[CBIdx];
 				CommandBuffer->FlushProfilerEvents(Payload->EventStream, Time);
+				if (bFuseSignalIntoLastCB && CBIdx == NumCBs - 1)
+				{
+					check(Queue.GetSignalEvent().LastSignaledValue < Payload->CompletionFenceValue);
+					MTL::HandlerFunction CompletionHandler = [this](MTL::CommandBuffer* CompletedBuffer)
+					{
+						if (InterruptThread)
+						{
+							InterruptThread->Kick();
+						}
+					};
+					CommandBuffer->GetMTLCmdBuffer()->addCompletedHandler(CompletionHandler);
+					CommandBuffer->GetMTLCmdBuffer()->encodeSignalEvent(Queue.GetSignalEvent().MetalEvent, Payload->CompletionFenceValue);
+				}
 				Payload->Queue.CommitCommandBuffer(CommandBuffer);
+				if (bFuseSignalIntoLastCB && CBIdx == NumCBs - 1)
+				{
+					Queue.GetSignalEvent().LastSignaledValue.store(Payload->CompletionFenceValue, std::memory_order_release);
+				}
 			}
 		}
 
@@ -533,8 +553,8 @@ void FMetalDynamicRHI::FlushBatchedPayloads(FMetalCommandQueue::FPayloadArray& P
 	{
 		FMetalCommandQueue& Queue = Payload->Queue;
 
-		// Signal the queue fence
-		if (Payload->RequiresQueueFenceSignal())
+		// Signal the queue fence (only allocate a standalone signal command buffer if Flush() had no work CB to fuse into).
+		if (Payload->RequiresQueueFenceSignal() && Payload->CommandBuffersToExecute.IsEmpty())
 		{
 			check(Queue.GetSignalEvent().LastSignaledValue < Payload->CompletionFenceValue);
 

@@ -456,23 +456,58 @@ void BuildLightTilesCS(
 
 			uint ViewIndex = GetCardViewIndex(CardPage, Card, UVMin, UVMax, CardTileDepthRange, NumViews, true);
 
+			// Hoist card tile local & world bounds out of the NumLights loop (constant across all lights for this card tile).
+			float3 CardPageLocalCenter;
+			float3 CardPageLocalExtent;
+			GetCardLocalBBox(CardPage, Card, UVMin, UVMax, CardTileDepthRange, CardPageLocalCenter, CardPageLocalExtent);
+			const float3 CardPageWorldCenter = mul(Card.WorldToLocalRotation, CardPageLocalCenter) + Card.Origin;
+			const float3 CardPageWorldExtent = mul(abs(Card.WorldToLocalRotation), CardPageLocalExtent);
+			const float CardPageWorldBoundingSphere = length(CardPageLocalExtent);
+			const FDFVector3 PreViewTranslation = GetPreViewTranslation(ViewIndex);
+			const float3 PreViewTranslationF = DFHackToFloat(PreViewTranslation);
+			const float ViewExposure = GetViewExposure(ViewIndex);
+			const float3 TileTranslatedWorldPosition = CardPageWorldCenter + DFHackToFloat(PrimaryView.PreViewTranslation);
+
 			// Loop over lights to select N most important lights
 			for (uint LightIndex = GroupThreadId.x; LightIndex < NumLights; LightIndex += THREADGROUP_SIZE)
 			{
-				if (DoesLightInfluenceSphereAffectCardPageUVRange(LoadLumenLightInfluenceSphere(LightIndex), CardPage, Card, UVMin, UVMax, CardTileDepthRange))
+				const float4 InfluenceSphere = LoadLumenLightInfluenceSphere(LightIndex);
+				const float3 LightInfluenceSphereLocalCenter = mul(InfluenceSphere.xyz - Card.Origin, Card.WorldToLocalRotation);
+				const float BoxDistanceSq = ComputeSquaredDistanceFromBoxToPoint(CardPageLocalCenter, CardPageLocalExtent, LightInfluenceSphereLocalCenter);
+				if (BoxDistanceSq < InfluenceSphere.w * InfluenceSphere.w)
 				{
-					const FDFVector3 PreViewTranslation = GetPreViewTranslation(ViewIndex);
-					FLumenLight LumenLight = LoadLumenLight(LightIndex, DFHackToFloat(PreViewTranslation), GetViewExposure(ViewIndex));
+					FLumenLight LumenLight = LoadLumenLight(LightIndex, PreViewTranslationF, ViewExposure);
 
-					float3 CardPageWorldCenter = 0.0f; // LWC_TODO:
-					bool bLightAffectsCard = DoesLightAffectCardPageUVRange(LumenLight, CardPage, Card, UVMin, UVMax, CardTileDepthRange, CardPageWorldCenter);
+					bool bLightAffectsCard = (Card.LightingChannelMask & LumenLight.LightingChannelMask) != 0;
 					if (bLightAffectsCard)
 					{
-						// Center of a tile for estimating attenuation
-						float3 TranslatedWorldPosition = CardPageWorldCenter + DFHackToFloat(PrimaryView.PreViewTranslation);
+						const uint LightType = LumenLight.Type;
+						if (LightType == LIGHT_TYPE_SPOT)
+						{
+							const float3 LightPosition = LumenLight.ProxyPosition;
+							const float3 LightDirection = LumenLight.ProxyDirection;
+							const float ConeAxisDistance = dot(CardPageWorldCenter - LightPosition, LightDirection);
+							bLightAffectsCard = SphereIntersectCone(float4(CardPageWorldCenter, CardPageWorldBoundingSphere), LightPosition, LightDirection, LumenLight.CosConeAngle, LumenLight.SinConeAngle)
+								&& (ConeAxisDistance + CardPageWorldBoundingSphere > 0.0f)
+								&& (ConeAxisDistance - CardPageWorldBoundingSphere < LumenLight.ProxyRadius);
+						}
+						else if (LightType == LIGHT_TYPE_RECT)
+						{
+							const float3 LightDirection = LumenLight.ProxyDirection;
+							const float DistanceFromBoxCenterToPlane = dot(LightDirection, CardPageWorldCenter - LumenLight.ProxyPosition);
+							const float MaxExtent = dot(CardPageWorldExtent, abs(LightDirection));
+							bLightAffectsCard = (DistanceFromBoxCenterToPlane + MaxExtent > 0.0f);
+						}
+						else if (LightType != LIGHT_TYPE_DIRECTIONAL && LightType != LIGHT_TYPE_POINT)
+						{
+							bLightAffectsCard = false;
+						}
+					}
 
+					if (bLightAffectsCard)
+					{
 						FLightSample LightSample;
-						LightSample.Weight = GetLightWeight(LumenLight, TranslatedWorldPosition);
+						LightSample.Weight = GetLightWeight(LumenLight, TileTranslatedWorldPosition);
 						LightSample.LightIndex = LightIndex;
 						LightSample.LightType = LumenLight.bIsStandaloneLight ? 0 : LumenLight.Type;
 						LightSample.bHasShadowMask = LumenLight.bHasShadowMask;

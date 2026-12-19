@@ -224,6 +224,41 @@ class FApplyLowerHemisphereColorPS : public FGlobalShader
 };
 IMPLEMENT_GLOBAL_SHADER(FApplyLowerHemisphereColorPS, "/Engine/Private/ReflectionEnvironmentShaders.usf", "ApplyLowerHemisphereColorPS", SF_Pixel);
 
+class FApplyLowerHemisphereColorCS : public FGlobalShader
+{
+	DECLARE_GLOBAL_SHADER(FApplyLowerHemisphereColorCS);
+	SHADER_USE_PARAMETER_STRUCT(FApplyLowerHemisphereColorCS, FGlobalShader);
+
+	using FPermutationDomain = TShaderPermutationDomain<>;
+
+	BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+		SHADER_PARAMETER_STRUCT_REF(FViewUniformShaderParameters, ViewUniformBuffer)
+		SHADER_PARAMETER(int32, ApplyLowerHemisphereColor)
+		SHADER_PARAMETER(FVector4f, LowerHemisphereSolidColor)
+		SHADER_PARAMETER(FVector2f, SvPositionToUVScale)
+		SHADER_PARAMETER(int32, CubeFace)
+		SHADER_PARAMETER(uint32, CubeWidth)
+		SHADER_PARAMETER(uint32, CopySliceIndex)
+		SHADER_PARAMETER(int32, ApplyLowResCloudTexture)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D<float4>, LowResCloudTexture)
+		SHADER_PARAMETER_SAMPLER(SamplerState, LowResCloudSampler)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2DArray<float4>, SkyFacesCopyTexture)
+		SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2DArray<float4>, OutSkyCubeTextureUAV)
+	END_SHADER_PARAMETER_STRUCT()
+
+	static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+	{
+		return !IsMobilePlatform(Parameters.Platform);
+	}
+
+	static void ModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
+	{
+		FGlobalShader::ModifyCompilationEnvironment(Parameters, OutEnvironment);
+		OutEnvironment.SetDefine(TEXT("APPLY_LOWER_HEMISPHERE_COLOR_COMPUTESHADER"), 1);
+	}
+};
+IMPLEMENT_GLOBAL_SHADER(FApplyLowerHemisphereColorCS, "/Engine/Private/ReflectionEnvironmentShaders.usf", "ApplyLowerHemisphereColorCS", SF_Compute);
+
 
 class FRenderRealTimeReflectionHeightFogVS : public FGlobalShader
 {
@@ -518,6 +553,7 @@ void FScene::AllocateAndCaptureFrameSkyEnvMap(
 					CloudRC.bShouldViewRenderVolumetricRenderTarget = false;
 					CloudRC.bIsReflectionRendering = true;
 					CloudRC.bIsSkyRealTimeReflectionRendering = true;
+					CloudRC.bAsyncCompute = GSupportsEfficientAsyncCompute;
 					CloudRC.bSecondAtmosphereLightEnabled = IsSecondAtmosphereLightEnabledForCloud();
 
 					CloudRC.bSkipAtmosphericLightShadowmap = !CaptureShadowFromOpaque;
@@ -637,10 +673,16 @@ void FScene::AllocateAndCaptureFrameSkyEnvMap(
 			// The texture will be composited later using the ApplyLowerHemisphereColor pass.
 			const int32 CloudResolutionDivider = FMath::Clamp(CVarRealTimeReflectionCaptureVolumetricCloudResolutionDivider.GetValueOnRenderThread(), 1, 8);
 			FRDGTextureRef LowResCloudTextureArray[6] = { nullptr, nullptr, nullptr, nullptr, nullptr, nullptr };
+			const bool bOpaqueSolidLowerHemisphere = SkyLight->bLowerHemisphereIsSolidColor && SkyLight->LowerHemisphereColor.A >= 1.0f;
 			if (bShouldRenderVolumetricCloud && bExecuteCloud)
 			{
 				for (int32 CubeFace = StartCubeFace; CubeFace < EndCubeFace; CubeFace++)
 				{
+					// Face 5 (CubeFace_NegZ) has N.z < 0 for 100% of pixels, so ApplyLowerHemisphereColor completely overwrites it.
+					if (bOpaqueSolidLowerHemisphere && CubeFace == CubeFace_NegZ)
+					{
+						continue;
+					}
 					RDG_EVENT_SCOPE(GraphBuilder, "Capture Volumetric Cloud Face=%d", CubeFace);
 					const uint32 CubeWidthLow = CubeWidth / CloudResolutionDivider;
 
@@ -683,7 +725,33 @@ void FScene::AllocateAndCaptureFrameSkyEnvMap(
 						CloudRC.VolumetricCloudShadowTexture[0] = CloudShadowAOData.VolumetricCloudShadowMap[0];
 						CloudRC.VolumetricCloudShadowTexture[1] = CloudShadowAOData.VolumetricCloudShadowMap[1];
 
-						SceneRenderer.RenderVolumetricCloudsInternal(GraphBuilder, CloudRC, InstanceCullingManager, FIntRect(FIntPoint::ZeroValue, FIntPoint(CubeWidthLow, CubeWidthLow)));
+						// When the lower hemisphere is overwritten with an opaque solid color, clip side-face cloud raymarching
+						// to the upper hemisphere (+1 texel equator pad for bilinear LowResCloudSampler parity).
+						const int32 CubeWidthLowInt = (int32)CubeWidthLow;
+						FIntRect CloudCaptureRect(FIntPoint::ZeroValue, FIntPoint(CubeWidthLowInt, CubeWidthLowInt));
+						if (SkyLight->bLowerHemisphereIsSolidColor && SkyLight->LowerHemisphereColor.A >= 1.0f && CubeWidthLowInt >= 4)
+						{
+							const int32 HalfWidth = CubeWidthLowInt / 2;
+							switch (CubeFace)
+							{
+							case CubeFace_PosX: // Z = -ScaledUV.x -> Z >= 0 on x < HalfWidth
+								CloudCaptureRect = FIntRect(0, 0, FMath::Min(CubeWidthLowInt, HalfWidth + 1), CubeWidthLowInt);
+								break;
+							case CubeFace_NegX: // Z = +ScaledUV.x -> Z >= 0 on x >= HalfWidth
+								CloudCaptureRect = FIntRect(FMath::Max(0, HalfWidth - 1), 0, CubeWidthLowInt, CubeWidthLowInt);
+								break;
+							case CubeFace_PosY: // Z = +ScaledUV.y -> Z >= 0 on y >= HalfWidth
+								CloudCaptureRect = FIntRect(0, FMath::Max(0, HalfWidth - 1), CubeWidthLowInt, CubeWidthLowInt);
+								break;
+							case CubeFace_NegY: // Z = -ScaledUV.y -> Z >= 0 on y < HalfWidth
+								CloudCaptureRect = FIntRect(0, 0, CubeWidthLowInt, FMath::Min(CubeWidthLowInt, HalfWidth + 1));
+								break;
+							default:
+								break;
+							}
+						}
+
+						SceneRenderer.RenderVolumetricCloudsInternal(GraphBuilder, CloudRC, InstanceCullingManager, CloudCaptureRect);
 					}
 					else
 					{
@@ -693,6 +761,43 @@ void FScene::AllocateAndCaptureFrameSkyEnvMap(
 			}
 
 			const bool bAlwaysClearColorBuffer = CVarRealTimeReflectionCaptureAlwaysClearColorBuffer.GetValueOnRenderThread() > 0;
+
+			// When executing cloud-only time-sliced capture on platforms with async compute, composite
+			// LowResCloudTexture + lower hemisphere color on AsyncCompute instead of a Graphics raster pass.
+			// This prevents Graphics (LumenSceneUpdate + BasePass) from stalling behind AsyncCompute CloudView.
+			bool bUseAsyncLowerHemisphereCS = bExecuteCloud && !bExecuteSky && GSupportsEfficientAsyncCompute
+				&& !IsMobilePlatform(MainView.GetShaderPlatform()) && (EndCubeFace > StartCubeFace);
+			if (bUseAsyncLowerHemisphereCS)
+			{
+				bool bAnyFaceNeedsComposite = false;
+				for (int32 CubeFace = StartCubeFace; CubeFace < EndCubeFace; CubeFace++)
+				{
+					if (SkyLight->bLowerHemisphereIsSolidColor || LowResCloudTextureArray[CubeFace] != nullptr)
+					{
+						bAnyFaceNeedsComposite = true;
+						break;
+					}
+				}
+				bUseAsyncLowerHemisphereCS = bAnyFaceNeedsComposite;
+			}
+			FRDGTextureRef SkyFacesCopy = nullptr;
+			FRDGTextureUAVRef SkyCubeTextureUAV = nullptr;
+			if (bUseAsyncLowerHemisphereCS)
+			{
+				const uint32 NumFaces = uint32(EndCubeFace - StartCubeFace);
+				SkyFacesCopy = GraphBuilder.CreateTexture(
+					FRDGTextureDesc::Create2DArray(FIntPoint(CubeWidth, CubeWidth), SkyCubeTexture->Desc.Format, FClearValueBinding::None, TexCreate_ShaderResource, NumFaces),
+					TEXT("SkyLight.ApplyLowerHemisphereFacesCopy"));
+				FRHICopyTextureInfo CopyInfo;
+				CopyInfo.Size = FIntVector(CubeWidth, CubeWidth, 1);
+				CopyInfo.SourceSliceIndex = StartCubeFace;
+				CopyInfo.DestSliceIndex = 0;
+				CopyInfo.NumSlices = NumFaces;
+				CopyInfo.NumMips = 1;
+				AddCopyTexturePass(GraphBuilder, SkyCubeTexture, SkyFacesCopy, CopyInfo);
+				SkyCubeTextureUAV = GraphBuilder.CreateUAV(FRDGTextureUAVDesc(SkyCubeTexture, 0));
+			}
+
 			for (int32 CubeFace = StartCubeFace; CubeFace < EndCubeFace; CubeFace++)
 			{
 				RDG_EVENT_SCOPE(GraphBuilder, "Capture Face=%d", CubeFace);
@@ -988,52 +1093,81 @@ void FScene::AllocateAndCaptureFrameSkyEnvMap(
 				FRDGTextureRef& LowResCloudTexture = LowResCloudTextureArray[CubeFace];
 				if ((SkyLight->bLowerHemisphereIsSolidColor || LowResCloudTexture !=nullptr) && bExecuteCloud)
 				{
-					FRenderRealTimeReflectionHeightFogVS::FPermutationDomain VsPermutationVector;
-					TShaderMapRef<FRenderRealTimeReflectionHeightFogVS> VertexShader(GetGlobalShaderMap(SkyRC.ShaderPlatform), VsPermutationVector);
+					if (bUseAsyncLowerHemisphereCS)
+					{
+						TShaderMapRef<FApplyLowerHemisphereColorCS> ComputeShader(GetGlobalShaderMap(SkyRC.ShaderPlatform));
+						FApplyLowerHemisphereColorCS::FParameters* CsPassParameters = GraphBuilder.AllocParameters<FApplyLowerHemisphereColorCS::FParameters>();
+						CsPassParameters->ViewUniformBuffer = CubeView.ViewUniformBuffer;
+						CsPassParameters->ApplyLowerHemisphereColor = SkyLight->bLowerHemisphereIsSolidColor ? 1 : 0;
+						CsPassParameters->LowerHemisphereSolidColor = SkyLight->LowerHemisphereColor;
+						CsPassParameters->SvPositionToUVScale = FVector2f(1.0f / float(CubeWidth), 1.0f / float(CubeWidth));
+						CsPassParameters->CubeFace = CubeFace;
+						CsPassParameters->CubeWidth = CubeWidth;
+						CsPassParameters->CopySliceIndex = uint32(CubeFace - StartCubeFace);
+						CsPassParameters->ApplyLowResCloudTexture = LowResCloudTexture ? 1 : 0;
+						CsPassParameters->LowResCloudTexture = LowResCloudTexture ? LowResCloudTexture : GSystemTextures.GetBlackAlphaOneDummy(GraphBuilder);
+						CsPassParameters->LowResCloudSampler = TStaticSamplerState<SF_Bilinear>::GetRHI();
+						CsPassParameters->SkyFacesCopyTexture = SkyFacesCopy;
+						CsPassParameters->OutSkyCubeTextureUAV = SkyCubeTextureUAV;
 
-					FApplyLowerHemisphereColorPS::FPermutationDomain PsPermutationVector;
-					TShaderMapRef<FApplyLowerHemisphereColorPS> PixelShader(GetGlobalShaderMap(SkyRC.ShaderPlatform), PsPermutationVector);
+						const FIntVector NumGroups = FComputeShaderUtils::GetGroupCount(FIntPoint(CubeWidth, CubeWidth), 8);
+						FComputeShaderUtils::AddPass(
+							GraphBuilder,
+							RDG_EVENT_NAME("ApplyLowerHemisphereColorCS"),
+							ERDGPassFlags::AsyncCompute,
+							ComputeShader,
+							CsPassParameters,
+							NumGroups);
+					}
+					else
+					{
+						FRenderRealTimeReflectionHeightFogVS::FPermutationDomain VsPermutationVector;
+						TShaderMapRef<FRenderRealTimeReflectionHeightFogVS> VertexShader(GetGlobalShaderMap(SkyRC.ShaderPlatform), VsPermutationVector);
 
-					FApplyLowerHemisphereColorPS::FParameters* PsPassParameters = GraphBuilder.AllocParameters<FApplyLowerHemisphereColorPS::FParameters>();
-					PsPassParameters->RenderTargets = SkyRC.RenderTargets;
-					PsPassParameters->ViewUniformBuffer = CubeView.ViewUniformBuffer;
-					PsPassParameters->ApplyLowerHemisphereColor = SkyLight->bLowerHemisphereIsSolidColor ? 1 : 0;
-					PsPassParameters->LowerHemisphereSolidColor = SkyLight->LowerHemisphereColor;
-					PsPassParameters->ApplyLowResCloudTexture = LowResCloudTexture ? 1 : 0;
-					PsPassParameters->LowResCloudTexture = LowResCloudTexture ? LowResCloudTexture : GSystemTextures.GetBlackAlphaOneDummy(GraphBuilder);
-					PsPassParameters->LowResCloudSampler = TStaticSamplerState<SF_Bilinear>::GetRHI();;
-					PsPassParameters->CubeFace = CubeFace;
-					PsPassParameters->SvPositionToUVScale = FVector2f(1.0f / float(CubeWidth), 1.0f / float(CubeWidth));
+						FApplyLowerHemisphereColorPS::FPermutationDomain PsPermutationVector;
+						TShaderMapRef<FApplyLowerHemisphereColorPS> PixelShader(GetGlobalShaderMap(SkyRC.ShaderPlatform), PsPermutationVector);
 
-					// Render height fog at an infinite distance since real time reflections does not have a depth buffer for now.
-					// Volumetric fog is not supported in such reflections.
-					GraphBuilder.AddPass(
-						RDG_EVENT_NAME("ApplyLowerHemisphereColor"),
-						PsPassParameters,
-						ERDGPassFlags::Raster,
-						[PsPassParameters, VertexShader, PixelShader, CubeWidth](FRDGAsyncTask, FRHICommandList& RHICmdListLambda)
-						{
-							RHICmdListLambda.SetViewport(0.0f, 0.0f, 0.0f, CubeWidth, CubeWidth, 1.0f);
+						FApplyLowerHemisphereColorPS::FParameters* PsPassParameters = GraphBuilder.AllocParameters<FApplyLowerHemisphereColorPS::FParameters>();
+						PsPassParameters->RenderTargets = SkyRC.RenderTargets;
+						PsPassParameters->ViewUniformBuffer = CubeView.ViewUniformBuffer;
+						PsPassParameters->ApplyLowerHemisphereColor = SkyLight->bLowerHemisphereIsSolidColor ? 1 : 0;
+						PsPassParameters->LowerHemisphereSolidColor = SkyLight->LowerHemisphereColor;
+						PsPassParameters->ApplyLowResCloudTexture = LowResCloudTexture ? 1 : 0;
+						PsPassParameters->LowResCloudTexture = LowResCloudTexture ? LowResCloudTexture : GSystemTextures.GetBlackAlphaOneDummy(GraphBuilder);
+						PsPassParameters->LowResCloudSampler = TStaticSamplerState<SF_Bilinear>::GetRHI();;
+						PsPassParameters->CubeFace = CubeFace;
+						PsPassParameters->SvPositionToUVScale = FVector2f(1.0f / float(CubeWidth), 1.0f / float(CubeWidth));
 
-							FGraphicsPipelineStateInitializer GraphicsPSOInit;
-							RHICmdListLambda.ApplyCachedRenderTargets(GraphicsPSOInit);
+						// Render height fog at an infinite distance since real time reflections does not have a depth buffer for now.
+						// Volumetric fog is not supported in such reflections.
+						GraphBuilder.AddPass(
+							RDG_EVENT_NAME("ApplyLowerHemisphereColor"),
+							PsPassParameters,
+							ERDGPassFlags::Raster,
+							[PsPassParameters, VertexShader, PixelShader, CubeWidth](FRDGAsyncTask, FRHICommandList& RHICmdListLambda)
+							{
+								RHICmdListLambda.SetViewport(0.0f, 0.0f, 0.0f, CubeWidth, CubeWidth, 1.0f);
 
-							GraphicsPSOInit.BlendState = TStaticBlendState<CW_RGB, BO_Add, BF_One, BF_SourceAlpha, BO_Add, BF_Zero, BF_Zero>::GetRHI();
-							GraphicsPSOInit.DepthStencilState = TStaticDepthStencilState<false, CF_Always>::GetRHI();
-							GraphicsPSOInit.RasterizerState = TStaticRasterizerState<FM_Solid, CM_None>::GetRHI();
-							GraphicsPSOInit.BoundShaderState.VertexDeclarationRHI = GEmptyVertexDeclaration.VertexDeclarationRHI;
-							GraphicsPSOInit.BoundShaderState.VertexShaderRHI = VertexShader.GetVertexShader();
-							GraphicsPSOInit.BoundShaderState.PixelShaderRHI = PixelShader.GetPixelShader();
-							GraphicsPSOInit.PrimitiveType = PT_TriangleList;
-							SetGraphicsPipelineState(RHICmdListLambda, GraphicsPSOInit, 0);
+								FGraphicsPipelineStateInitializer GraphicsPSOInit;
+								RHICmdListLambda.ApplyCachedRenderTargets(GraphicsPSOInit);
 
-							FRenderRealTimeReflectionHeightFogVS::FParameters VsPassParameters;
-							VsPassParameters.ViewUniformBuffer = PsPassParameters->ViewUniformBuffer;
-							SetShaderParameters(RHICmdListLambda, VertexShader, VertexShader.GetVertexShader(), VsPassParameters);
-							SetShaderParameters(RHICmdListLambda, PixelShader, PixelShader.GetPixelShader(), *PsPassParameters);
+								GraphicsPSOInit.BlendState = TStaticBlendState<CW_RGB, BO_Add, BF_One, BF_SourceAlpha, BO_Add, BF_Zero, BF_Zero>::GetRHI();
+								GraphicsPSOInit.DepthStencilState = TStaticDepthStencilState<false, CF_Always>::GetRHI();
+								GraphicsPSOInit.RasterizerState = TStaticRasterizerState<FM_Solid, CM_None>::GetRHI();
+								GraphicsPSOInit.BoundShaderState.VertexDeclarationRHI = GEmptyVertexDeclaration.VertexDeclarationRHI;
+								GraphicsPSOInit.BoundShaderState.VertexShaderRHI = VertexShader.GetVertexShader();
+								GraphicsPSOInit.BoundShaderState.PixelShaderRHI = PixelShader.GetPixelShader();
+								GraphicsPSOInit.PrimitiveType = PT_TriangleList;
+								SetGraphicsPipelineState(RHICmdListLambda, GraphicsPSOInit, 0);
 
-							RHICmdListLambda.DrawPrimitive(0, 1, 1);
-						});
+								FRenderRealTimeReflectionHeightFogVS::FParameters VsPassParameters;
+								VsPassParameters.ViewUniformBuffer = PsPassParameters->ViewUniformBuffer;
+								SetShaderParameters(RHICmdListLambda, VertexShader, VertexShader.GetVertexShader(), VsPassParameters);
+								SetShaderParameters(RHICmdListLambda, PixelShader, PixelShader.GetPixelShader(), *PsPassParameters);
+
+								RHICmdListLambda.DrawPrimitive(0, 1, 1);
+							});
+					}
 				}
 			}
 		}

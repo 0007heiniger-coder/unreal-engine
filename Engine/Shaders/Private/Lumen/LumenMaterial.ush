@@ -718,13 +718,65 @@ FLumenMaterialData InternalReadMaterialData_GBuffer(uint2 InPixelPos)
 {
 	float2 ScreenUV = (InPixelPos + 0.5f) * View.BufferSizeAndInvSize.zw;
 	float DeviceZ = LookupDeviceZ(InPixelPos);
+#if SUBSTRATE_GBUFFER_FORMAT == 0 && !FRONT_LAYER_TRANSLUCENCY && SHADING_PATH_DEFERRED && FEATURE_LEVEL >= FEATURE_LEVEL_SM5 && (!defined(GBUFFER_LAYOUT) || GBUFFER_LAYOUT == 0)
+	const float4 GBufferB = SceneTexturesStruct.GBufferBTexture.Load(int3(InPixelPos, 0));
+	const uint ShadingModelID = DecodeShadingModelId(GBufferB.a);
+	if (ShadingModelID == SHADINGMODELID_UNLIT)
+	{
+		FLumenMaterialData Out = (FLumenMaterialData)0;
+		Out.DeviceZ = DeviceZ;
+		Out.SceneDepth = ConvertFromDeviceZ(DeviceZ);
+		Out.ShadingID = SHADINGMODELID_UNLIT;
+		Out.bIsValid = false;
+		Out.bIsMegaLightsValid = false;
+		Out.bIsComplex = true;
+		Out.GBufferData.ShadingModelID = SHADINGMODELID_UNLIT;
+		Out.GBufferData.Depth = Out.SceneDepth;
+		return Out;
+	}
+	const uint SelectiveOutputMask = DecodeSelectiveOutputMask(GBufferB.a);
+	const float4 GBufferA = SceneTexturesStruct.GBufferATexture.Load(int3(InPixelPos, 0));
+	const float4 GBufferC = SceneTexturesStruct.GBufferCTexture.Load(int3(InPixelPos, 0));
+	const float4 GBufferD = HasCustomGBufferData(ShadingModelID) ? SceneTexturesStruct.GBufferDTexture.Load(int3(InPixelPos, 0)) : float4(0, 0, 0, 0);
+	const float4 GBufferF = HasAnisotropy(SelectiveOutputMask) ? SceneTexturesStruct.GBufferFTexture.Load(int3(InPixelPos, 0)) : float4(0, 0, 0, 0);
+	const float SceneDepth = ConvertFromDeviceZ(DeviceZ);
+	FGBufferData GBufferData = DecodeGBufferData(GBufferA, GBufferB, GBufferC, GBufferD, float4(1, 1, 1, 1), GBufferF, float4(0, 0, 0, 0), 0.0f, 0u, SceneDepth, true, CheckerFromPixelPos(InPixelPos));
+	return InternalReadMaterialData_GBuffer(GBufferData, DeviceZ, ScreenUV);
+#else
 	return InternalReadMaterialData_GBuffer(GetGBufferDataUint(InPixelPos), DeviceZ, ScreenUV);
+#endif
 }
 
 FLumenMaterialData InternalReadMaterialData_GBuffer(float2 InUV)
 {
 	float DeviceZ = LookupDeviceZ(InUV);
+#if SUBSTRATE_GBUFFER_FORMAT == 0 && !FRONT_LAYER_TRANSLUCENCY && SHADING_PATH_DEFERRED && FEATURE_LEVEL >= FEATURE_LEVEL_SM5 && (!defined(GBUFFER_LAYOUT) || GBUFFER_LAYOUT == 0)
+	const float4 GBufferB = Texture2DSampleLevel(SceneTexturesStruct.GBufferBTexture, SceneTexturesStruct_GBufferBTextureSampler, InUV, 0);
+	const uint ShadingModelID = DecodeShadingModelId(GBufferB.a);
+	if (ShadingModelID == SHADINGMODELID_UNLIT)
+	{
+		FLumenMaterialData Out = (FLumenMaterialData)0;
+		Out.DeviceZ = DeviceZ;
+		Out.SceneDepth = ConvertFromDeviceZ(DeviceZ);
+		Out.ShadingID = SHADINGMODELID_UNLIT;
+		Out.bIsValid = false;
+		Out.bIsMegaLightsValid = false;
+		Out.bIsComplex = true;
+		Out.GBufferData.ShadingModelID = SHADINGMODELID_UNLIT;
+		Out.GBufferData.Depth = Out.SceneDepth;
+		return Out;
+	}
+	const uint SelectiveOutputMask = DecodeSelectiveOutputMask(GBufferB.a);
+	const float4 GBufferA = Texture2DSampleLevel(SceneTexturesStruct.GBufferATexture, SceneTexturesStruct_GBufferATextureSampler, InUV, 0);
+	const float4 GBufferC = Texture2DSampleLevel(SceneTexturesStruct.GBufferCTexture, SceneTexturesStruct_GBufferCTextureSampler, InUV, 0);
+	const float4 GBufferD = HasCustomGBufferData(ShadingModelID) ? Texture2DSampleLevel(SceneTexturesStruct.GBufferDTexture, SceneTexturesStruct_GBufferDTextureSampler, InUV, 0) : float4(0, 0, 0, 0);
+	const float4 GBufferF = HasAnisotropy(SelectiveOutputMask) ? Texture2DSampleLevel(SceneTexturesStruct.GBufferFTexture, SceneTexturesStruct_GBufferFTextureSampler, InUV, 0) : float4(0, 0, 0, 0);
+	const float SceneDepth = ConvertFromDeviceZ(DeviceZ);
+	FGBufferData GBufferData = DecodeGBufferData(GBufferA, GBufferB, GBufferC, GBufferD, float4(1, 1, 1, 1), GBufferF, float4(0, 0, 0, 0), 0.0f, 0u, SceneDepth, true, CheckerFromSceneColorUV(InUV));
+	return InternalReadMaterialData_GBuffer(GBufferData, DeviceZ, InUV);
+#else
 	return InternalReadMaterialData_GBuffer(GetScreenSpaceData(InUV).GBuffer, DeviceZ, InUV);
+#endif
 }
 
 // Read material data

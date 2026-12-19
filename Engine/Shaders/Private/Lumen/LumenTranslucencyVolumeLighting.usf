@@ -200,6 +200,26 @@ void TranslucencyVolumeSpatialSeparableFilterCS(
 
 	if (all(GridCoordinate < TranslucencyGIGridSize) && all(TraceTexelCoord < TranslucencyVolumeTracingOctahedronResolution))
 	{
+		// Bit-exact skip of occluded froxels that IntegrateCS (or Pass 2 Z-filter) can never consume:
+		// IntegrateCS only reads cells where IsFroxelVisible(GridCoordinate) is true, and Pass 2 only filters along Z within +/-SpatialFilterSampleCount.
+		if (SpatialFilterDirection.z != 0)
+		{
+			if (!IsFroxelVisible(GridCoordinate))
+			{
+				RWVolumeTraceRadiance[DispatchThreadId] = 0;
+				return;
+			}
+		}
+		else if (SpatialFilterDirection.y != 0)
+		{
+			const uint MinVisibleZ = uint(max(int(GridCoordinate.z) - SpatialFilterSampleCount, 0));
+			if (!IsFroxelVisible(uint3(GridCoordinate.xy, MinVisibleZ)))
+			{
+				RWVolumeTraceRadiance[DispatchThreadId] = 0;
+				return;
+			}
+		}
+
 		float3 FilteredRadiance = 0;
 		float TotalWeight = 0;
 

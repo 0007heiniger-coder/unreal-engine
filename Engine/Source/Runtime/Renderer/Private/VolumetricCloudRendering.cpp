@@ -218,6 +218,21 @@ static TAutoConsoleVariable<float> CVarVolumetricCloudShadowTemporalFilteringNew
 	TEXT("Experimental and needs more work so disabled by default. Value between [0.0, 1.0] representing the weight of current frame's contribution. Low values can cause precision issues resulting in depth not converging over time. Disabled when set to 1."),
 	ECVF_RenderThreadSafe | ECVF_Scalability);
 
+static TAutoConsoleVariable<int32> CVarVolumetricCloudShadowIncrementalRefresh(
+	TEXT("r.VolumetricCloud.ShadowMap.IncrementalRefresh"), 1,
+	TEXT("When temporal blending is disabled, keep the full-resolution cloud shadow map persistent in ViewState and refresh a live camera-centered patch every frame plus 1/N horizontal outer strips per frame (zero temporal blending error)."),
+	ECVF_RenderThreadSafe | ECVF_Scalability);
+
+static TAutoConsoleVariable<int32> CVarVolumetricCloudShadowIncrementalBands(
+	TEXT("r.VolumetricCloud.ShadowMap.IncrementalRefresh.Bands"), 8,
+	TEXT("Number of horizontal outer strips cycled across frames when r.VolumetricCloud.ShadowMap.IncrementalRefresh=1."),
+	ECVF_RenderThreadSafe | ECVF_Scalability);
+
+static TAutoConsoleVariable<int32> CVarVolumetricCloudShadowIncrementalCenterRadius(
+	TEXT("r.VolumetricCloud.ShadowMap.IncrementalRefresh.CenterRadiusTexels"), 48,
+	TEXT("Half-width in texels of the camera-centered live patch refreshed every single frame when r.VolumetricCloud.ShadowMap.IncrementalRefresh=1."),
+	ECVF_RenderThreadSafe | ECVF_Scalability);
+
 static TAutoConsoleVariable<float> CVarVolumetricCloudShadowTemporalFilteringLightRotationCutHistory(
 	TEXT("r.VolumetricCloud.ShadowMap.TemporalFiltering.LightRotationCutHistory"), 10.0f,
 	TEXT("When the atmospheric light rotation in degree is larger than that, the temporal accumulation is restarted."),
@@ -1999,35 +2014,62 @@ void FSceneRenderer::InitVolumetricCloudsForViews(FRDGBuilder& GraphBuilder, boo
 					SetupDefaultRenderVolumetricCloudGlobalParameters(GraphBuilder, VolumetricCloudParams, CloudInfo, ViewInfo);
 					
 					auto TraceCloudTexture = [&](FRDGTextureRef CloudTextureTracedOutput, bool bSkyAOPass,
-						TRDGUniformBufferRef<FRenderVolumetricCloudGlobalParameters> TraceVolumetricCloudParamsUB)
+						TRDGUniformBufferRef<FRenderVolumetricCloudGlobalParameters> TraceVolumetricCloudParamsUB,
+						TConstArrayView<FIntRect> ScissorRects = TConstArrayView<FIntRect>())
 					{
+						const bool bPartialUpdate = !ScissorRects.IsEmpty();
 						FVolumetricCloudShadowParametersPS* CloudShadowParameters = GraphBuilder.AllocParameters<FVolumetricCloudShadowParametersPS>();
 						CloudShadowParameters->View = ViewInfo.GetShaderParameters();
 						CloudShadowParameters->Scene = GetSceneUniformBufferRef(GraphBuilder);
 						CloudShadowParameters->TraceVolumetricCloudParamsUB = TraceVolumetricCloudParamsUB;
 						CloudShadowParameters->InstanceCulling = InstanceCullingManager.GetDummyInstanceCullingUniformBuffer();
-						CloudShadowParameters->RenderTargets[0] = FRenderTargetBinding(CloudTextureTracedOutput, ERenderTargetLoadAction::ENoAction);
+						CloudShadowParameters->RenderTargets[0] = FRenderTargetBinding(
+							CloudTextureTracedOutput,
+							bPartialUpdate ? ERenderTargetLoadAction::ELoad : ERenderTargetLoadAction::ENoAction);
+
+						TArray<FIntRect, TInlineAllocator<4>> LocalScissorRects;
+						LocalScissorRects.Append(ScissorRects.GetData(), ScissorRects.Num());
 
 						GraphBuilder.AddPass(
-							bSkyAOPass ? RDG_EVENT_NAME("CloudSkyAO") : RDG_EVENT_NAME("CloudShadow"),
+							bSkyAOPass ? RDG_EVENT_NAME("CloudSkyAO") : (bPartialUpdate ? RDG_EVENT_NAME("CloudShadow(Incremental)") : RDG_EVENT_NAME("CloudShadow")),
 							CloudShadowParameters,
 							ERDGPassFlags::Raster,
-							[CloudShadowParameters, &ViewInfo, CloudVolumeMaterialProxy](FRHICommandListImmediate& RHICmdList)
+							[CloudShadowParameters, &ViewInfo, CloudVolumeMaterialProxy, LocalScissorRects = MoveTemp(LocalScissorRects)](FRHICommandListImmediate& RHICmdList)
 							{
-								DrawDynamicMeshPass(ViewInfo, RHICmdList,
-									[&ViewInfo, CloudVolumeMaterialProxy](FDynamicPassMeshDrawListContext* DynamicMeshPassContext)
+								auto DrawCloudShadowQuad = [&]()
+								{
+									DrawDynamicMeshPass(ViewInfo, RHICmdList,
+										[&ViewInfo, CloudVolumeMaterialProxy](FDynamicPassMeshDrawListContext* DynamicMeshPassContext)
+										{
+											FVolumetricCloudRenderShadowMeshProcessor PassMeshProcessor(
+												ViewInfo.Family->Scene->GetRenderScene(), ViewInfo.GetFeatureLevel(), &ViewInfo,
+												DynamicMeshPassContext);
+
+											FMeshBatch LocalSingleTriangleMesh;
+											GetSingleTriangleMeshBatch(LocalSingleTriangleMesh, CloudVolumeMaterialProxy, ViewInfo.GetFeatureLevel());
+
+											const FPrimitiveSceneProxy* PrimitiveSceneProxy = nullptr;
+											const uint64 DefaultBatchElementMask = ~0ull;
+											PassMeshProcessor.AddMeshBatch(LocalSingleTriangleMesh, DefaultBatchElementMask, PrimitiveSceneProxy);
+										});
+								};
+
+								if (LocalScissorRects.IsEmpty())
+								{
+									DrawCloudShadowQuad();
+								}
+								else
+								{
+									for (const FIntRect& Rect : LocalScissorRects)
 									{
-										FVolumetricCloudRenderShadowMeshProcessor PassMeshProcessor(
-											ViewInfo.Family->Scene->GetRenderScene(), ViewInfo.GetFeatureLevel(), &ViewInfo,
-											DynamicMeshPassContext);
-
-										FMeshBatch LocalSingleTriangleMesh;
-										GetSingleTriangleMeshBatch(LocalSingleTriangleMesh, CloudVolumeMaterialProxy, ViewInfo.GetFeatureLevel());
-
-										const FPrimitiveSceneProxy* PrimitiveSceneProxy = nullptr;
-										const uint64 DefaultBatchElementMask = ~0ull;
-										PassMeshProcessor.AddMeshBatch(LocalSingleTriangleMesh, DefaultBatchElementMask, PrimitiveSceneProxy);
-									});
+										if (Rect.Width() > 0 && Rect.Height() > 0)
+										{
+											RHICmdList.SetScissorRect(true, Rect.Min.X, Rect.Min.Y, Rect.Max.X, Rect.Max.Y);
+											DrawCloudShadowQuad();
+										}
+									}
+									RHICmdList.SetScissorRect(false, 0, 0, 0, 0);
+								}
 							});
 					};
 
@@ -2105,15 +2147,89 @@ void FSceneRenderer::InitVolumetricCloudsForViews(FRDGBuilder& GraphBuilder, boo
 								CloudShadowTemporalRT.Initialise(Resolution2D, CloudShadowPixelFormat);
 							}
 
-							FRDGTextureRef NewCloudShadowTexture = GraphBuilder.CreateTexture(
-								FRDGTextureDesc::Create2D(TracingResolution2D, CloudShadowPixelFormat,
-									FClearValueBinding::None, TexCreate_ShaderResource | TexCreate_UAV | TexCreate_RenderTargetable), LightIndex == 0 ? TEXT("Cloud.ShadowTexture0") : TEXT("Cloud.ShadowTexture1"));
-
 							FRenderVolumetricCloudGlobalParameters& VolumetricCloudParamsShadow = *GraphBuilder.AllocParameters<FRenderVolumetricCloudGlobalParameters>();
 							VolumetricCloudParamsShadow = VolumetricCloudParams;			// Use the same parameters generated above for the directional light shadow
 							VolumetricCloudParamsShadow.TraceShadowmapMode = 1 + LightIndex;// But change the shadow mode
 							TRDGUniformBufferRef<FRenderVolumetricCloudGlobalParameters> TraceVolumetricCloudShadowParamsUB = GraphBuilder.CreateUniformBuffer(&VolumetricCloudParamsShadow);
-							TraceCloudTexture(NewCloudShadowTexture, false, TraceVolumetricCloudShadowParamsUB);
+
+							const bool bUseIncrementalRefresh =
+								!CloudShadowTemporalEnabled &&
+								ViewInfo.ViewState != nullptr &&
+								CVarVolumetricCloudShadowIncrementalRefresh.GetValueOnRenderThread() != 0 &&
+								Resolution1D >= 64;
+
+							FRDGTextureRef NewCloudShadowTexture = nullptr;
+							if (bUseIncrementalRefresh)
+							{
+								FTemporalRenderTargetState& CloudShadowTemporalRT = ViewInfo.ViewState->VolumetricCloudShadowRenderTarget[LightIndex];
+								FRDGTextureRef CurrentShadowTexture = CloudShadowTemporalRT.GetOrCreateCurrentRT(GraphBuilder);
+
+								const FVector3f PrevLightDir = ((FVector3f)ViewInfo.ViewState->VolumetricCloudShadowmapPreviousAtmosphericLightDir[LightIndex]).GetSafeNormal();
+								const FVector3f CurrLightDir = ((FVector3f)AtmosphericLight->GetDirection()).GetSafeNormal();
+								const bool bLightDirUnchanged = FVector3f::DotProduct(PrevLightDir, CurrLightDir) >= 0.9999f;
+								const bool bAnchorUnchanged =
+									(ViewInfo.ViewState->VolumetricCloudShadowmapPreviousAnchorPoint[LightIndex] - FVector(CloudGlobalShaderParams.CloudShadowmapLightAnchorPos[LightIndex])).SizeSquared() < 1.0;
+								const bool bLightPosUnchanged =
+									(ViewInfo.ViewState->VolumetricCloudShadowmapPreviousAtmosphericLightPos[LightIndex] - FVector(CloudGlobalShaderParams.CloudShadowmapLightPos[LightIndex])).SizeSquared() < 1.0;
+								const bool bCanReuseHistory = !ViewInfo.bCameraCut && CloudShadowTemporalRT.GetHistoryValid() && bLightDirUnchanged && bAnchorUnchanged && bLightPosUnchanged;
+
+								if (bCanReuseHistory)
+								{
+									FRDGTextureRef PrevShadowTexture = CloudShadowTemporalRT.GetOrCreatePreviousRT(GraphBuilder);
+									AddCopyTexturePass(GraphBuilder, PrevShadowTexture, CurrentShadowTexture);
+
+									const int32 ResInt = (int32)Resolution1D;
+									const int32 NumBands = FMath::Clamp(CVarVolumetricCloudShadowIncrementalBands.GetValueOnRenderThread(), 2, 16);
+									const uint32 BandIdx = ViewInfo.ViewState->GetFrameIndex() % (uint32)NumBands;
+									const int32 BandY0 = (ResInt * (int32)BandIdx) / NumBands;
+									const int32 BandY1 = (ResInt * (int32)(BandIdx + 1)) / NumBands;
+
+									TArray<FIntRect, TInlineAllocator<3>> UpdateRects;
+									UpdateRects.Add(FIntRect(0, BandY0, ResInt, BandY1));
+
+									// Always refresh a live camera-centered patch every frame so the entire visible scene,
+									// Lumen surface cache, VolumetricFog, and nearby clouds have 0-frame latency.
+									const int32 CenterRadius = FMath::Clamp(CVarVolumetricCloudShadowIncrementalCenterRadius.GetValueOnRenderThread(), 16, ResInt / 2);
+									const FVector3f TranslatedViewOrigin = FVector3f(ViewInfo.ViewMatrices.GetViewOrigin() + ViewInfo.ViewMatrices.GetPreViewTranslation());
+									const FVector4f ViewClip = CloudGlobalShaderParams.CloudShadowmapTranslatedWorldToLightClipMatrix[LightIndex].TransformFVector4(FVector4f(TranslatedViewOrigin, 1.0f));
+									if (FMath::Abs(ViewClip.W) > UE_SMALL_NUMBER)
+									{
+										const float InvW = 1.0f / ViewClip.W;
+										const int32 CenterX = FMath::RoundToInt((ViewClip.X * InvW * 0.5f + 0.5f) * (float)ResInt);
+										const int32 CenterY = FMath::RoundToInt((-ViewClip.Y * InvW * 0.5f + 0.5f) * (float)ResInt);
+										const int32 PatchMinX = FMath::Clamp(CenterX - CenterRadius, 0, ResInt);
+										const int32 PatchMaxX = FMath::Clamp(CenterX + CenterRadius, 0, ResInt);
+										const int32 PatchMinY = FMath::Clamp(CenterY - CenterRadius, 0, ResInt);
+										const int32 PatchMaxY = FMath::Clamp(CenterY + CenterRadius, 0, ResInt);
+
+										// Split around the already-scheduled horizontal band to avoid tracing overlap twice.
+										if (PatchMinY < BandY0)
+										{
+											UpdateRects.Add(FIntRect(PatchMinX, PatchMinY, PatchMaxX, FMath::Min(PatchMaxY, BandY0)));
+										}
+										if (PatchMaxY > BandY1)
+										{
+											UpdateRects.Add(FIntRect(PatchMinX, FMath::Max(PatchMinY, BandY1), PatchMaxX, PatchMaxY));
+										}
+									}
+
+									TraceCloudTexture(CurrentShadowTexture, false, TraceVolumetricCloudShadowParamsUB, UpdateRects);
+								}
+								else
+								{
+									TraceCloudTexture(CurrentShadowTexture, false, TraceVolumetricCloudShadowParamsUB);
+								}
+
+								CloudShadowTemporalRT.ExtractCurrentRT(GraphBuilder, CurrentShadowTexture);
+								NewCloudShadowTexture = CurrentShadowTexture;
+							}
+							else
+							{
+								NewCloudShadowTexture = GraphBuilder.CreateTexture(
+									FRDGTextureDesc::Create2D(TracingResolution2D, CloudShadowPixelFormat,
+										FClearValueBinding::None, TexCreate_ShaderResource | TexCreate_UAV | TexCreate_RenderTargetable), LightIndex == 0 ? TEXT("Cloud.ShadowTexture0") : TEXT("Cloud.ShadowTexture1"));
+								TraceCloudTexture(NewCloudShadowTexture, false, TraceVolumetricCloudShadowParamsUB);
+							}
 
 							// Directional light shadow temporal filter only if the view has a ViewState (not a sky light capture view for instance)
 							if(CloudShadowTemporalEnabled && ViewInfo.ViewState)

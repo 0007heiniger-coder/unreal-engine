@@ -33,6 +33,9 @@ GPUSkinCache.cpp: Performs skinning on a compute shader into a buffer to avoid v
 #include "ShaderCompilerCore.h"
 #include "SpanAllocator.h"
 #include "UnifiedBuffer.h"
+#include "ConvexVolume.h"
+#include "Misc/ScopeLock.h"
+#include "Misc/ScopeRWLock.h"
 
 DECLARE_DWORD_COUNTER_STAT(TEXT("Num Dispatches"), STAT_GPUSkinCache_NumDispatches, STATGROUP_GPUSkinCache);
 DECLARE_DWORD_COUNTER_STAT(TEXT("Num Buffers"), STAT_GPUSkinCache_NumBuffers, STATGROUP_GPUSkinCache);
@@ -94,11 +97,11 @@ static TAutoConsoleVariable<bool> CVarMobileAllowGPUSkinCache(
 
 static TAutoConsoleVariable<int32> CVarEnableGPUSkinCacheShaders(
 	TEXT("r.SkinCache.CompileShaders"),
-	0,
+	1,
 	TEXT("Select which skinning paths to compile shaders for.\n")
 	TEXT("Inline shaders apply skinning in the vertex shader.\n")
 	TEXT("Skin cache shaders are used for skinning in compute jobs.\n")
-	TEXT("0 (default) compiles inline only, 1 compiles both paths, 2 compiles only skin cache shaders."),
+	TEXT("0 compiles inline only, 1 (default) compiles both paths, 2 compiles only skin cache shaders."),
 	ECVF_RenderThreadSafe | ECVF_ReadOnly
 );
 
@@ -158,6 +161,124 @@ static TAutoConsoleVariable<float> CVarGPUSkinCacheDebug(
 	ECVF_RenderThreadSafe
 );
 
+static int32 GSkinCacheVisibilityCulling = 1;
+static FAutoConsoleVariableRef CVarGPUSkinCacheVisibilityCulling(
+	TEXT("r.SkinCache.VisibilityCulling"),
+	GSkinCacheVisibilityCulling,
+	TEXT("Defer GPU skin cache dispatches for offscreen skeletal meshes that cannot contribute to any active view or dynamic shadow frustum.\n")
+	TEXT("Deferred entries remain queued and automatically skin both current and previous pose on the exact frame they become visible (zero lag, exact motion vectors).\n")
+	TEXT(" 0: off\n")
+	TEXT(" 1: on (default)"),
+	ECVF_RenderThreadSafe
+);
+
+static float GSkinCacheVisibilityBoundsPadding = 150.0f;
+static FAutoConsoleVariableRef CVarGPUSkinCacheVisibilityBoundsPadding(
+	TEXT("r.SkinCache.VisibilityBoundsPadding"),
+	GSkinCacheVisibilityBoundsPadding,
+	TEXT("Conservative world-space padding (cm) added to skeletal mesh bounds when testing visibility culling for GPU skin cache dispatches."),
+	ECVF_RenderThreadSafe
+);
+
+struct FGPUSkinCacheProxyState
+{
+	FBoxSphereBounds Bounds;
+	uint8 bCastsDynamicShadow : 1;
+	uint8 bAlwaysSkin : 1;
+};
+
+struct FGPUSkinCacheVisibilityFilter
+{
+	TArray<FConvexVolume, TInlineAllocator<4>> ViewFrustums;
+	TArray<FConvexVolume, TInlineAllocator<4>> DirShadowVolumes;
+	TArray<FSphere, TInlineAllocator<32>> LocalShadowSpheres;
+	float BoundsPadding = 150.0f;
+};
+
+struct FDeferredSkinCacheDispatch
+{
+	FGPUSkinCacheEntry* SkinCacheEntry = nullptr;
+	uint32 Section = 0;
+};
+
+static FRWLock GGPUSkinCacheProxyStateLock;
+static TMap<const FSkeletalMeshObject*, FGPUSkinCacheProxyState> GGPUSkinCacheProxyStates;
+
+static FCriticalSection GGPUSkinCacheVisibilityLock;
+static TMap<FGPUSkinCache*, TSharedPtr<const FGPUSkinCacheVisibilityFilter>> GGPUSkinCachePendingVisibilityFilters;
+static TMap<FGPUSkinCache*, TArray<FDeferredSkinCacheDispatch>> GGPUSkinCacheDeferredDispatches;
+
+void GPUSkinCacheRegisterProxy(const FSkeletalMeshObject* MeshObject, const FBoxSphereBounds& Bounds, bool bCastsDynamicShadow, bool bAlwaysSkin)
+{
+	if (!MeshObject)
+	{
+		return;
+	}
+	FRWScopeLock Lock(GGPUSkinCacheProxyStateLock, SLT_Write);
+	FGPUSkinCacheProxyState& State = GGPUSkinCacheProxyStates.FindOrAdd(MeshObject);
+	State.Bounds = Bounds;
+	State.bCastsDynamicShadow = bCastsDynamicShadow ? 1 : 0;
+	State.bAlwaysSkin = bAlwaysSkin ? 1 : 0;
+}
+
+void GPUSkinCacheUpdateProxyBounds(const FSkeletalMeshObject* MeshObject, const FBoxSphereBounds& Bounds)
+{
+	if (!MeshObject)
+	{
+		return;
+	}
+	FRWScopeLock Lock(GGPUSkinCacheProxyStateLock, SLT_Write);
+	if (FGPUSkinCacheProxyState* State = GGPUSkinCacheProxyStates.Find(MeshObject))
+	{
+		State->Bounds = Bounds;
+	}
+}
+
+void GPUSkinCacheUnregisterProxy(const FSkeletalMeshObject* MeshObject)
+{
+	if (!MeshObject)
+	{
+		return;
+	}
+	FRWScopeLock Lock(GGPUSkinCacheProxyStateLock, SLT_Write);
+	GGPUSkinCacheProxyStates.Remove(MeshObject);
+}
+
+ENGINE_API bool IsGPUSkinCacheVisibilityCullingEnabled()
+{
+	return GSkinCacheVisibilityCulling != 0;
+}
+
+ENGINE_API void SetGPUSkinCacheVisibilityFilter(
+	FGPUSkinCache* SkinCache,
+	TConstArrayView<FConvexVolume> ViewFrustums,
+	TConstArrayView<FConvexVolume> DirShadowVolumes,
+	TConstArrayView<FSphere> LocalShadowSpheres)
+{
+	if (!SkinCache)
+	{
+		return;
+	}
+	TSharedPtr<FGPUSkinCacheVisibilityFilter> Filter = MakeShared<FGPUSkinCacheVisibilityFilter>();
+	Filter->ViewFrustums.Append(ViewFrustums.GetData(), ViewFrustums.Num());
+	Filter->DirShadowVolumes.Append(DirShadowVolumes.GetData(), DirShadowVolumes.Num());
+	Filter->LocalShadowSpheres.Append(LocalShadowSpheres.GetData(), LocalShadowSpheres.Num());
+	Filter->BoundsPadding = FMath::Max(0.0f, GSkinCacheVisibilityBoundsPadding);
+
+	FScopeLock Lock(&GGPUSkinCacheVisibilityLock);
+	GGPUSkinCachePendingVisibilityFilters.Add(SkinCache, MoveTemp(Filter));
+}
+
+ENGINE_API void ClearGPUSkinCacheVisibilityFilter(FGPUSkinCache* SkinCache)
+{
+	if (!SkinCache)
+	{
+		return;
+	}
+	FScopeLock Lock(&GGPUSkinCacheVisibilityLock);
+	GGPUSkinCachePendingVisibilityFilters.Remove(SkinCache);
+}
+
 static int32 GStoreDuplicatedVerticesForRecomputeTangents = 0;
 static FAutoConsoleVariableRef CVarGPUSkinCacheStoreDuplicatedVerticesForRecomputeTangents(
 	TEXT("r.SkinCache.StoreDuplicatedVerticesForRecomputeTangents"),
@@ -207,12 +328,20 @@ static FAutoConsoleVariableRef CVarGPUSkinCachePrintMemorySummary(
 	ECVF_RenderThreadSafe
 );
 
-static bool GSkinCacheAsyncCompute = false;
+static bool GSkinCacheAsyncCompute = true;
 static FAutoConsoleVariableRef CVarSkinCacheAsyncCompute(
 	TEXT("r.SkinCache.AsyncCompute"),
 	GSkinCacheAsyncCompute,
 	TEXT(" 0: off\n")
 	TEXT(" 1: on\n"),
+	ECVF_RenderThreadSafe
+);
+
+static int32 GSkinCacheEmitPerDispatchDrawEvents = 0;
+static FAutoConsoleVariableRef CVarSkinCacheEmitPerDispatchDrawEvents(
+	TEXT("r.SkinCache.EmitPerDispatchDrawEvents"),
+	GSkinCacheEmitPerDispatchDrawEvents,
+	TEXT("Emit individual per-chunk GPU breadcrumb draw events inside GPUSkinCache_UpdateSkinningBatches (0: off for low CPU/RHI overhead, 1: on for per-mesh profiling).\n"),
 	ECVF_RenderThreadSafe
 );
 
@@ -1087,8 +1216,12 @@ FDynamicMeshBoundsShaderParameters GetDynamicMeshBoundsShaderParameters(FRDGBuil
 
 static bool DoesPlatformSupportDynamicMeshBounds(EShaderPlatform ShaderPlatform)
 {
-	return GSkinCacheDynamicMeshBounds == 1 
-		|| (GSkinCacheDynamicMeshBounds == 2 && DoesPlatformSupportNanite(ShaderPlatform));
+	// Mode 2 ("auto") targets hardware capable of Nanite/SM6 wave atomics, independent of whether
+	// r.Nanite.ProjectEnabled is set for the project, so non-Nanite projects still get tight per-section skinning bounds.
+	const bool bHardwareCapable = FDataDrivenShaderPlatformInfo::IsValid(ShaderPlatform)
+		&& FDataDrivenShaderPlatformInfo::GetSupportsNanite(ShaderPlatform);
+	return GSkinCacheDynamicMeshBounds == 1
+		|| (GSkinCacheDynamicMeshBounds == 2 && bHardwareCapable);
 }
 
 void DynamicMeshBoundsModifyCompilationEnvironment(const FGlobalShaderPermutationParameters& Parameters, FShaderCompilerEnvironment& OutEnvironment)
@@ -1141,6 +1274,11 @@ void FGPUSkinCache::Cleanup()
 	while (Entries.Num() > 0)
 	{
 		Release(Entries.Last());
+	}
+	{
+		FScopeLock Lock(&GGPUSkinCacheVisibilityLock);
+		GGPUSkinCacheDeferredDispatches.Remove(this);
+		GGPUSkinCachePendingVisibilityFilters.Remove(this);
 	}
 	ensure(Allocations.Num() == 0);
 }
@@ -1669,6 +1807,7 @@ struct FGPUSkinCache::FTaskData
 	} Transitions;
 
 	UE::Tasks::FTask SetupTask;
+	TSharedPtr<const FGPUSkinCacheVisibilityFilter> VisibilityFilter;
 	ERHIPipeline Pipeline = ERHIPipeline::Graphics;
 	ERHIPipeline OriginalPipeline = ERHIPipeline::Graphics;
 	const FRHITransition* AsyncComputeTransition = nullptr;
@@ -1680,6 +1819,14 @@ struct FGPUSkinCache::FTaskData
 UE::Tasks::FTask FGPUSkinCache::Dispatch(FRDGBuilder& GraphBuilder, const UE::Tasks::FTask& PrerequisitesTask, ERHIPipeline InPipeline)
 {
 	FTaskData* TaskData = &GraphBuilder.Blackboard.Create<FTaskData>(GraphBuilder, GetFeatureLevelShaderPlatform(FeatureLevel), InPipeline);
+	{
+		FScopeLock Lock(&GGPUSkinCacheVisibilityLock);
+		if (TSharedPtr<const FGPUSkinCacheVisibilityFilter>* PendingFilter = GGPUSkinCachePendingVisibilityFilters.Find(this))
+		{
+			TaskData->VisibilityFilter = MoveTemp(*PendingFilter);
+			GGPUSkinCachePendingVisibilityFilters.Remove(this);
+		}
+	}
 
 	TaskData->SetupTask = GraphBuilder.AddSetupTask([this, TaskData]
 	{
@@ -1751,9 +1898,140 @@ void FGPUSkinCache::AddAsyncComputeWait(FRDGBuilder& GraphBuilder)
 	}
 }
 
+// Return values: 0 = culled, 1 = fallback/always, 2 = view frustum, 3 = dir shadow, 4 = local shadow
+static int32 ClassifySkinCacheEntryVisibility(EGPUSkinCacheEntryMode Mode, const FSkeletalMeshObject* GPUSkin, bool bHasCloth, const FGPUSkinCacheVisibilityFilter& Filter)
+{
+	if (Mode == EGPUSkinCacheEntryMode::RayTracing || !GPUSkin || bHasCloth)
+	{
+		return 1;
+	}
+
+	const FGPUSkinCacheProxyState* State = GGPUSkinCacheProxyStates.Find(GPUSkin);
+	if (!State || State->bAlwaysSkin || State->Bounds.SphereRadius <= 0.0f)
+	{
+		return 1;
+	}
+
+	const FVector Origin = State->Bounds.Origin;
+	const FVector Extent = State->Bounds.BoxExtent + FVector(Filter.BoundsPadding);
+
+	for (const FConvexVolume& Frustum : Filter.ViewFrustums)
+	{
+		if (Frustum.IntersectBox(Origin, Extent))
+		{
+			return 2;
+		}
+	}
+
+	if (State->bCastsDynamicShadow)
+	{
+		for (const FConvexVolume& ShadowVol : Filter.DirShadowVolumes)
+		{
+			if (ShadowVol.IntersectBox(Origin, Extent))
+			{
+				return 3;
+			}
+		}
+
+		if (!Filter.LocalShadowSpheres.IsEmpty())
+		{
+			const FVector BoxMin = Origin - Extent;
+			const FVector BoxMax = Origin + Extent;
+			const double PaddedRadius = State->Bounds.SphereRadius + Filter.BoundsPadding;
+			for (const FSphere& LightSphere : Filter.LocalShadowSpheres)
+			{
+				const double CombinedRadius = PaddedRadius + LightSphere.W;
+				if (FVector::DistSquared(Origin, LightSphere.Center) <= CombinedRadius * CombinedRadius)
+				{
+					if (ComputeSquaredDistanceFromBoxToPoint(BoxMin, BoxMax, LightSphere.Center) <= LightSphere.W * LightSphere.W)
+					{
+						return 4;
+					}
+				}
+			}
+		}
+	}
+
+	return 0;
+}
+
 void FGPUSkinCache::DispatchPassSetup(FTaskData& TaskData)
 {
 	TRACE_CPUPROFILER_EVENT_SCOPE(FGPUSkinCache::DispatchPassSetup);
+
+	{
+		TArray<FDeferredSkinCacheDispatch> PreviouslyDeferred;
+		{
+			FScopeLock Lock(&GGPUSkinCacheVisibilityLock);
+			if (TArray<FDeferredSkinCacheDispatch>* StoredDeferred = GGPUSkinCacheDeferredDispatches.Find(this))
+			{
+				PreviouslyDeferred = MoveTemp(*StoredDeferred);
+				StoredDeferred->Reset();
+			}
+		}
+		if (!PreviouslyDeferred.IsEmpty())
+		{
+			BatchDispatches.Reserve(BatchDispatches.Num() + PreviouslyDeferred.Num());
+			for (const FDeferredSkinCacheDispatch& Item : PreviouslyDeferred)
+			{
+				BatchDispatches.Add({ Item.SkinCacheEntry, Item.Section });
+			}
+		}
+	}
+
+	if (TaskData.VisibilityFilter.IsValid() && !BatchDispatches.IsEmpty())
+	{
+		const FGPUSkinCacheVisibilityFilter& Filter = *TaskData.VisibilityFilter;
+		TMap<const FGPUSkinCacheEntry*, int32> EntryVisibilityCache;
+		EntryVisibilityCache.Reserve(BatchDispatches.Num());
+
+		TArray<FDeferredSkinCacheDispatch> NewlyDeferred;
+		NewlyDeferred.Reserve(BatchDispatches.Num());
+
+		{
+			FRWScopeLock ProxyLock(GGPUSkinCacheProxyStateLock, SLT_ReadOnly);
+			int32 WriteIndex = 0;
+			for (int32 ReadIndex = 0; ReadIndex < BatchDispatches.Num(); ++ReadIndex)
+			{
+				const FDispatchEntry DispatchItem = BatchDispatches[ReadIndex];
+				FGPUSkinCacheEntry* Entry = DispatchItem.SkinCacheEntry;
+
+				int32* CachedVis = EntryVisibilityCache.Find(Entry);
+				int32 VisClass = CachedVis ? *CachedVis : ClassifySkinCacheEntryVisibility(Entry->Mode, Entry->GPUSkin, Entry->ClothBuffer != nullptr, Filter);
+				if (!CachedVis)
+				{
+					EntryVisibilityCache.Add(Entry, VisClass);
+				}
+
+				if (VisClass != 0)
+				{
+					if (WriteIndex != ReadIndex)
+					{
+						BatchDispatches[WriteIndex] = DispatchItem;
+					}
+					++WriteIndex;
+				}
+				else
+				{
+					// Keep entry queued with a non-zero revision so subsequent ProcessEntry updates coalesce in-place without duplicating.
+					Entry->bQueuedForDispatch = true;
+					FGPUSkinCacheEntry::FSectionDispatchData& DispatchData = Entry->DispatchData[DispatchItem.Section];
+					if (DispatchData.RevisionNumber == 0)
+					{
+						DispatchData.RevisionNumber = 1;
+					}
+					NewlyDeferred.Add({ Entry, DispatchItem.Section });
+				}
+			}
+			BatchDispatches.SetNum(WriteIndex, EAllowShrinking::No);
+		}
+
+		if (!NewlyDeferred.IsEmpty())
+		{
+			FScopeLock Lock(&GGPUSkinCacheVisibilityLock);
+			GGPUSkinCacheDeferredDispatches.FindOrAdd(this) = MoveTemp(NewlyDeferred);
+		}
+	}
 
 	const int32 NumDispatches = BatchDispatches.Num();
 
@@ -2016,7 +2294,6 @@ void FGPUSkinCache::DispatchPassExecute(FTaskData& TaskData)
 		int32 LastShaderIndex = -1;
 		TShaderRef<FGPUSkinCacheCS> Shader;
 
-		int32 SortedCount = TaskData.SortedDispatches.Num();
 		for (const FSortedDispatchEntry& SortedEntry : TaskData.SortedDispatches)
 		{
 			if (SortedEntry.ShaderIndex != LastShaderIndex)
@@ -2035,7 +2312,7 @@ void FGPUSkinCache::DispatchPassExecute(FTaskData& TaskData)
 			FGPUSkinCacheEntry::FSectionDispatchData& DispatchData = Entry->DispatchData[DispatchEntry.Section];
 			const FGPUBaseSkinVertexFactory::FShaderDataType& ShaderData = DispatchData.SourceVertexFactory->GetShaderData();
 
-			SCOPED_CONDITIONAL_DRAW_EVENTF(RHICmdList, SkinCacheDispatch, GetEmitDrawEvents(), TEXT("%sSkinning%d%d%d%d Mesh=%s LOD=%d Chunk=%d InStreamStart=%d OutStart=%d Vert=%d Morph=%d/%d")
+			SCOPED_CONDITIONAL_DRAW_EVENTF(RHICmdList, SkinCacheDispatch, GetEmitDrawEvents() && GSkinCacheEmitPerDispatchDrawEvents != 0, TEXT("%sSkinning%d%d%d%d Mesh=%s LOD=%d Chunk=%d InStreamStart=%d OutStart=%d Vert=%d Morph=%d/%d")
 				, RHI_BREADCRUMB_FORCE_STRING_LITERAL(Entry->Mode == EGPUSkinCacheEntryMode::RayTracing ? TEXT("[RT]") : TEXT(""))
 				, (int32)Entry->bUse16BitBoneIndex
 				, (int32)Entry->bUse16BitBoneWeight
@@ -2051,7 +2328,7 @@ void FGPUSkinCache::DispatchPassExecute(FTaskData& TaskData)
 				, DispatchData.MorphBufferOffset
 			);
 
-			uint32 VertexCountAlign64 = FMath::DivideAndRoundUp(DispatchData.NumVertices, (uint32)64);
+			uint32 VertexCountAlign256 = FMath::DivideAndRoundUp(DispatchData.NumVertices, (uint32)256);
 
 			FSkinCacheRWBuffer* TangentBuffer = DispatchData.GetActiveTangentRWBuffer();
 			check(TangentBuffer);
@@ -2094,10 +2371,12 @@ void FGPUSkinCache::DispatchPassExecute(FTaskData& TaskData)
 
 				Parameters.BoneMatrices = PrevBoneBuffer.VertexBufferSRV;
 				Parameters.PositionBufferUAV = DispatchData.GetPreviousPositionRWBuffer()->Buffer.UAV;
+				Parameters.DynamicBoundsOffset = INDEX_NONE;
 
-				INC_DWORD_STAT_BY(STAT_GPUSkinCache_TotalNumVertices, VertexCountAlign64 * 64);
+				INC_DWORD_STAT_BY(STAT_GPUSkinCache_TotalNumVertices, VertexCountAlign256 * 256);
 				SetShaderParameters(RHICmdList, Shader, Shader.GetComputeShader(), Parameters);
-				RHICmdList.DispatchComputeShader(VertexCountAlign64, 1, 1);
+				RHICmdList.DispatchComputeShader(VertexCountAlign256, 1, 1);
+				Parameters.DynamicBoundsOffset = DispatchData.DynamicBoundsOffset;
 			}
 
 			if (EnumHasAnyFlags(DispatchData.DispatchFlags, EGPUSkinCacheDispatchFlags::Position))
@@ -2107,9 +2386,9 @@ void FGPUSkinCache::DispatchPassExecute(FTaskData& TaskData)
 				Parameters.BoneMatrices = BoneBuffer.VertexBufferSRV;
 				Parameters.PositionBufferUAV = DispatchData.GetPositionRWBuffer()->Buffer.UAV;
 
-				INC_DWORD_STAT_BY(STAT_GPUSkinCache_TotalNumVertices, VertexCountAlign64 * 64);
+				INC_DWORD_STAT_BY(STAT_GPUSkinCache_TotalNumVertices, VertexCountAlign256 * 256);
 				SetShaderParameters(RHICmdList, Shader, Shader.GetComputeShader(), Parameters);
-				RHICmdList.DispatchComputeShader(VertexCountAlign64, 1, 1);
+				RHICmdList.DispatchComputeShader(VertexCountAlign256, 1, 1);
 			}
 
 			check(DispatchData.PreviousPositionBuffer != DispatchData.PositionBuffer);
@@ -2610,6 +2889,26 @@ void FGPUSkinCache::Dequeue(FGPUSkinCacheEntry* SkinCacheEntry)
 				++Index;
 			}
 		}
+
+		{
+			FScopeLock Lock(&GGPUSkinCacheVisibilityLock);
+			if (TArray<FDeferredSkinCacheDispatch>* StoredDeferred = GGPUSkinCacheDeferredDispatches.Find(SkinCache))
+			{
+				for (int32 Index = 0; Index < StoredDeferred->Num(); )
+				{
+					const FDeferredSkinCacheDispatch& Dispatch = (*StoredDeferred)[Index];
+					if (Dispatch.SkinCacheEntry == SkinCacheEntry)
+					{
+						SkinCacheEntry->DispatchData[Dispatch.Section].RevisionNumber = 0;
+						StoredDeferred->RemoveAtSwap(Index, EAllowShrinking::No);
+					}
+					else
+					{
+						++Index;
+					}
+				}
+			}
+		}
 		
 		SkinCacheEntry->bQueuedForDispatch = false;
 	}
@@ -2655,6 +2954,25 @@ bool FGPUSkinCache::IsEntryValid(FGPUSkinCacheEntry* SkinCacheEntry, int32 Secti
 
 void FGPUSkinCache::InvalidateAllEntries()
 {
+	{
+		FScopeLock Lock(&GGPUSkinCacheVisibilityLock);
+		if (TArray<FDeferredSkinCacheDispatch>* StoredDeferred = GGPUSkinCacheDeferredDispatches.Find(this))
+		{
+			for (const FDeferredSkinCacheDispatch& Dispatch : *StoredDeferred)
+			{
+				if (Dispatch.SkinCacheEntry)
+				{
+					Dispatch.SkinCacheEntry->bQueuedForDispatch = false;
+					if (Dispatch.SkinCacheEntry->DispatchData.IsValidIndex(Dispatch.Section))
+					{
+						Dispatch.SkinCacheEntry->DispatchData[Dispatch.Section].RevisionNumber = 0;
+					}
+				}
+			}
+			StoredDeferred->Reset();
+		}
+	}
+
 	for (int32 Index = 0; Index < Entries.Num(); ++Index)
 	{
 		Entries[Index]->LOD = -1;

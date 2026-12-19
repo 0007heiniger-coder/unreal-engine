@@ -239,16 +239,37 @@ FBoneMatrix ComputeBoneMatrixWithLimitedInfluences(FComputeBoneMatrixInputs Inpu
 
 	FBoneMatrix
 	BoneMatrix = In.BlendWeights.x * LoadSkinningBoneTransform(Inputs, In.BlendIndices.x);
-	BoneMatrix += In.BlendWeights.y * LoadSkinningBoneTransform(Inputs, In.BlendIndices.y);
+	if (In.BlendWeights.y > 0.0h)
+	{
+		BoneMatrix += In.BlendWeights.y * LoadSkinningBoneTransform(Inputs, In.BlendIndices.y);
+	}
 #if !GPUSKIN_LIMIT_2BONE_INFLUENCES
-	BoneMatrix += In.BlendWeights.z * LoadSkinningBoneTransform(Inputs, In.BlendIndices.z);
-	BoneMatrix += In.BlendWeights.w * LoadSkinningBoneTransform(Inputs, In.BlendIndices.w);
+	if (In.BlendWeights.z > 0.0h)
+	{
+		BoneMatrix += In.BlendWeights.z * LoadSkinningBoneTransform(Inputs, In.BlendIndices.z);
+	}
+	if (In.BlendWeights.w > 0.0h)
+	{
+		BoneMatrix += In.BlendWeights.w * LoadSkinningBoneTransform(Inputs, In.BlendIndices.w);
+	}
 	if (bExtraInfluences)
 	{
-		BoneMatrix += In.BlendWeights2.x * LoadSkinningBoneTransform(Inputs, In.BlendIndices2.x);
-		BoneMatrix += In.BlendWeights2.y * LoadSkinningBoneTransform(Inputs, In.BlendIndices2.y);
-		BoneMatrix += In.BlendWeights2.z * LoadSkinningBoneTransform(Inputs, In.BlendIndices2.z);
-		BoneMatrix += In.BlendWeights2.w * LoadSkinningBoneTransform(Inputs, In.BlendIndices2.w);
+		if (In.BlendWeights2.x > 0.0h)
+		{
+			BoneMatrix += In.BlendWeights2.x * LoadSkinningBoneTransform(Inputs, In.BlendIndices2.x);
+		}
+		if (In.BlendWeights2.y > 0.0h)
+		{
+			BoneMatrix += In.BlendWeights2.y * LoadSkinningBoneTransform(Inputs, In.BlendIndices2.y);
+		}
+		if (In.BlendWeights2.z > 0.0h)
+		{
+			BoneMatrix += In.BlendWeights2.z * LoadSkinningBoneTransform(Inputs, In.BlendIndices2.z);
+		}
+		if (In.BlendWeights2.w > 0.0h)
+		{
+			BoneMatrix += In.BlendWeights2.w * LoadSkinningBoneTransform(Inputs, In.BlendIndices2.w);
+		}
 	}
 #endif // GPUSKIN_LIMIT_2BONE_INFLUENCES
 	return BoneMatrix;

@@ -2,6 +2,7 @@
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
 #include "LumenReflections.h"
+#include "AnisotropyRendering.h"
 #include "SceneUtils.h"
 #include "PipelineStateCache.h"
 #include "ShaderParameterStruct.h"
@@ -288,7 +289,11 @@ FAutoConsoleVariableRef GVarLumenReflectionsVisualizeTracingCoherency(
 
 static TAutoConsoleVariable<int32> CVarLumenReflectionsAsyncCompute(
 	TEXT("r.Lumen.Reflections.AsyncCompute"),
+#if PLATFORM_APPLE
+	1,
+#else
 	0,
+#endif
 	TEXT("Whether to run Lumen reflection passes on the compute pipe if possible."),
 	ECVF_Scalability | ECVF_RenderThreadSafe
 );
@@ -1686,7 +1691,7 @@ FRDGTextureRef FDeferredShadingSceneRenderer::RenderLumenReflections(
 	}
 
 	// #lumen_todo: use tile classification instead
-	const bool bUseAnisotropy = HasAnyDraw(View.ParallelMeshDrawCommandPasses[EMeshPass::AnisotropyPass]) || Substrate::GetSubstrateUsesAnisotropy(View);
+	const bool bUseAnisotropy = ShouldRenderAnisotropyPass(View) || Substrate::GetSubstrateUsesAnisotropy(View);
 
 	// Resolve reflections
 	auto ResolveReflections = [&](uint32 ClosureIndex)
@@ -2245,7 +2250,7 @@ void FDeferredShadingSceneRenderer::RenderRayTracedTranslucencyView(
 	}
 
 	// #lumen_todo: use tile classification instead
-	const bool bUseAnisotropy = HasAnyDraw(View.ParallelMeshDrawCommandPasses[EMeshPass::AnisotropyPass]) || Substrate::GetSubstrateUsesAnisotropy(View);
+	const bool bUseAnisotropy = ShouldRenderAnisotropyPass(View) || Substrate::GetSubstrateUsesAnisotropy(View);
 
 	// Resolve translucency
 	{

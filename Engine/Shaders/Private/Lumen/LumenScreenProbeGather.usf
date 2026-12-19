@@ -66,6 +66,20 @@ struct FScreenProbeMaterial
 
 FScreenProbeMaterial GetScreenProbeMaterial(uint2 PixelPos)
 {
+#if SUBSTRATE_GBUFFER_FORMAT == 0 && !FRONT_LAYER_TRANSLUCENCY && MATERIAL_SOURCE != MATERIAL_SOURCE_HAIR_STRANDS && SHADING_PATH_DEFERRED && FEATURE_LEVEL >= FEATURE_LEVEL_SM5 && (!defined(GBUFFER_LAYOUT) || GBUFFER_LAYOUT == 0)
+	const float DeviceZ = LookupDeviceZ(PixelPos);
+	const float SceneDepth = ConvertFromDeviceZ(DeviceZ);
+	const uint ShadingModelID = DecodeShadingModelId(SceneTexturesStruct.GBufferBTexture.Load(int3(PixelPos, 0)).a);
+	FScreenProbeMaterial Out;
+	Out.SceneDepth = SceneDepth;
+	Out.bIsValid = (ShadingModelID != SHADINGMODELID_UNLIT);
+	Out.bHasBackfaceDiffuse = (ShadingModelID == SHADINGMODELID_TWOSIDED_FOLIAGE || ShadingModelID == SHADINGMODELID_SUBSURFACE);
+	Out.bHair = (ShadingModelID == SHADINGMODELID_HAIR);
+	Out.WorldNormal = Out.bIsValid
+		? normalize(DecodeNormal(SceneTexturesStruct.GBufferATexture.Load(int3(PixelPos, 0)).xyz))
+		: float3(0.0f, 0.0f, 1.0f);
+	return Out;
+#else
 	const FLumenMaterialData Material = ReadMaterialData(PixelPos);
 	FScreenProbeMaterial Out;
 	Out.WorldNormal = Material.WorldNormal;
@@ -74,11 +88,16 @@ FScreenProbeMaterial GetScreenProbeMaterial(uint2 PixelPos)
 	Out.bHasBackfaceDiffuse = HasBackfaceDiffuse(Material);
 	Out.bHair = IsHair(Material);
 	return Out;
+#endif
 }
 
 float3 GetMaterialWorldNormal(uint2 PixelPos)
 {
+#if SUBSTRATE_GBUFFER_FORMAT == 0 && !FRONT_LAYER_TRANSLUCENCY && MATERIAL_SOURCE != MATERIAL_SOURCE_HAIR_STRANDS && SHADING_PATH_DEFERRED && FEATURE_LEVEL >= FEATURE_LEVEL_SM5 && (!defined(GBUFFER_LAYOUT) || GBUFFER_LAYOUT == 0)
+	return normalize(DecodeNormal(SceneTexturesStruct.GBufferATexture.Load(int3(PixelPos, 0)).xyz));
+#else
 	return ReadMaterialData(PixelPos).WorldNormal;
+#endif
 }
 
 ///////////////////////////////////////////////////////////////////////////////////////////////////
@@ -150,7 +169,7 @@ struct FScreenProbeSample
 void CalculateUniformUpsampleInterpolationWeights(
 	float2 ScreenCoord, 
 	float2 NoiseOffset, 
-	float3 WorldPosition, 
+	float3 TranslatedWorldPosition, 
 	float SceneDepth, 
 	float3 WorldNormal, 
 	uniform bool bIsUpsamplePass,
@@ -182,34 +201,65 @@ void CalculateUniformUpsampleInterpolationWeights(
 #define PLANE_WEIGHTING 1
 #if PLANE_WEIGHTING
 	{
-		float4 ScenePlane = float4(WorldNormal, dot(WorldPosition, WorldNormal));
-
-		float3 Position00 = GetWorldPositionFromScreenUV(GetScreenUVFromScreenTileCoord(ScreenTileCoord00), CornerDepths.x);
-		float3 Position10 = GetWorldPositionFromScreenUV(GetScreenUVFromScreenTileCoord(ScreenTileCoord00 + uint2(1, 0)), CornerDepths.y);
-		float3 Position01 = GetWorldPositionFromScreenUV(GetScreenUVFromScreenTileCoord(ScreenTileCoord00 + uint2(0, 1)), CornerDepths.z);
-		float3 Position11 = GetWorldPositionFromScreenUV(GetScreenUVFromScreenTileCoord(ScreenTileCoord00 + uint2(1, 1)), CornerDepths.w);
-
 		float4 PlaneDistances;
-		PlaneDistances.x = abs(dot(float4(Position00, -1), ScenePlane));
-		PlaneDistances.y = abs(dot(float4(Position10, -1), ScenePlane));
-		PlaneDistances.z = abs(dot(float4(Position01, -1), ScenePlane));
-		PlaneDistances.w = abs(dot(float4(Position11, -1), ScenePlane));
+		if (!IsOrthoProjection())
+		{
+			// Exact algebraic identity for perspective projection:
+			// dot(TranslatedPos(UV, d) - TranslatedWorldPosition, N) == d * (SP.x * N0 + SP.y * N1 + N2) + (N3 - dot(TranslatedWorldPosition, N))
+			// Replaces 4 full 4x4 ScreenToWorld matrix multiplies and 4 PreViewTranslation subtractions with 3 dot3s + 4 scalar FMAs.
+			const float2 InvScale = rcp(View.ScreenPositionScaleBias.xy);
+			const float2 SP00 = (GetScreenUVFromScreenTileCoord(ScreenTileCoord00) - View.ScreenPositionScaleBias.wz) * InvScale;
+			const float2 DeltaSP = ((float)ScreenProbeDownsampleFactor * View.BufferSizeAndInvSize.zw) * InvScale;
+			const float N0 = dot(PrimaryView.ScreenToTranslatedWorld[0].xyz, WorldNormal);
+			const float N1 = dot(PrimaryView.ScreenToTranslatedWorld[1].xyz, WorldNormal);
+			const float N2 = dot(PrimaryView.ScreenToTranslatedWorld[2].xyz, WorldNormal);
+			const float PlaneOffset = dot(PrimaryView.ScreenToTranslatedWorld[3].xyz, WorldNormal) - dot(TranslatedWorldPosition, WorldNormal);
+			const float S00 = SP00.x * N0 + SP00.y * N1 + N2;
+			const float Dx = DeltaSP.x * N0;
+			const float Dy = DeltaSP.y * N1;
+			PlaneDistances.x = abs(CornerDepths.x * S00 + PlaneOffset);
+			PlaneDistances.y = abs(CornerDepths.y * (S00 + Dx) + PlaneOffset);
+			PlaneDistances.z = abs(CornerDepths.z * (S00 + Dy) + PlaneOffset);
+			PlaneDistances.w = abs(CornerDepths.w * (S00 + Dx + Dy) + PlaneOffset);
+		}
+		else
+		{
+			float4 ScenePlane = float4(WorldNormal, dot(TranslatedWorldPosition, WorldNormal));
+			float3 Position00 = GetTranslatedWorldPositionFromScreenUV(GetScreenUVFromScreenTileCoord(ScreenTileCoord00), CornerDepths.x);
+			float3 Position10 = GetTranslatedWorldPositionFromScreenUV(GetScreenUVFromScreenTileCoord(ScreenTileCoord00 + uint2(1, 0)), CornerDepths.y);
+			float3 Position01 = GetTranslatedWorldPositionFromScreenUV(GetScreenUVFromScreenTileCoord(ScreenTileCoord00 + uint2(0, 1)), CornerDepths.z);
+			float3 Position11 = GetTranslatedWorldPositionFromScreenUV(GetScreenUVFromScreenTileCoord(ScreenTileCoord00 + uint2(1, 1)), CornerDepths.w);
+			PlaneDistances.x = abs(dot(float4(Position00, -1), ScenePlane));
+			PlaneDistances.y = abs(dot(float4(Position10, -1), ScenePlane));
+			PlaneDistances.z = abs(dot(float4(Position01, -1), ScenePlane));
+			PlaneDistances.w = abs(dot(float4(Position11, -1), ScenePlane));
+		}
 			
 		float4 RelativeDepthDifference = Pow2(PlaneDistances / SceneDepth);
 
 		DepthWeights = select(CornerDepths > 0, exp2((bFoliage ? ScreenProbeInterpolationDepthWeightFoliage : ScreenProbeInterpolationDepthWeight) * RelativeDepthDifference), 0.0);
-		FallbackDepthWeights = select(CornerDepths > 0, exp2(ScreenProbeInterpolationDepthWeightFallback * RelativeDepthDifference), 0.0);
+		ScreenProbeSample.Weights = InterpolationWeights * DepthWeights;
+		// Defer 4x exp2 for FallbackDepthWeights until actually needed (normal pixels satisfy dot(Weights,1) >= MIN_PROBE_INTERPOLATION_WEIGHT).
+		BRANCH
+		if (dot(ScreenProbeSample.Weights, 1.0f) < MIN_PROBE_INTERPOLATION_WEIGHT)
+		{
+			FallbackDepthWeights = select(CornerDepths > 0, exp2(ScreenProbeInterpolationDepthWeightFallback * RelativeDepthDifference), 0.0);
+			ScreenProbeSample.FallbackWeights = InterpolationWeights * FallbackDepthWeights;
+		}
+		else
+		{
+			ScreenProbeSample.FallbackWeights = 0.0f;
+		}
 	}
 #else
 	{
 		float4 DepthDifference = abs(CornerDepths - SceneDepth.xxxx);
 		float4 RelativeDepthDifference = DepthDifference / SceneDepth;
 		DepthWeights = CornerDepths > 0 ? exp2(-100.0f * (RelativeDepthDifference * RelativeDepthDifference)) : 0;
+		ScreenProbeSample.Weights = InterpolationWeights * DepthWeights;
+		ScreenProbeSample.FallbackWeights = InterpolationWeights * FallbackDepthWeights;
 	}
 #endif
-
-	ScreenProbeSample.Weights = InterpolationWeights * DepthWeights;
-	ScreenProbeSample.FallbackWeights = InterpolationWeights * FallbackDepthWeights;
 }
 
 RWTexture2D<uint> RWScreenTileAdaptiveProbeHeader;
@@ -247,7 +297,7 @@ float2 GetAdaptiveProbeInterpolationWeight(float2 ScreenCoord, float4 ScenePlane
 void CalculateUpsampleInterpolationWeights(
 	float2 ScreenCoord,
 	float2 NoiseOffset,
-	float3 WorldPosition,
+	float3 TranslatedWorldPosition,
 	float SceneDepth,
 	float3 WorldNormal,
 	bool bIsUpsamplePass,
@@ -256,7 +306,7 @@ void CalculateUpsampleInterpolationWeights(
 	inout FScreenProbeSample ScreenProbeSample)
 {
 	uint2 ScreenTileCoord00;
-	CalculateUniformUpsampleInterpolationWeights(ScreenCoord, NoiseOffset, WorldPosition, SceneDepth, WorldNormal, bIsUpsamplePass, bFoliage, ScreenTileCoord00, ScreenProbeSample);
+	CalculateUniformUpsampleInterpolationWeights(ScreenCoord, NoiseOffset, TranslatedWorldPosition, SceneDepth, WorldNormal, bIsUpsamplePass, bFoliage, ScreenTileCoord00, ScreenProbeSample);
 
 	ScreenProbeSample.AtlasCoord[0] = ScreenTileCoord00;
 	ScreenProbeSample.AtlasCoord[1] = ScreenTileCoord00 + uint2(1, 0);
@@ -265,6 +315,7 @@ void CalculateUpsampleInterpolationWeights(
 
 	if (bUseAdaptiveProbes)
 	{		
+		const float3 WorldPosition = TranslatedWorldPosition - DFHackToFloat(PrimaryView.PreViewTranslation);
 		float4 ScenePlane = float4(WorldNormal, dot(WorldPosition, WorldNormal));
 
 		UNROLL
@@ -858,7 +909,8 @@ FThreeBandSHVectorRGB GetScreenProbeSH(uint2 ScreenProbeAtlasCoord, float Interp
 float3 GetScreenProbeIrradiance(uint2 ScreenProbeAtlasCoord, float2 IrradianceProbeUV)
 {
 	float2 IrradianceProbeUVCoord = IrradianceProbeUV * IRRADIANCE_PROBE_RES + 1.0f;
-	float2 AtlasUV = (ScreenProbeAtlasCoord * IRRADIANCE_PROBE_WITH_BORDER_RES + IrradianceProbeUVCoord) / (ScreenProbeAtlasBufferSize * IRRADIANCE_PROBE_WITH_BORDER_RES);
+	float2 InvAtlasRes = rcp((float2)(ScreenProbeAtlasBufferSize * IRRADIANCE_PROBE_WITH_BORDER_RES));
+	float2 AtlasUV = (ScreenProbeAtlasCoord * IRRADIANCE_PROBE_WITH_BORDER_RES + IrradianceProbeUVCoord) * InvAtlasRes;
 	return ScreenProbeIrradianceWithBorder.SampleLevel(GlobalBilinearClampedSampler, AtlasUV, 0).xyz;
 }
 
@@ -867,7 +919,8 @@ Texture2D<float> ScreenProbeExtraAOWithBorder;
 float GetScreenProbeExtraAO(uint2 ScreenProbeAtlasCoord, float2 IrradianceProbeUV)
 {
 	float2 IrradianceProbeUVCoord = IrradianceProbeUV * IRRADIANCE_PROBE_RES + 1.0f;
-	float2 AtlasUV = (ScreenProbeAtlasCoord * IRRADIANCE_PROBE_WITH_BORDER_RES + IrradianceProbeUVCoord) / (ScreenProbeAtlasBufferSize * IRRADIANCE_PROBE_WITH_BORDER_RES);
+	float2 InvAtlasRes = rcp((float2)(ScreenProbeAtlasBufferSize * IRRADIANCE_PROBE_WITH_BORDER_RES));
+	float2 AtlasUV = (ScreenProbeAtlasCoord * IRRADIANCE_PROBE_WITH_BORDER_RES + IrradianceProbeUVCoord) * InvAtlasRes;
 	return ScreenProbeExtraAOWithBorder.SampleLevel(GlobalBilinearClampedSampler, AtlasUV, 0);
 }
 
@@ -1020,7 +1073,9 @@ float3 EvaluateDiffuse(FScreenProbeSample ScreenProbeSample, FLumenMaterialData 
 	{
 		DiffuseLighting += InterpolateScreenProbeIrradiance(ScreenProbeSample, ProbeLightingNormal) * AO;
 
+	#if ROUGH_SPECULAR_ALONG_REFLECTION_DIRECTION
 		RoughSpecularLighting += InterpolateScreenProbeIrradiance(ScreenProbeSample, RoughSpecularMainDirection) * AO;
+	#endif
 
 #if SUPPORT_BACKFACE_DIFFUSE
 		if (bHasBackfaceDiffuse)
@@ -1173,7 +1228,6 @@ void ScreenProbeIntegrateCS(
 		{
 			const float2 ScreenUV = (ScreenCoord.SvPosition + 0.5f) * View.BufferSizeAndInvSize.zw;
 			const float3 TranslatedWorldPosition = GetTranslatedWorldPositionFromScreenUV(ScreenUV, Material.SceneDepth);
-			const float3 WorldPosition = TranslatedWorldPosition - DFHackToFloat(PrimaryView.PreViewTranslation);
 			const float3 WorldNormal = Material.WorldNormal;
 
 			float2 NoiseOffset = 0.0f;
@@ -1191,19 +1245,16 @@ void ScreenProbeIntegrateCS(
 				float2 JitteredScreenUV = (clamp(ScreenCoord.SvPosition + JitterNoiseOffset, View.ViewRectMin.xy, View.ViewRectMin.xy + View.ViewSizeAndInvSize.xy - 1.0f)) * View.BufferSizeAndInvSize.zw;
 				float JitteredSceneDepth = CalcSceneDepth(JitteredScreenUV);
 
-				float DepthWeight;
-
 				{
-					float4 ScenePlane = float4(Material.WorldNormal, dot(WorldPosition, Material.WorldNormal));
-					float3 JitteredPosition = GetWorldPositionFromScreenUV(JitteredScreenUV, JitteredSceneDepth);
+					float4 ScenePlane = float4(Material.WorldNormal, dot(TranslatedWorldPosition, Material.WorldNormal));
+					float3 JitteredPosition = GetTranslatedWorldPositionFromScreenUV(JitteredScreenUV, JitteredSceneDepth);
 					float PlaneDistance = abs(dot(float4(JitteredPosition, -1), ScenePlane));
 					float RelativeDepthDifference = PlaneDistance / Material.SceneDepth;
-					DepthWeight = exp2(-1000000.0f * (RelativeDepthDifference * RelativeDepthDifference));
-				}
-
-				if (DepthWeight > .01f)
-				{
-					NoiseOffset = JitterNoiseOffset;
+					// exp2(-1000000.0f * r^2) > 0.01f  <=>  r^2 < -log2(0.01f) / 1000000.0f = 6.64385619e-6f
+					if (RelativeDepthDifference * RelativeDepthDifference < 6.64385619e-6f)
+					{
+						NoiseOffset = JitterNoiseOffset;
+					}
 				}
 			}
 
@@ -1212,7 +1263,7 @@ void ScreenProbeIntegrateCS(
 			CalculateUpsampleInterpolationWeights(
 				ScreenCoord.SvPosition,
 				NoiseOffset,
-				WorldPosition,
+				TranslatedWorldPosition,
 				Material.SceneDepth,
 				Material.WorldNormal,
 				/*bIsUpsamplePass*/ true,
@@ -1314,8 +1365,12 @@ void ScreenProbeIntegrateCS(
 
 			if (DiffuseIntegrationMethod == DIFFUSE_INTEGRATION_SPHERICAL_HARMONIC)
 			{
+			#if ROUGH_SPECULAR_ALONG_REFLECTION_DIRECTION
 				float3 R = 2.0f * dot(V, Material.WorldNormal) * Material.WorldNormal - V;
 				R = normalize(GetOffSpecularPeakReflectionDir(Material.WorldNormal, R, Material.Roughness));
+			#else
+				float3 R = Material.WorldNormal;
+			#endif
 
 				DiffuseLighting += EvaluateDiffuse(ScreenProbeSample, Material, R, Material.bHasBackfaceDiffuse, UnitBentNormal, AO, BackfaceDiffuseLighting, RoughSpecularLighting);
 			}
@@ -1327,8 +1382,6 @@ void ScreenProbeIntegrateCS(
 				const uint TermMask = SHADING_TERM_DIFFUSE | SHADING_TERM_HAIR_R | SHADING_TERM_HAIR_TT | SHADING_TERM_HAIR_TRT;
 				//@todo - calculate based on solid angle
 				float DiffuseMipLevel = ScreenProbeGatherMaxMip;
-				FSphericalGaussian HemisphereSG = Hemisphere_ToSphericalGaussian(Material.WorldNormal);
-				FSphericalGaussian VisibleSG = BentNormalAO_ToSphericalGaussian(UnitBentNormal, AO);
 
 				for (uint PixelRayIndex = 0; PixelRayIndex < NumPixelSamples; PixelRayIndex += 1)
 				{
@@ -1344,12 +1397,6 @@ void ScreenProbeIntegrateCS(
 						float DirectionVisibility = bIsBentNormalOccluded ? 0 : 1;
 					#else
 						float DirectionVisibility = 1.0f;
-					#endif
-
-					#if SHORT_RANGE_AO || SCREEN_PROBE_EXTRA_AO
-						float LVisibility = saturate(Evaluate(VisibleSG, BxDFSample.L) / Evaluate(HemisphereSG, BxDFSample.L));
-						// #lumen_todo: temporarily apply scalar AO at the end in order to match ApplyDuringIntegration 0 path better
-						//DirectionVisibility *= LVisibility;
 					#endif
 
 					DiffuseLighting += InterpolatedRadiance * BxDFSample.Weight * DirectionVisibility;
@@ -1520,7 +1567,6 @@ void ScreenProbeIntegrateCS(
 
 			// Prevent NaNs from ImportanceSampleVisibleGGX
 			Material.Roughness = max(Material.Roughness, 0.01f);
-			const float LumenSpecularRayAlpha = LumenCombineReflectionsAlpha(Material.Roughness, HasBackfaceDiffuse(Material));
 
 			// Rough-Specular
 		#if INTEGRATE_TILE_CLASSIFICATION_MODE != TILE_CLASSIFICATION_SIMPLE_DIFFUSE
@@ -1537,38 +1583,91 @@ void ScreenProbeIntegrateCS(
 
 				//@todo - derive mip from cone angle from roughness
 				
-				// Approximation made to move out of inner loop
-				float RayPDFForMip = 1.0f;
-				float SolidAngleSample = 1.0 / (NumSpecularSamples * RayPDFForMip);
-				float CosConeHalfAngle = 1.0 - SolidAngleSample / (2.0 * PI);
-				float NumTexels = sqrt(1.0f - CosConeHalfAngle) * ScreenProbeGatherOctahedronResolution;
-				float MipLevel = clamp(log2(NumTexels), 0, ScreenProbeGatherMaxMip);
-				FSphericalGaussian HemisphereSG = Hemisphere_ToSphericalGaussian(Material.WorldNormal);
-				FSphericalGaussian VisibleSG = BentNormalAO_ToSphericalGaussian(UnitBentNormal, AO);
+				// Approximation made to move out of inner loop:
+				// SolidAngleSample = 0.25, 1 - CosConeHalfAngle = 1 / (8 * PI) -> sqrt(1 / (8 * PI)) = 0.19947114f
+				const float NumTexels = 0.19947114f * ScreenProbeGatherOctahedronResolution;
+				const float MipLevel = clamp(log2(NumTexels), 0, ScreenProbeGatherMaxMip);
+				#if SHORT_RANGE_AO || SCREEN_PROBE_EXTRA_AO
+				const bool bApplyDirectionalSG = (AO < 0.9999f);
+				float SGVisibilityAmpRatio = 1.0f;
+				float3 SGCombinedAxis = 0.0f;
+				float SGCombinedBias = 0.0f;
+				if (bApplyDirectionalSG)
+				{
+					FSphericalGaussian HemisphereSG = Hemisphere_ToSphericalGaussian(Material.WorldNormal);
+					FSphericalGaussian VisibleSG = BentNormalAO_ToSphericalGaussian(UnitBentNormal, AO);
+					// Fuse Evaluate(VisibleSG, L) / Evaluate(HemisphereSG, L) into one exp() and zero per-sample divides.
+					SGVisibilityAmpRatio = VisibleSG.Amplitude / HemisphereSG.Amplitude;
+					SGCombinedAxis = VisibleSG.Axis * VisibleSG.Sharpness - HemisphereSG.Axis * HemisphereSG.Sharpness;
+					SGCombinedBias = HemisphereSG.Sharpness - VisibleSG.Sharpness;
+				}
+				#endif
+
+				#if INTEGRATE_TILE_CLASSIFICATION_MODE == TILE_CLASSIFICATION_SUPPORT_IMPORTANCE_SAMPLE_BRDF
+				// Hoist loop-invariant tangent basis, anisotropic roughness, stretched view vector, and bounded VNDF k
+				// outside the 4-sample rough-specular loop, skipping the unused VisibleGGXPDF_aniso computation.
+				const float3x3 SpecTangentBasis = GetTangentBasis(Material);
+				float2 SpecAlpha = Pow2(Material.Roughness).xx;
+				if (Material.Anisotropy != 0.0f)
+				{
+					GetAnisotropicRoughness(SpecAlpha.x, Material.Anisotropy, SpecAlpha.x, SpecAlpha.y);
+				}
+				const float3 SpecTangentV = mul(SpecTangentBasis, V);
+				const float3 SpecVh = normalize(float3(SpecAlpha * SpecTangentV.xy, SpecTangentV.z));
+				float SpecK = 1.0f;
+				#if GGX_BOUNDED_VNDF_SAMPLING
+				{
+					const float SpecA = saturate(min(SpecAlpha.x, SpecAlpha.y));
+					const float SpecS = 1.0f + length(SpecTangentV.xy);
+					const float SpecA2 = SpecA * SpecA;
+					const float SpecS2 = SpecS * SpecS;
+					SpecK = (SpecS2 - SpecA2 * SpecS2) / (SpecS2 + SpecA2 * SpecTangentV.z * SpecTangentV.z);
+				}
+				#endif
+				const float SpecNegKVhz = -SpecK * SpecVh.z;
+				#endif
 
 				float3 RoughSpecularLighting = 0.0f;
 
+				UNROLL
 				for (uint TracingRayIndex = 0; TracingRayIndex < NumSpecularSamples; TracingRayIndex++)
 				{
 					float4 E = ComputeIndirectLightingSampleE(ScreenCoord.SvPosition, TracingRayIndex, NumSpecularSamples);
 				
 					E = BiasBSDFImportantSample(E);
 
+				#if INTEGRATE_TILE_CLASSIFICATION_MODE == TILE_CLASSIFICATION_SUPPORT_IMPORTANCE_SAMPLE_BRDF
+					const float Phi = (2.0f * PI) * E.x;
+					const float Z = lerp(1.0f, SpecNegKVhz, E.y);
+					const float SinTheta = sqrt(saturate(1.0f - Z * Z));
+					float SinPhi, CosPhi;
+					sincos(Phi, SinPhi, CosPhi);
+					float3 TangentH = float3(SinTheta * CosPhi, SinTheta * SinPhi, Z) + SpecVh;
+					TangentH = normalize(float3(SpecAlpha * TangentH.xy, max(0.0f, TangentH.z)));
+					const float3 WorldH = mul(TangentH, SpecTangentBasis);
+					const float3 SampleL = 2.0f * dot(V, WorldH) * WorldH - V;
+					const float3 SampleWeight = 1.0f;
+				#else
 					FBxDFSample BxDFSample = SampleBxDFWrapper(SHADING_TERM_SPECULAR, Material, V, E);
+					const float3 SampleL = BxDFSample.L;
+					const float3 SampleWeight = BxDFSample.Weight;
+				#endif
 
-					float3 InterpolatedRadiance = InterpolateFromScreenProbes(BxDFSample.L, MipLevel, StochasticScreenProbeSample);
+					float3 InterpolatedRadiance = InterpolateFromScreenProbes(SampleL, MipLevel, StochasticScreenProbeSample);
 
 					float DirectionVisibility = 1.0f;
 
 					#if SHORT_RANGE_AO || SCREEN_PROBE_EXTRA_AO
-						float LVisibility = saturate(Evaluate(VisibleSG, BxDFSample.L) / Evaluate(HemisphereSG, BxDFSample.L));
-						DirectionVisibility *= LVisibility;
+						if (bApplyDirectionalSG)
+						{
+							DirectionVisibility = saturate(SGVisibilityAmpRatio * exp(dot(SGCombinedAxis, SampleL) + SGCombinedBias));
+						}
 					#endif
 
-					RoughSpecularLighting += TonemapLighting(InterpolatedRadiance * BxDFSample.Weight * DirectionVisibility);
+					RoughSpecularLighting += TonemapLighting(InterpolatedRadiance * SampleWeight * DirectionVisibility);
 				}
 
-				RoughSpecularLighting = InverseTonemapLighting(RoughSpecularLighting / (float)NumSpecularSamples);
+				RoughSpecularLighting = InverseTonemapLighting(RoughSpecularLighting * (1.0f / (float)NumSpecularSamples));
 
 				SpecularLighting = lerp(RoughSpecularLighting, SpecularLighting, DiffuseLerp);
 			}
@@ -1783,7 +1882,7 @@ void ScreenProbeAdaptivePlacementMarkCS(
 		if (ScreenProbeMaterial.bIsValid)
 		{
 			float2 ScreenUV = (AdaptiveSampleScreenCoord + .5f) * View.BufferSizeAndInvSize.zw;
-			float3 WorldPosition = GetWorldPositionFromScreenUV(ScreenUV, ScreenProbeMaterial.SceneDepth);
+			float3 TranslatedWorldPosition = GetTranslatedWorldPositionFromScreenUV(ScreenUV, ScreenProbeMaterial.SceneDepth);
 			float2 NoiseOffset = 0.0f;
 
 			FScreenProbeSample ScreenProbeSample = (FScreenProbeSample)0;
@@ -1791,7 +1890,7 @@ void ScreenProbeAdaptivePlacementMarkCS(
 			CalculateUpsampleInterpolationWeights(
 				AdaptiveSampleScreenCoord,
 				NoiseOffset,
-				WorldPosition,
+				TranslatedWorldPosition,
 				ScreenProbeMaterial.SceneDepth,
 				ScreenProbeMaterial.WorldNormal,
 				/*bIsUpsamplePass*/ true,

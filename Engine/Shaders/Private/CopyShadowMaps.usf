@@ -112,3 +112,106 @@ void Scrolling2DDepthPS(
 
 	OutDepth = OutDepth < 1.0f ? OutDepth * DepthOffsetScale.y + DepthOffsetScale.x : 1.0f;
 }
+
+#if COMPUTESHADER
+
+RWStructuredBuffer<float> OutMinDepthBuffer;
+uint2 ShadowMapExtent;
+uint GridDim;
+
+groupshared float SharedMinDepth[64];
+
+[numthreads(8, 8, 1)]
+void ComputeCachedShadowMinDepthCubeCS(
+	uint3 GroupId : SV_GroupID,
+	uint3 GroupThreadId : SV_GroupThreadID,
+	uint GroupIndex : SV_GroupIndex)
+{
+	const uint FaceIndex = GroupId.z;
+	const uint CellX = GroupId.x;
+	const uint CellY = GroupId.y;
+	const uint Res = ShadowMapExtent.x;
+	const uint x0 = (CellX * Res) / GridDim;
+	const uint x1 = ((CellX + 1) * Res) / GridDim;
+	const uint y0 = (CellY * Res) / GridDim;
+	const uint y1 = ((CellY + 1) * Res) / GridDim;
+	const float InvRes = 1.0f / float(max(Res, 1u));
+
+	float LocalMin = 1.0f;
+	for (uint py = y0 + GroupThreadId.y; py < y1; py += 8)
+	{
+		const float v = (float(py) + 0.5f) * InvRes * 2.0f - 1.0f;
+		for (uint px = x0 + GroupThreadId.x; px < x1; px += 8)
+		{
+			const float u = (float(px) + 0.5f) * InvRes * 2.0f - 1.0f;
+			const float3 CubeDir = GetCubemapVector(float2(u, v), FaceIndex);
+			const float d = TextureCubeSampleDepthLevel(ShadowDepthCubeTexture, ShadowDepthSampler, CubeDir, 0);
+			LocalMin = min(LocalMin, d);
+		}
+	}
+
+	SharedMinDepth[GroupIndex] = LocalMin;
+	GroupMemoryBarrierWithGroupSync();
+
+	UNROLL
+	for (uint Stride = 32; Stride > 0; Stride >>= 1)
+	{
+		if (GroupIndex < Stride)
+		{
+			SharedMinDepth[GroupIndex] = min(SharedMinDepth[GroupIndex], SharedMinDepth[GroupIndex + Stride]);
+		}
+		GroupMemoryBarrierWithGroupSync();
+	}
+
+	if (GroupIndex == 0)
+	{
+		OutMinDepthBuffer[FaceIndex * (GridDim * GridDim) + CellY * GridDim + CellX] = SharedMinDepth[0];
+	}
+}
+
+[numthreads(8, 8, 1)]
+void ComputeCachedShadowMinDepth2DCS(
+	uint3 GroupId : SV_GroupID,
+	uint3 GroupThreadId : SV_GroupThreadID,
+	uint GroupIndex : SV_GroupIndex)
+{
+	const uint CellX = GroupId.x;
+	const uint CellY = GroupId.y;
+	const uint x0 = (CellX * ShadowMapExtent.x) / GridDim;
+	const uint x1 = ((CellX + 1) * ShadowMapExtent.x) / GridDim;
+	const uint y0 = (CellY * ShadowMapExtent.y) / GridDim;
+	const uint y1 = ((CellY + 1) * ShadowMapExtent.y) / GridDim;
+
+	// Classic 2D shadow maps use CF_LessEqual (forward depth: 0=near, 1=far/empty).
+	// Store the per-cell MAXIMUM depth (furthest static occluder; 1.0 if any texel is empty)
+	// so a movable caster is conservatively occluded only when ALL overlapped cells are strictly closer than it.
+	float LocalMax = 0.0f;
+	for (uint py = y0 + GroupThreadId.y; py < y1; py += 8)
+	{
+		for (uint px = x0 + GroupThreadId.x; px < x1; px += 8)
+		{
+			const float d = ShadowDepthTexture.Load(int3(px, py, 0)).x;
+			LocalMax = max(LocalMax, d);
+		}
+	}
+
+	SharedMinDepth[GroupIndex] = LocalMax;
+	GroupMemoryBarrierWithGroupSync();
+
+	UNROLL
+	for (uint Stride = 32; Stride > 0; Stride >>= 1)
+	{
+		if (GroupIndex < Stride)
+		{
+			SharedMinDepth[GroupIndex] = max(SharedMinDepth[GroupIndex], SharedMinDepth[GroupIndex + Stride]);
+		}
+		GroupMemoryBarrierWithGroupSync();
+	}
+
+	if (GroupIndex == 0)
+	{
+		OutMinDepthBuffer[CellY * GridDim + CellX] = SharedMinDepth[0];
+	}
+}
+
+#endif // COMPUTESHADER

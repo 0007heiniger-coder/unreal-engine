@@ -20,6 +20,11 @@ RWStructuredBuffer<uint> RWCardTileData;
 RWStructuredBuffer<uint> RWRadiosityTileAllocator;
 RWStructuredBuffer<uint> RWRadiosityTileData;
 
+groupshared uint SharedCardTileCount;
+groupshared uint SharedGlobalCardTileOffset;
+groupshared uint SharedRadiosityTileCount;
+groupshared uint SharedGlobalRadiosityTileOffset;
+
 /**
  * Build a list of radiosity tiles
  */
@@ -29,6 +34,16 @@ void BuildRadiosityTilesCS(
 	uint3 DispatchThreadId : SV_DispatchThreadID,
 	uint3 GroupThreadId : SV_GroupThreadID)
 {
+	if (all(GroupThreadId == 0))
+	{
+		SharedCardTileCount = 0;
+		SharedGlobalCardTileOffset = 0;
+		SharedRadiosityTileCount = 0;
+		SharedGlobalRadiosityTileOffset = 0;
+	}
+
+	GroupMemoryBarrierWithGroupSync();
+
 	// One thread per tile
 	uint LinearLightTileOffset = (GroupId.x % 4);
 	uint IndexInIndexBuffer = GroupId.x / 4;
@@ -36,6 +51,14 @@ void BuildRadiosityTilesCS(
 	uint2 TileCoord;
 	TileCoord.x = (LinearLightTileOffset % 2) * 8 + GroupThreadId.x;
 	TileCoord.y = (LinearLightTileOffset / 2) * 8 + GroupThreadId.y;
+
+	bool bHasCardTile = false;
+	uint PackedCardTile = 0;
+	uint LocalCardSlot = 0;
+
+	uint LocalRadiosityTiles[16];
+	uint LocalRadiosityCount = 0;
+	uint LocalRadiositySlot = 0;
 
 	if (IndexInIndexBuffer < CardPageIndexAllocator[0])
 	{
@@ -61,10 +84,9 @@ void BuildRadiosityTilesCS(
 				FCardTileData CardTile;
 				CardTile.CardPageIndex = CardPageIndex;
 				CardTile.TileCoord = TileCoord;
-
-				uint NextTileIndex = 0;
-				InterlockedAdd(RWCardTileAllocator[0], 1, NextTileIndex);
-				RWCardTileData[NextTileIndex] = PackCardTileData(CardTile);
+				PackedCardTile = PackCardTileData(CardTile);
+				bHasCardTile = true;
+				InterlockedAdd(SharedCardTileCount, 1, LocalCardSlot);
 
 				if (RadiosityTileSizeInProbes == 1)
 				{
@@ -81,13 +103,21 @@ void BuildRadiosityTilesCS(
 
 							if (RadiosityTexel.bInsideAtlas && RadiosityTexel.bValid)
 							{
-								InterlockedAdd(RWRadiosityTileAllocator[ViewIndex], 1, NextTileIndex);
-
 								FRadiosityTileData RadiosityTile;
 								RadiosityTile.CardPageIndex = CardPageIndex;
 								RadiosityTile.TileCoord = TileCoord * CardTileSizeInProbes + ProbeCoord;
+								const uint PackedRadTile = PackRadiosityTileData(RadiosityTile);
 
-								RWRadiosityTileData[ViewIndex * MaxRadiosityTiles + NextTileIndex] = PackRadiosityTileData(RadiosityTile);
+								if (ViewIndex == 0 && LocalRadiosityCount < 16)
+								{
+									LocalRadiosityTiles[LocalRadiosityCount++] = PackedRadTile;
+								}
+								else
+								{
+									uint NextTileIndex = 0;
+									InterlockedAdd(RWRadiosityTileAllocator[ViewIndex], 1, NextTileIndex);
+									RWRadiosityTileData[ViewIndex * MaxRadiosityTiles + NextTileIndex] = PackedRadTile;
+								}
 							}
 						}
 					}
@@ -95,15 +125,54 @@ void BuildRadiosityTilesCS(
 				else
 				{
 					// Indirection data per card tile
-					InterlockedAdd(RWRadiosityTileAllocator[ViewIndex], 1, NextTileIndex);
-
 					FRadiosityTileData RadiosityTile;
 					RadiosityTile.CardPageIndex = CardPageIndex;
 					RadiosityTile.TileCoord = TileCoord;
+					const uint PackedRadTile = PackRadiosityTileData(RadiosityTile);
 
-					RWRadiosityTileData[ViewIndex * MaxRadiosityTiles + NextTileIndex] = PackRadiosityTileData(RadiosityTile);
+					if (ViewIndex == 0)
+					{
+						LocalRadiosityTiles[LocalRadiosityCount++] = PackedRadTile;
+					}
+					else
+					{
+						uint NextTileIndex = 0;
+						InterlockedAdd(RWRadiosityTileAllocator[ViewIndex], 1, NextTileIndex);
+						RWRadiosityTileData[ViewIndex * MaxRadiosityTiles + NextTileIndex] = PackedRadTile;
+					}
 				}
 			}
 		}
+	}
+
+	if (LocalRadiosityCount > 0)
+	{
+		InterlockedAdd(SharedRadiosityTileCount, LocalRadiosityCount, LocalRadiositySlot);
+	}
+
+	GroupMemoryBarrierWithGroupSync();
+
+	if (all(GroupThreadId == 0))
+	{
+		if (SharedCardTileCount > 0)
+		{
+			InterlockedAdd(RWCardTileAllocator[0], SharedCardTileCount, SharedGlobalCardTileOffset);
+		}
+		if (SharedRadiosityTileCount > 0)
+		{
+			InterlockedAdd(RWRadiosityTileAllocator[0], SharedRadiosityTileCount, SharedGlobalRadiosityTileOffset);
+		}
+	}
+
+	GroupMemoryBarrierWithGroupSync();
+
+	if (bHasCardTile)
+	{
+		RWCardTileData[SharedGlobalCardTileOffset + LocalCardSlot] = PackedCardTile;
+	}
+
+	for (uint i = 0; i < LocalRadiosityCount; ++i)
+	{
+		RWRadiosityTileData[SharedGlobalRadiosityTileOffset + LocalRadiositySlot + i] = LocalRadiosityTiles[i];
 	}
 }

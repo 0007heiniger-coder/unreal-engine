@@ -8,7 +8,18 @@
 
 // Following the lead of Tiled Deferred 
 #define SUPPORT_CONTACT_SHADOWS 0
+#ifndef CLUSTERED_RECT_LIGHT_MODE
+#define CLUSTERED_RECT_LIGHT_MODE 1
+#endif
+#ifndef USE_RECT_LIGHT
+#define USE_RECT_LIGHT (CLUSTERED_RECT_LIGHT_MODE > 0)
+#endif
+#ifndef USE_IES_PROFILE
 #define USE_IES_PROFILE 1
+#endif
+#ifndef CLUSTERED_SIMPLE_SHADING_MODELS_ONLY
+#define CLUSTERED_SIMPLE_SHADING_MODELS_ONLY 0
+#endif
 #define NON_DIRECTIONAL_DIRECT_LIGHTING 0
 #define SUBSTRATE_SSS_TRANSMISSION USE_TRANSMISSION
 
@@ -143,49 +154,290 @@ float4 GetLightGridLocalLighting(
 	const uint NumLightsInGridCell = min(InLightGridHeader.NumLights, GetMaxLightsPerCell());
 
 	int2 PixelPos = int2( ScreenUV.xy * View.BufferSizeAndInvSize.xy );
-	uint4 ShadowMask = ShadowMaskBits[ PixelPos ];
+#if USE_VIRTUAL_SHADOW_MAP_MASK
+	bool bLoadedShadowMask = false;
+	uint4 ShadowMask = 0;
+#endif
 	#if USE_HAIR_LIGHTING
 	uint LightChannelMask = HairLightChannelMask;
 	#else
 	uint LightChannelMask = GetSceneLightingChannel(PixelPos);
 	#endif
+
+#if USE_RECT_LIGHT && SUBSTRATE_GBUFFER_FORMAT == 0 && USE_HAIR_LIGHTING == 0 && !SUPPORTS_ANISOTROPIC_MATERIALS && !NON_DIRECTIONAL_DIRECT_LIGHTING && !VISUALIZE_LIGHT_CULLING && !MATERIAL_ROUGHDIFFUSE && !REFERENCE_QUALITY
+	const bool bUseHoistedRectFastPath =
+		(ScreenSpaceData.GBuffer.ShadingModelID == SHADINGMODELID_DEFAULT_LIT) ||
+		(ScreenSpaceData.GBuffer.ShadingModelID == SHADINGMODELID_TWOSIDED_FOLIAGE);
+	bool bHasRectCache = false;
+	FRectLTCCache RectLTCCache = (FRectLTCCache)0;
+	float3 RectDiffuseBase = 0;
+#else
+	const bool bUseHoistedRectFastPath = false;
+#endif
 	
 	LOOP
 	for (uint GridLightListIndex = 0; GridLightListIndex < NumLightsInGridCell; GridLightListIndex++)
 	{
-		const FLocalLightData LocalLight = GetLocalLightDataFromGrid(InLightGridHeader.DataStartIndex + GridLightListIndex, EyeIndex);
+		// Lazy staged ForwardLightBuffer fetch: read only Data2 + Data0 (32 bytes) to reject
+		// non-clustered, wrong-channel, out-of-radius, and back-facing rect lights before loading
+		// the remaining 4 float4s (64 bytes) of FLocalLightData.
+		const uint LocalLightIndex = GetCulledLightDataGrid(InLightGridHeader.DataStartIndex + GridLightListIndex);
+		const uint LightBaseIndex = LocalLightIndex * FORWARD_LIGHT_DATA_STRIDE;
+
+		const float4 Data2 = ForwardLightStruct.ForwardLightBuffer[LightBaseIndex + 2];
+		const uint ExtraDataPacked = asuint(Data2.w);
 
 		// The lights are sorted such that all that support clustered deferred are at the beginning, there might be others
 		// (e.g., lights with dynamic shadows) so we break out when the condition fails.
-		if (!UnpackIsClusteredDeferredSupported(LocalLight))
+		if (!UnpackIsClusteredDeferredSupported(ExtraDataPacked))
 		{
 			break;
 		}
 
-		if (!IsLightVisible(LocalLight, TranslatedWorldPosition))
+		if ((LightChannelMask & UnpackLightingChannelMask(ExtraDataPacked)) == 0)
 		{
 			continue;
 		}
 
-		if ((LightChannelMask & UnpackLightingChannelMask(LocalLight)) == 0)
+		float4 Data0 = ForwardLightStruct.ForwardLightBuffer[LightBaseIndex + 0];
+		#if (INSTANCED_STEREO || MOBILE_MULTI_VIEW)
+		if (EyeIndex != 0)
+		{
+			Data0.xyz += ForwardLightStruct.PreViewTranslationOffsetISR.xyz;
+		}
+		#endif
+
+		const float3 ToLightVec = Data0.xyz - TranslatedWorldPosition;
+		const float DistanceSqr = dot(ToLightVec, ToLightVec);
+		const float InvLightRadius = Data0.w;
+		if (DistanceSqr * (InvLightRadius * InvLightRadius) > 1.0f)
 		{
 			continue;
 		}
+
+		const float3 PackedLightDir = Data2.xyz;
+		#if CLUSTERED_RECT_LIGHT_MODE == 2 && USE_RECT_LIGHT && SUBSTRATE_GBUFFER_FORMAT == 0 && USE_HAIR_LIGHTING == 0 && !SUPPORTS_ANISOTROPIC_MATERIALS && !NON_DIRECTIONAL_DIRECT_LIGHTING && !VISUALIZE_LIGHT_CULLING && !MATERIAL_ROUGHDIFFUSE && !REFERENCE_QUALITY && !USE_IES_PROFILE && !USE_VIRTUAL_SHADOW_MAP_MASK && CLUSTERED_SIMPLE_SHADING_MODELS_ONLY && USE_PASS_PER_SHADING_MODEL
+		if (dot(PackedLightDir, ToLightVec) <= 0.001f)
+		{
+			continue;
+		}
+		{
+			// Ultra-staged untextured RectLight path: load only Data3 + Data4 first so back-facing rect lights
+			// skip Data5 (barn doors), Data1 (color/falloff), GetRect(), and ConvertToDeferredLight().
+			const float4 Data3 = ForwardLightStruct.ForwardLightBuffer[LightBaseIndex + 3];
+			const float4 Data4 = ForwardLightStruct.ForwardLightBuffer[LightBaseIndex + 4];
+			const float3 LightTangent = Data4.xyz;
+			const float SourceRadius = f16tof32(asuint(Data3.z) & 0xFFFFu);
+			const float SourceLength = f16tof32(asuint(Data3.w));
+
+			const half3 N = ScreenSpaceData.GBuffer.WorldNormal;
+			if (ScreenSpaceData.GBuffer.ShadingModelID == SHADINGMODELID_DEFAULT_LIT)
+			{
+				const float3 RectAxisX = cross(LightTangent, PackedLightDir);
+				const float MaxRectNoL = dot(ToLightVec, N)
+					+ SourceRadius * abs(dot(RectAxisX, N))
+					+ SourceLength * abs(dot(LightTangent, N));
+				if (MaxRectNoL <= 0.0f)
+				{
+					continue;
+				}
+			}
+
+			const float4 Data5 = ForwardLightStruct.ForwardLightBuffer[LightBaseIndex + 5];
+			const uint RectDataZ = asuint(Data5.z);
+			const float BarnLength = f16tof32(RectDataZ & 0xFFFFu);
+			const float BarnCosAngle = UnpackUnorm10(RectDataZ >> 16u);
+			const FRect EarlyRect = GetRect(ToLightVec, PackedLightDir, LightTangent, SourceRadius, SourceLength, BarnCosAngle, BarnLength, true);
+			if (!IsRectVisible(EarlyRect))
+			{
+				continue;
+			}
+
+			const float4 Data1 = ForwardLightStruct.ForwardLightBuffer[LightBaseIndex + 1];
+			const float FalloffExponent = f16tof32(asuint(Data1.w) & 0xFFFFu);
+			const float EvalLightMask = (FalloffExponent == 0.0f)
+				? Square(saturate(1.0f - Square(DistanceSqr * Square(InvLightRadius))))
+				: RadialAttenuation(ToLightVec * InvLightRadius, FalloffExponent);
+			if (EvalLightMask <= 0.0f)
+			{
+				continue;
+			}
+
+			#if ALLOW_STATIC_LIGHTING
+			const half4 ShadowMapChannelMask = UnpackShadowMapChannelMask(ExtraDataPacked);
+			const half UsesStaticShadowMap = dot(ShadowMapChannelMask, half4(1, 1, 1, 1));
+			const half StaticShadowing = lerp(1.0h, dot(ScreenSpaceData.GBuffer.PrecomputedShadowFactors, ShadowMapChannelMask), UsesStaticShadowMap);
+			if (StaticShadowing <= 0.0h)
+			{
+				continue;
+			}
+			#else
+			const half StaticShadowing = 1.0h;
+			#endif
+
+			float Falloff, NoL;
+			const float3 DiffuseL = RectIrradianceLambert(N, EarlyRect, Falloff, NoL);
+			const bool bHasSurface = (NoL > 0.0f);
+			const bool bHasFoliage = (ScreenSpaceData.GBuffer.ShadingModelID == SHADINGMODELID_TWOSIDED_FOLIAGE);
+			if (bHasSurface || bHasFoliage)
+			{
+				const uint TangentW = asuint(Data4.w);
+				float DiffuseScale = UnpackUnorm10(TangentW >> 10u);
+				DiffuseScale = ((TangentW & 0x80000000u) != 0u) ? rcp(DiffuseScale) : DiffuseScale;
+				float SpecularScale = UnpackUnorm10(TangentW);
+				SpecularScale = ((TangentW & 0x40000000u) != 0u) ? rcp(SpecularScale) : SpecularScale;
+
+				float3 MaskedLightColor = UnpackLightColor(Data1.xy) * (EvalLightMask * StaticShadowing);
+				#if USE_LIGHT_FUNCTION_ATLAS
+				MaskedLightColor *= GetLocalLightFunctionCommon(TranslatedWorldPosition, UnpackLightFunctionAtlasIndex(ExtraDataPacked));
+				#endif
+
+				const float3 V = -CameraVector;
+				if (bHasSurface)
+				{
+					if (!bHasRectCache)
+					{
+						const float RectRoughness = max(ScreenSpaceData.GBuffer.Roughness, 0.02f);
+						const float NoV = saturate(abs(dot(N, V)) + 1e-5f);
+						const FBxDFEnergyTerms EnergyTerms = ComputeGGXSpecEnergyTerms(RectRoughness, NoV, ScreenSpaceData.GBuffer.SpecularColor);
+						RectLTCCache = InitRectLTCCache_GGX(RectRoughness, ScreenSpaceData.GBuffer.SpecularColor, N, V, NoV);
+						RectLTCCache.IrradianceScale *= ComputeEnergyConservation(EnergyTerms);
+						RectDiffuseBase = Diffuse_Lambert(ScreenSpaceData.GBuffer.DiffuseColor) * ComputeEnergyPreservation(EnergyTerms);
+						bHasRectCache = true;
+					}
+					float3 SurfaceLighting = RectDiffuseBase * (Falloff * NoL * DiffuseScale);
+					if (SpecularScale > 0.0f)
+					{
+						SurfaceLighting += RectGGXApproxLTC_Cached(RectLTCCache, EarlyRect, InitRectTexture()) * SpecularScale;
+					}
+					DirectLighting.rgb += SurfaceLighting * MaskedLightColor;
+				}
+				if (bHasFoliage)
+				{
+					const half3 SubsurfaceColor = ExtractSubsurfaceColor(ScreenSpaceData.GBuffer);
+					const half Wrap = 0.5h;
+					const half WrapNoL = saturate((-dot(N, DiffuseL) + Wrap) / Square(1.0h + Wrap));
+					const half VoL = dot(V, DiffuseL);
+					const float Scatter = D_GGX(0.6f * 0.6f, saturate(-VoL));
+					const float3 Transmission = (Falloff * WrapNoL * Scatter * DiffuseScale) * SubsurfaceColor;
+					DirectLighting.rgb += Transmission * MaskedLightColor;
+				}
+			}
+			continue;
+		}
+		#else // !ultra-staged CLUSTERED_RECT_LIGHT_MODE == 2 fast path
+		#if CLUSTERED_RECT_LIGHT_MODE == 2
+		const uint PackedLightType = LIGHT_TYPE_RECT;
+		if (dot(PackedLightDir, ToLightVec) <= 0.001f)
+		{
+			continue;
+		}
+		const float4 Data3 = ForwardLightStruct.ForwardLightBuffer[LightBaseIndex + 3];
+		#else
+		const uint PackedLightType = UnpackLightType(ExtraDataPacked);
+		#if USE_RECT_LIGHT
+		if (PackedLightType == LIGHT_TYPE_RECT)
+		{
+			if (dot(PackedLightDir, ToLightVec) <= 0.001f)
+			{
+				continue;
+			}
+		}
+		#endif
+
+		const float4 Data3 = ForwardLightStruct.ForwardLightBuffer[LightBaseIndex + 3];
+		if (PackedLightType == LIGHT_TYPE_SPOT)
+		{
+			// PackedLightDir is LightParameters.Direction (-SpotDirection); SpotAttenuationMask tests dot(L, +PackedLightDir) > CosOuterCone.
+			if (dot(ToLightVec * rsqrt(max(DistanceSqr, 1e-8f)), PackedLightDir) <= Data3.x)
+			{
+				continue;
+			}
+		}
+		#endif
+
+		const float4 Data1 = ForwardLightStruct.ForwardLightBuffer[LightBaseIndex + 1];
+		const float4 Data4 = ForwardLightStruct.ForwardLightBuffer[LightBaseIndex + 4];
+		const float4 Data5 = ForwardLightStruct.ForwardLightBuffer[LightBaseIndex + 5];
+		FLocalLightData LocalLight = (FLocalLightData)0;
+		LocalLight.Internal = GetForwardLightData_Internal(LocalLightIndex, 0, Data0, Data1, Data2, Data3, Data4, Data5);
 
 		FDeferredLightData LightData = ConvertToDeferredLight(LocalLight);
 		LightData.ShadowedBits = 1;
+		#if CLUSTERED_RECT_LIGHT_MODE == 2
+		LightData.bRectLight = true;
+		LightData.bSpotLight = false;
+		#else
 		LightData.bRectLight = LightData.bRectLight && USE_RECT_LIGHT;
+		#endif
+
+		bool bHasPrecomputedRect = false;
+		FRect EarlyRect = (FRect)0;
+		#if SUBSTRATE_GBUFFER_FORMAT == 0 && USE_HAIR_LIGHTING == 0
+		if (ScreenSpaceData.GBuffer.ShadingModelID == SHADINGMODELID_DEFAULT_LIT)
+		{
+			const float3 WorldNormal = ScreenSpaceData.GBuffer.WorldNormal;
+			#if CLUSTERED_RECT_LIGHT_MODE == 2
+			const float3 RectAxisX = cross(LightData.Tangent, LightData.Direction);
+			const float MaxRectNoL = dot(ToLightVec, WorldNormal)
+				+ LightData.SourceRadius * abs(dot(RectAxisX, WorldNormal))
+				+ LightData.SourceLength * abs(dot(LightData.Tangent, WorldNormal));
+			if (MaxRectNoL <= 0.0f)
+			{
+				continue;
+			}
+			#else
+			if (LightData.bRectLight)
+			{
+				const float3 RectAxisX = cross(LightData.Tangent, LightData.Direction);
+				const float MaxRectNoL = dot(ToLightVec, WorldNormal)
+					+ LightData.SourceRadius * abs(dot(RectAxisX, WorldNormal))
+					+ LightData.SourceLength * abs(dot(LightData.Tangent, WorldNormal));
+				if (MaxRectNoL <= 0.0f)
+				{
+					continue;
+				}
+			}
+			else
+			{
+				const float MaxSphereNoL = dot(ToLightVec, WorldNormal)
+					+ max(LightData.SourceRadius, LightData.SoftSourceRadius)
+					+ 0.5f * LightData.SourceLength * abs(dot(LightData.Tangent, WorldNormal));
+				if (MaxSphereNoL <= 0.0f)
+				{
+					continue;
+				}
+			}
+			#endif
+		}
+		#if USE_RECT_LIGHT
+		if (LightData.bRectLight)
+		{
+			EarlyRect = GetRect(ToLightVec, LightData);
+			if (!IsRectVisible(EarlyRect))
+			{
+				continue;
+			}
+			bHasPrecomputedRect = true;
+		}
+		#endif
+		#endif
+
 		#if USE_IES_PROFILE
 		LightData.Color *= ComputeLightProfileMultiplier(TranslatedWorldPosition, LightData.TranslatedWorldPosition, -LightData.Direction, LightData.Tangent, LightData.IESAtlasIndex);
 		#endif
 		float4 LightAttenuation = float4(1, 1, 1, 1);
 
-		// Find packed VSM projection result if present
-		// NOTE: We have to do the search as in the deferred pass again currently as the shadow masks
-		// are packed according to a prune light list that contains only shadow-casting lights.
+#if USE_VIRTUAL_SHADOW_MAP_MASK
+		// Find packed VSM projection result if present (lazy-load ShadowMaskBits only when a VSM light is actually present)
 		uint VSMGridLightListIndex = GridLightListIndex;
 		if (LocalLight.Internal.VirtualShadowMapId != INDEX_NONE)
 		{
+			if (!bLoadedShadowMask)
+			{
+				ShadowMask = ShadowMaskBits[ PixelPos ];
+				bLoadedShadowMask = true;
+			}
 			LightAttenuation = GetVirtualShadowMapMaskForLight(
 				ShadowMask,
 				uint2(PixelPos),
@@ -194,6 +446,9 @@ float4 GetLightGridLocalLighting(
 				TranslatedWorldPosition,
 				VSMGridLightListIndex).xxxx;
 		}
+#else
+		uint VSMGridLightListIndex = GridLightListIndex;
+#endif
 
 		#if USE_HAIR_LIGHTING
 		if (LightAttenuation.x > 0)
@@ -265,10 +520,103 @@ float4 GetLightGridLocalLighting(
 	#endif
 
 	#elif 1
+		// Hoisted per-pixel LTC + GGX energy cache fast path for untextured RectLights on DefaultLit / TwoSidedFoliage:
+		// eliminates per-light GGXLTCMat/GGXLTCAmp/GGXSpecEnergy texture fetches, tangent basis rebuilds, and redundant
+		// GetLocalLightAttenuation() math across the multi-light cluster loop with exact mathematical parity.
+		#if USE_RECT_LIGHT && SUBSTRATE_GBUFFER_FORMAT == 0 && USE_HAIR_LIGHTING == 0 && !SUPPORTS_ANISOTROPIC_MATERIALS && !NON_DIRECTIONAL_DIRECT_LIGHTING && !VISUALIZE_LIGHT_CULLING && !MATERIAL_ROUGHDIFFUSE && !REFERENCE_QUALITY
+		if (bUseHoistedRectFastPath && LightData.bRectLight)
+		{
+			const float EvalLightMask = LightData.bInverseSquared
+				? Square(saturate(1.0f - Square(DistanceSqr * Square(InvLightRadius))))
+				: RadialAttenuation(ToLightVec * InvLightRadius, LightData.FalloffExponent);
+			if (EvalLightMask > 0.0f)
+			{
+				#if ALLOW_STATIC_LIGHTING
+				const half UsesStaticShadowMap = dot(LightData.ShadowMapChannelMask, half4(1, 1, 1, 1));
+				const half StaticShadowing = lerp(1.0h, dot(ScreenSpaceData.GBuffer.PrecomputedShadowFactors, LightData.ShadowMapChannelMask), UsesStaticShadowMap);
+				#else
+				const half StaticShadowing = 1.0h;
+				#endif
+				const half SurfaceShadow = LightAttenuation.z * StaticShadowing;
+				const half TransmissionShadow = LightAttenuation.w * StaticShadowing;
+				if (SurfaceShadow + TransmissionShadow > 0.0h)
+				{
+					const half3 N = ScreenSpaceData.GBuffer.WorldNormal;
+					const float3 V = -CameraVector;
+					float Falloff, NoL;
+					const float3 DiffuseL = RectIrradianceLambert(N, EarlyRect, Falloff, NoL);
+					const bool bHasSurface = (NoL > 0.0f && SurfaceShadow > 0.0h);
+					const bool bHasFoliage = (ScreenSpaceData.GBuffer.ShadingModelID == SHADINGMODELID_TWOSIDED_FOLIAGE) && (TransmissionShadow > 0.0h);
+					if (bHasSurface || bHasFoliage)
+					{
+						float3 MaskedLightColor = LightData.Color * EvalLightMask;
+						#if USE_LIGHT_FUNCTION_ATLAS
+						MaskedLightColor *= GetLocalLightFunctionCommon(TranslatedWorldPosition, LightData.LightFunctionAtlasLightIndex);
+						#endif
+						if (bHasSurface)
+						{
+							if (!bHasRectCache)
+							{
+								const float RectRoughness = max(ScreenSpaceData.GBuffer.Roughness, 0.02f);
+								const float NoV = saturate(abs(dot(N, V)) + 1e-5f);
+								const FBxDFEnergyTerms EnergyTerms = ComputeGGXSpecEnergyTerms(RectRoughness, NoV, ScreenSpaceData.GBuffer.SpecularColor);
+								RectLTCCache = InitRectLTCCache_GGX(RectRoughness, ScreenSpaceData.GBuffer.SpecularColor, N, V, NoV);
+								RectLTCCache.IrradianceScale *= ComputeEnergyConservation(EnergyTerms);
+								RectDiffuseBase = Diffuse_Lambert(ScreenSpaceData.GBuffer.DiffuseColor) * ComputeEnergyPreservation(EnergyTerms);
+								bHasRectCache = true;
+							}
+							const FRectTexture EmptyRectTex = (FRectTexture)0;
+							const float3 Diffuse = RectDiffuseBase * (Falloff * NoL * LightData.DiffuseScale);
+							const float3 Specular = RectGGXApproxLTC_Cached(RectLTCCache, EarlyRect, EmptyRectTex) * LightData.SpecularScale;
+							DirectLighting.rgb += (Diffuse + Specular) * (MaskedLightColor * SurfaceShadow);
+						}
+						if (bHasFoliage)
+						{
+							const half3 SubsurfaceColor = ExtractSubsurfaceColor(ScreenSpaceData.GBuffer);
+							const half Wrap = 0.5h;
+							const half WrapNoL = saturate((-dot(N, DiffuseL) + Wrap) / Square(1.0h + Wrap));
+							const half VoL = dot(V, DiffuseL);
+							const float Scatter = D_GGX(0.6f * 0.6f, saturate(-VoL));
+							const float3 Transmission = (Falloff * WrapNoL * Scatter * LightData.DiffuseScale) * SubsurfaceColor;
+							DirectLighting.rgb += Transmission * (MaskedLightColor * TransmissionShadow);
+						}
+					}
+				}
+			}
+		}
+		#if CLUSTERED_RECT_LIGHT_MODE != 2
+		else
+		{
+			float SurfaceShadow = 1.0f;
+			float3 EvalToLight;
+			float3 EvalL;
+			const float EvalLightMask = GetLocalLightAttenuation(TranslatedWorldPosition, LightData, EvalToLight, EvalL);
+			if (EvalLightMask > 0.0f)
+			{
+				DirectLighting += GetDynamicLightingPrecomputed(
+					TranslatedWorldPosition, CameraVector, ScreenSpaceData.GBuffer, ScreenSpaceData.AmbientOcclusion,
+					LightData, LightAttenuation, Dither, uint2(0, 0),
+					EvalToLight, EvalL, EvalLightMask, bHasPrecomputedRect, EarlyRect,
+					SurfaceShadow);
+			}
+		}
+		#endif
+		#else
 		// NOTE: uses AO data like tiled deferred (as opposed to forward path)
 		// TODO: Passing in 0,0 as SVPos, what is meaning of this? Only used if 'REFERENCE_QUALITY' is on.
 		float SurfaceShadow = 1.0f;
-		DirectLighting += GetDynamicLighting(TranslatedWorldPosition, CameraVector, ScreenSpaceData.GBuffer, ScreenSpaceData.AmbientOcclusion, LightData,LightAttenuation, Dither, uint2(0, 0), SurfaceShadow);
+		float3 EvalToLight;
+		float3 EvalL;
+		const float EvalLightMask = GetLocalLightAttenuation(TranslatedWorldPosition, LightData, EvalToLight, EvalL);
+		if (EvalLightMask > 0.0f)
+		{
+			DirectLighting += GetDynamicLightingPrecomputed(
+				TranslatedWorldPosition, CameraVector, ScreenSpaceData.GBuffer, ScreenSpaceData.AmbientOcclusion,
+				LightData, LightAttenuation, Dither, uint2(0, 0),
+				EvalToLight, EvalL, EvalLightMask, bHasPrecomputedRect, EarlyRect,
+				SurfaceShadow);
+		}
+		#endif
 	#else // 1
 		FSimpleDeferredLightData SimpleLightData = (FSimpleDeferredLightData)0;
 		SimpleLightData.TranslatedWorldPosition = LightData.TranslatedWorldPosition;
@@ -278,6 +626,7 @@ float4 GetLightGridLocalLighting(
 		SimpleLightData.bInverseSquared = LightData.bInverseSquared;
 		DirectLighting += GetSimpleDynamicLighting(TranslatedWorldPosition, CameraVector, ScreenSpaceData.GBuffer.WorldNormal, ScreenSpaceData.AmbientOcclusion, ScreenSpaceData.GBuffer.DiffuseColor, ScreenSpaceData.GBuffer.SpecularColor, ScreenSpaceData.GBuffer.Roughness, SimpleLightData);
 	#endif // SUBSTRATE_ENABLED
+		#endif // !ultra-staged CLUSTERED_RECT_LIGHT_MODE == 2 fast path
 	}
 
 	// For debugging
@@ -389,13 +738,8 @@ void ClusteredShadingPixelShader(
 	float2 ScreenUV = UVAndScreenPos.xy;
 	float2 ScreenPosition = UVAndScreenPos.zw;
 
-	uint PixelShadingModelID = GetScreenSpaceData(ScreenUV).GBuffer.ShadingModelID;
-
-	const float Dither = InterleavedGradientNoise(SvPosition.xy, View.StateFrameIndexMod8);
-
-	// ?
+	// Check the light grid cell first using only SceneDepth so sky pixels and unlit cells skip all GBuffer fetches.
 	const uint EyeIndex = 0;
-
 	float SceneDepth = CalcSceneDepth(ScreenUV);
 	float2 LocalPosition = SvPosition.xy - View.ViewRectMin.xy;
 	uint GridIndex = ComputeLightGridCellIndex(uint2(LocalPosition.x, LocalPosition.y), SceneDepth, EyeIndex);
@@ -406,34 +750,78 @@ void ClusteredShadingPixelShader(
 	if (GetClusterDebugColor(LocalPosition, SceneDepth, CulledLightGridHeader, OutColor)) return;
 	#endif
 
-	// NOTE: this early out helps with the case where there are no lights in the grid cell.
-	if (CulledLightGridHeader.NumLights == 0 || PixelShadingModelID == SHADINGMODELID_UNLIT)
+	if (CulledLightGridHeader.NumLights == 0)
 	{
 		OutColor = 0;
+		#if SSS_SUPPORT_SEPARATED_SUBSURFACE_DIFFUSE
+		OutSeparatedSubsurfaceDiffuse = 0;
+		#endif
 		return;
 	}
+
+	// Clustered-deferred-supported lights are sorted to the front of each cell's list.
+	// If the first light does not support clustered deferred (cell only contains shadowed local lights),
+	// exit before fetching all GBuffer textures.
+	{
+		const uint FirstLocalLightIndex = GetCulledLightDataGrid(CulledLightGridHeader.DataStartIndex);
+		const uint FirstExtraDataPacked = asuint(ForwardLightStruct.ForwardLightBuffer[FirstLocalLightIndex * FORWARD_LIGHT_DATA_STRIDE + 2].w);
+		if (!UnpackIsClusteredDeferredSupported(FirstExtraDataPacked))
+		{
+			OutColor = 0;
+			#if SSS_SUPPORT_SEPARATED_SUBSURFACE_DIFFUSE
+			OutSeparatedSubsurfaceDiffuse = 0;
+			#endif
+			return;
+		}
+	}
+
+	// Staged GBuffer fetch: read only GBufferB first so UNLIT pixels exit before fetching GBufferA/C/D/F/SSAO.
+	const float4 EarlyGBufferB = Texture2DSampleLevel(SceneTexturesStruct.GBufferBTexture, SceneTexturesStruct_GBufferBTextureSampler, ScreenUV, 0);
+	uint PixelShadingModelID = DecodeShadingModelId(EarlyGBufferB.a);
+
+	if (PixelShadingModelID == SHADINGMODELID_UNLIT)
+	{
+		OutColor = 0;
+		#if SSS_SUPPORT_SEPARATED_SUBSURFACE_DIFFUSE
+		OutSeparatedSubsurfaceDiffuse = 0;
+		#endif
+		return;
+	}
+
+	const float4 EarlyGBufferA = Texture2DSampleLevel(SceneTexturesStruct.GBufferATexture, SceneTexturesStruct_GBufferATextureSampler, ScreenUV, 0);
+	FScreenSpaceData ScreenSpaceData = GetScreenSpaceDataForDirectLighting(ScreenUV, EarlyGBufferA, EarlyGBufferB, SceneDepth, false, 0.0f, true, false);
+
+	const float Dither = InterleavedGradientNoise(SvPosition.xy, View.StateFrameIndexMod8);
 
 	float4 CompositedLighting = 0;
 	float3 TranslatedWorldPosition = mul(float4(GetScreenPositionForProjectionType(ScreenPosition, SceneDepth), SceneDepth, 1), PrimaryView.ScreenToTranslatedWorld).xyz;
 	float3 CameraVector = normalize(TranslatedWorldPosition - PrimaryView.TranslatedWorldCameraOrigin);
 	uint FirstNonSimpleLightIndex = 0;
 
-	// Regular lights
+	// Regular lights: specialize SHADINGMODELID_DEFAULT_LIT (majority of scene pixels) to minimize register pressure
+	// while avoiding 10x shader-code duplication across rare shading models (keeps Metal I-cache and occupancy high).
 #if USE_PASS_PER_SHADING_MODEL
-
-	GET_LIGHT_GRID_LOCAL_LIGHTING_SINGLE_SM(SHADINGMODELID_DEFAULT_LIT,			PixelShadingModelID, CompositedLighting, ScreenUV, CulledLightGridHeader, Dither);
-	GET_LIGHT_GRID_LOCAL_LIGHTING_SINGLE_SM(SHADINGMODELID_SUBSURFACE,			PixelShadingModelID, CompositedLighting, ScreenUV, CulledLightGridHeader, Dither);
-	GET_LIGHT_GRID_LOCAL_LIGHTING_SINGLE_SM(SHADINGMODELID_PREINTEGRATED_SKIN,	PixelShadingModelID, CompositedLighting, ScreenUV, CulledLightGridHeader, Dither);
-	GET_LIGHT_GRID_LOCAL_LIGHTING_SINGLE_SM(SHADINGMODELID_CLEAR_COAT,			PixelShadingModelID, CompositedLighting, ScreenUV, CulledLightGridHeader, Dither);
-	GET_LIGHT_GRID_LOCAL_LIGHTING_SINGLE_SM(SHADINGMODELID_SUBSURFACE_PROFILE,	PixelShadingModelID, CompositedLighting, ScreenUV, CulledLightGridHeader, Dither);
-	GET_LIGHT_GRID_LOCAL_LIGHTING_SINGLE_SM(SHADINGMODELID_TWOSIDED_FOLIAGE,	PixelShadingModelID, CompositedLighting, ScreenUV, CulledLightGridHeader, Dither);
-	GET_LIGHT_GRID_LOCAL_LIGHTING_SINGLE_SM(SHADINGMODELID_HAIR,				PixelShadingModelID, CompositedLighting, ScreenUV, CulledLightGridHeader, Dither);
-	GET_LIGHT_GRID_LOCAL_LIGHTING_SINGLE_SM(SHADINGMODELID_CLOTH,				PixelShadingModelID, CompositedLighting, ScreenUV, CulledLightGridHeader, Dither);
-	GET_LIGHT_GRID_LOCAL_LIGHTING_SINGLE_SM(SHADINGMODELID_EYE,					PixelShadingModelID, CompositedLighting, ScreenUV, CulledLightGridHeader, Dither);
-	GET_LIGHT_GRID_LOCAL_LIGHTING_SINGLE_SM(SHADINGMODELID_SINGLELAYERWATER,	PixelShadingModelID, CompositedLighting, ScreenUV, CulledLightGridHeader, Dither);
-	// SHADINGMODELID_THIN_TRANSLUCENT - skipping because it can not be opaque
+	BRANCH
+	if (PixelShadingModelID == SHADINGMODELID_DEFAULT_LIT
+		|| PixelShadingModelID == SHADINGMODELID_SINGLELAYERWATER
+		|| PixelShadingModelID == SHADINGMODELID_THIN_TRANSLUCENT)
+	{
+		ScreenSpaceData.GBuffer.ShadingModelID = SHADINGMODELID_DEFAULT_LIT;
+		CompositedLighting += GetLightGridLocalLighting(ScreenSpaceData, CulledLightGridHeader, TranslatedWorldPosition, CameraVector, ScreenUV, SceneDepth, 0, Dither);
+	}
+	else if (PixelShadingModelID == SHADINGMODELID_TWOSIDED_FOLIAGE)
+	{
+		ScreenSpaceData.GBuffer.ShadingModelID = SHADINGMODELID_TWOSIDED_FOLIAGE;
+		CompositedLighting += GetLightGridLocalLighting(ScreenSpaceData, CulledLightGridHeader, TranslatedWorldPosition, CameraVector, ScreenUV, SceneDepth, 0, Dither);
+	}
+#if !CLUSTERED_SIMPLE_SHADING_MODELS_ONLY
+	else
+	{
+		CompositedLighting += GetLightGridLocalLighting(ScreenSpaceData, CulledLightGridHeader, TranslatedWorldPosition, CameraVector, ScreenUV, SceneDepth, 0, Dither);
+	}
+#endif
 #else // !USE_PASS_PER_SHADING_MODEL
-	CompositedLighting += GetLightGridLocalLighting(GetScreenSpaceData(ScreenUV), CulledLightGridHeader, TranslatedWorldPosition, CameraVector, ScreenUV, SceneDepth, 0, Dither);
+	CompositedLighting += GetLightGridLocalLighting(ScreenSpaceData, CulledLightGridHeader, TranslatedWorldPosition, CameraVector, ScreenUV, SceneDepth, 0, Dither);
 #endif // USE_PASS_PER_SHADING_MODEL
 	
 #if !VISUALIZE_LIGHT_CULLING

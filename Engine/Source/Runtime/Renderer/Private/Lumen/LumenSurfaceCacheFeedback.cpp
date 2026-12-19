@@ -105,6 +105,7 @@ FLumenSurfaceCacheFeedback::FLumenSurfaceCacheFeedback()
 
 FLumenSurfaceCacheFeedback::~FLumenSurfaceCacheFeedback()
 {
+	PendingCompactedFeedbackBuffer.SafeRelease();
 	for (int32 BufferIndex = 0; BufferIndex < ReadbackBuffers.Num(); ++BufferIndex)
 	{
 		if (ReadbackBuffers[BufferIndex])
@@ -113,6 +114,39 @@ FLumenSurfaceCacheFeedback::~FLumenSurfaceCacheFeedback()
 			ReadbackBuffers[BufferIndex] = nullptr;
 		}
 	}
+}
+
+void FLumenSurfaceCacheFeedback::ReleaseRHI()
+{
+	PendingCompactedFeedbackBuffer.SafeRelease();
+}
+
+void FLumenSurfaceCacheFeedback::EnqueuePendingReadback(FRDGBuilder& GraphBuilder)
+{
+	if (!PendingCompactedFeedbackBuffer.IsValid() || ReadbackBuffersNumPending >= MaxReadbackBuffers)
+	{
+		return;
+	}
+
+	FRDGBufferRef PrevCompactedBuffer = GraphBuilder.RegisterExternalBuffer(PendingCompactedFeedbackBuffer, TEXT("Lumen.PrevCompactedFeedback"));
+	PendingCompactedFeedbackBuffer.SafeRelease();
+
+	if (ReadbackBuffers[ReadbackBuffersWriteIndex] == nullptr)
+	{
+		FRHIGPUBufferReadback* GPUBufferReadback = new FRHIGPUBufferReadback(TEXT("Lumen.SurfaceCacheFeedbackBuffer"));
+		ReadbackBuffers[ReadbackBuffersWriteIndex] = GPUBufferReadback;
+	}
+
+	FRHIGPUBufferReadback* ReadbackBuffer = ReadbackBuffers[ReadbackBuffersWriteIndex];
+
+	AddReadbackBufferPass(GraphBuilder, RDG_EVENT_NAME("LumenSurfaceCacheFeedbackReadback"), PrevCompactedBuffer,
+		[ReadbackBuffer, PrevCompactedBuffer](FRDGAsyncTask, FRHICommandList& RHICmdList)
+		{
+			ReadbackBuffer->EnqueueCopy(RHICmdList, PrevCompactedBuffer->GetRHI(), 0u);
+		});
+
+	ReadbackBuffersWriteIndex = (ReadbackBuffersWriteIndex + 1) % MaxReadbackBuffers;
+	ReadbackBuffersNumPending = FMath::Min(ReadbackBuffersNumPending + 1, MaxReadbackBuffers);
 }
 
 void FLumenSurfaceCacheFeedback::AllocateFeedbackResources(FRDGBuilder& GraphBuilder, FFeedbackResources& Resources, const FViewFamilyInfo& ViewFamily) const
@@ -133,8 +167,9 @@ void FLumenSurfaceCacheFeedback::AllocateFeedbackResources(FRDGBuilder& GraphBui
 	Resources.BufferUAV = GraphBuilder.CreateUAV(Buffer, ERDGUnorderedAccessViewFlags::SkipBarrier);
 	Resources.BufferSRV = GraphBuilder.CreateSRV(Buffer, PF_R32G32_UINT);
 
-	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(BufferAllocator, PF_R32_UINT), 0);
-	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(Buffer, PF_R32G32_UINT), 0);
+	const ERDGPassFlags ClearPassFlags = Lumen::UseAsyncCompute(ViewFamily) ? ERDGPassFlags::AsyncCompute : ERDGPassFlags::Compute;
+	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(BufferAllocator, PF_R32_UINT), 0, ClearPassFlags);
+	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(Buffer, PF_R32G32_UINT), 0, ClearPassFlags);
 }
 
 FRDGBufferUAVRef FLumenSurfaceCacheFeedback::GetDummyFeedbackAllocatorUAV(FRDGBuilder& GraphBuilder) const
@@ -160,13 +195,17 @@ void FLumenSurfaceCacheFeedback::SubmitFeedbackBuffer(
 	FRDGBuilder& GraphBuilder,
 	FLumenSurfaceCacheFeedback::FFeedbackResources& FeedbackResources)
 {
-	if (ReadbackBuffersNumPending == MaxReadbackBuffers)
+	const int32 EffectivePendingCount = ReadbackBuffersNumPending + (PendingCompactedFeedbackBuffer.IsValid() ? 1 : 0);
+	if (EffectivePendingCount >= MaxReadbackBuffers || PendingCompactedFeedbackBuffer.IsValid())
 	{
 		// Return when queue is full. It is NOT safe to EnqueueCopy on a buffer that already has a pending copy.
 		return;
 	}
 
 	RDG_EVENT_SCOPE(GraphBuilder, "Submit Lumen surface cache feedback");
+
+	const bool bUseAsyncCompute = View.Family && Lumen::UseAsyncCompute(*static_cast<const FViewFamilyInfo*>(View.Family));
+	const ERDGPassFlags ComputePassFlags = bUseAsyncCompute ? ERDGPassFlags::AsyncCompute : ERDGPassFlags::Compute;
 
 	const uint32 CompactedFeedbackBufferSize = Lumen::GetCompactedFeedbackBufferSize();
 	const uint32 HashTableSize = 2 * CompactedFeedbackBufferSize;
@@ -178,7 +217,7 @@ void FLumenSurfaceCacheFeedback::SubmitFeedbackBuffer(
 	FRDGBufferRef CompactedFeedbackBuffer = GraphBuilder.CreateBuffer(CompactedFeedbackBufferDesc, TEXT("Lumen.CompactedFeedback"));
 
 	// Need to clear this buffer, as first element will be used as an allocator
-	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(CompactedFeedbackBuffer, PF_R32_UINT), 0);
+	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(CompactedFeedbackBuffer, PF_R32_UINT), 0, ComputePassFlags);
 
 	FRDGBufferDesc HashTableBufferDesc(FRDGBufferDesc::CreateStructuredDesc(sizeof(uint32), HashTableSize));
 	FRDGBufferRef HashTableKeyBuffer = GraphBuilder.CreateBuffer(HashTableBufferDesc, TEXT("Lumen.HashTableKeys"));
@@ -186,8 +225,8 @@ void FLumenSurfaceCacheFeedback::SubmitFeedbackBuffer(
 	FRDGBufferRef HashTableElementCountBuffer = GraphBuilder.CreateBuffer(HashTableBufferDesc, TEXT("Lumen.HashTableElementCounts"));
 
 	// Hash table depends on empty slots to be 0
-	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(HashTableKeyBuffer, PF_R32_UINT), 0);
-	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(HashTableElementCountBuffer, PF_R32_UINT), 0);
+	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(HashTableKeyBuffer, PF_R32_UINT), 0, ComputePassFlags);
+	AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(HashTableElementCountBuffer, PF_R32_UINT), 0, ComputePassFlags);
 
 	FRDGBufferRef BuildHashTableIndirectArgBuffer = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateIndirectDesc<FRHIDispatchIndirectParameters>(1), TEXT("Lumen.BuildHashTableIndirectArgs"));
 
@@ -210,6 +249,7 @@ void FLumenSurfaceCacheFeedback::SubmitFeedbackBuffer(
 		FComputeShaderUtils::AddPass(
 			GraphBuilder,
 			RDG_EVENT_NAME("Hash table indirect arguments"),
+			ComputePassFlags,
 			ComputeShader,
 			PassParameters,
 			GroupSize);
@@ -239,6 +279,7 @@ void FLumenSurfaceCacheFeedback::SubmitFeedbackBuffer(
 		FComputeShaderUtils::AddPass(
 			GraphBuilder,
 			RDG_EVENT_NAME("Build feedback hash table"),
+			ComputePassFlags,
 			ComputeShader,
 			PassParameters,
 			BuildHashTableIndirectArgBuffer,
@@ -271,27 +312,37 @@ void FLumenSurfaceCacheFeedback::SubmitFeedbackBuffer(
 		FComputeShaderUtils::AddPass(
 			GraphBuilder,
 			RDG_EVENT_NAME("Compact feedback hash table"),
+			ComputePassFlags,
 			ComputeShader,
 			PassParameters,
 			GroupSize);
 	}
 
-	if (ReadbackBuffers[ReadbackBuffersWriteIndex] == nullptr)
+	if (bUseAsyncCompute)
 	{
-		FRHIGPUBufferReadback* GPUBufferReadback = new FRHIGPUBufferReadback(TEXT("Lumen.SurfaceCacheFeedbackBuffer"));
-		ReadbackBuffers[ReadbackBuffersWriteIndex] = GPUBufferReadback;
+		// Extract the compacted buffer on AsyncCompute and issue the 8 KB readback copy at the start of next frame
+		// so Graphics never stalls waiting for AsyncCompute at the end of the frame.
+		GraphBuilder.QueueBufferExtraction(CompactedFeedbackBuffer, &PendingCompactedFeedbackBuffer);
 	}
-
-	FRHIGPUBufferReadback* ReadbackBuffer = ReadbackBuffers[ReadbackBuffersWriteIndex];
-
-	AddReadbackBufferPass(GraphBuilder, RDG_EVENT_NAME("Readback"), CompactedFeedbackBuffer,
-		[ReadbackBuffer, CompactedFeedbackBuffer](FRDGAsyncTask, FRHICommandList& RHICmdList)
+	else
+	{
+		if (ReadbackBuffers[ReadbackBuffersWriteIndex] == nullptr)
 		{
-			ReadbackBuffer->EnqueueCopy(RHICmdList, CompactedFeedbackBuffer->GetRHI(), 0u);
-		});
+			FRHIGPUBufferReadback* GPUBufferReadback = new FRHIGPUBufferReadback(TEXT("Lumen.SurfaceCacheFeedbackBuffer"));
+			ReadbackBuffers[ReadbackBuffersWriteIndex] = GPUBufferReadback;
+		}
 
-	ReadbackBuffersWriteIndex = (ReadbackBuffersWriteIndex + 1) % MaxReadbackBuffers;
-	ReadbackBuffersNumPending = FMath::Min(ReadbackBuffersNumPending + 1, MaxReadbackBuffers);
+		FRHIGPUBufferReadback* ReadbackBuffer = ReadbackBuffers[ReadbackBuffersWriteIndex];
+
+		AddReadbackBufferPass(GraphBuilder, RDG_EVENT_NAME("Readback"), CompactedFeedbackBuffer,
+			[ReadbackBuffer, CompactedFeedbackBuffer](FRDGAsyncTask, FRHICommandList& RHICmdList)
+			{
+				ReadbackBuffer->EnqueueCopy(RHICmdList, CompactedFeedbackBuffer->GetRHI(), 0u);
+			});
+
+		ReadbackBuffersWriteIndex = (ReadbackBuffersWriteIndex + 1) % MaxReadbackBuffers;
+		ReadbackBuffersNumPending = FMath::Min(ReadbackBuffersNumPending + 1, MaxReadbackBuffers);
+	}
 
 	++FrameIndex;
 }
@@ -435,6 +486,7 @@ void FDeferredShadingSceneRenderer::BeginGatheringLumenSurfaceCacheFeedback(FRDG
 		{
 			ensure(FrameTemporaries.SurfaceCacheFeedbackResources.BufferUAV == nullptr);
 
+			LumenSceneData.SurfaceCacheFeedback.EnqueuePendingReadback(GraphBuilder);
 			LumenSceneData.SurfaceCacheFeedback.AllocateFeedbackResources(GraphBuilder, FrameTemporaries.SurfaceCacheFeedbackResources, ViewFamily);
 		}
 

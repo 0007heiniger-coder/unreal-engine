@@ -17,13 +17,7 @@
 #endif
 #include "Containers/LockFreeList.h"
 
-// Defines a unique command queue type within a Metal Device (owner by the command list managers).
-// Currently only implements direct
-enum class EMetalQueueType
-{
-	Direct = 0,
-	Count,
-};
+// EMetalQueueType is defined in MetalProfiler.h (Direct, AsyncCompute, Count).
 
 /**
  * Enumeration of features which are present only on some OS/device combinations.

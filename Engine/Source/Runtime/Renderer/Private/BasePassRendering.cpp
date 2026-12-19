@@ -1295,11 +1295,18 @@ static void RenderEditorPrimitives(
 	const FMeshPassProcessorRenderState& DrawRenderState,
 	FInstanceCullingManager& InstanceCullingManager)
 {
+	const bool bHasWorldPrims = HasEditorPrimitivesForDPG(View, SDPG_World);
+	const bool bHasForegroundPrims = HasEditorPrimitivesForDPG(View, SDPG_Foreground);
+	if (!bHasWorldPrims && !bHasForegroundPrims)
+	{
+		return;
+	}
+
 	RDG_EVENT_SCOPE(GraphBuilder, "EditorPrimitives");
 
 	RenderEditorPrimitivesForDPG(GraphBuilder, View, PassParameters, DrawRenderState, SDPG_World, InstanceCullingManager);
 
-	if (HasEditorPrimitivesForDPG(View, SDPG_Foreground))
+	if (bHasForegroundPrims)
 	{
 		// Write foreground primitives into depth buffer without testing 
 		{

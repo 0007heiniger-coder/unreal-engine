@@ -13,5 +13,5 @@ class FViewInfo;
 class FRDGBuilder;
 
 
-void AddGenerateConservativeDepthBufferPass(FViewInfo& View, FRDGBuilder& GraphBuilder, FRDGTextureRef ConservativeDepthTexture, FIntPoint ConservativeDepthFillSize, int32 DestinationPixelSizeAtFullRes);
+void AddGenerateConservativeDepthBufferPass(FViewInfo& View, FRDGBuilder& GraphBuilder, FRDGTextureRef ConservativeDepthTexture, FIntPoint ConservativeDepthFillSize, int32 DestinationPixelSizeAtFullRes, ERDGPassFlags PassFlags = ERDGPassFlags::Compute);
 

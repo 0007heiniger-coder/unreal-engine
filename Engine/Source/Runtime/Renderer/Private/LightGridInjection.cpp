@@ -118,7 +118,7 @@ bool IsLightBufferUsingStableIndices()
 	return GLightBufferMode == (int32)ELightBufferMode::VisibleLightsStableIndices;
 }
 
-int32 GLightGridPixelSize = 64;
+int32 GLightGridPixelSize = 32;
 FAutoConsoleVariableRef CVarLightGridPixelSize(
 	TEXT("r.Forward.LightGridPixelSize"),
 	GLightGridPixelSize,

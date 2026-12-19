@@ -303,7 +303,7 @@ private:
 	FMetalDevice* Device;
 	FTextureMemoryStats MemoryStats;
 	TMap<uint32, FVertexDeclarationRHIRef> VertexDeclarationCache;
-	TLockFreePointerListUnordered<FMetalRHICommandContext, PLATFORM_CACHE_LINE_SIZE> MetalCommandContextPool;
+	TLockFreePointerListUnordered<FMetalRHICommandContext, PLATFORM_CACHE_LINE_SIZE> MetalCommandContextPool[GMetalMaxNumQueues];
 	
 	FCriticalSection ObjectsToDeleteCS;
 	TArray<FMetalDeferredDeleteObject> ObjectsToDelete;

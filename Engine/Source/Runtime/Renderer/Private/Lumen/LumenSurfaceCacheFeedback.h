@@ -38,7 +38,10 @@ public:
 	void AllocateFeedbackResources(FRDGBuilder& GraphBuilder, FFeedbackResources& Resouces, const FViewFamilyInfo& ViewFamily) const;
 	FRDGBufferUAVRef GetDummyFeedbackAllocatorUAV(FRDGBuilder& GraphBuilder) const;
 	FRDGBufferUAVRef GetDummyFeedbackUAV(FRDGBuilder& GraphBuilder) const;
+	void EnqueuePendingReadback(FRDGBuilder& GraphBuilder);
 	void SubmitFeedbackBuffer(const FViewInfo& View, FRDGBuilder& GraphBuilder, FLumenSurfaceCacheFeedback::FFeedbackResources& FeedbackResources);
+
+	virtual void ReleaseRHI() override;
 
 	FRHIGPUBufferReadback* GetLatestReadbackBuffer();
 	FIntPoint GetFeedbackBufferTileJitter() const;
@@ -54,4 +57,5 @@ private:
 	int32 ReadbackBuffersWriteIndex = 0;
 	int32 ReadbackBuffersNumPending = 0;
 	TArray<FRHIGPUBufferReadback*> ReadbackBuffers;
+	TRefCountPtr<FRDGPooledBuffer> PendingCompactedFeedbackBuffer;
 };

@@ -74,6 +74,11 @@ RWStructuredBuffer<uint> CompactionBlockCounts;
 // uint per instance with 1 bit per view identified by NaniteView::InstanceOcclusionQueryMask
 Buffer<uint> InstanceOcclusionQueryBuffer;
 
+// Per-view cached static shadow coarse minimum-depth grids (reverse-Z perspective cubemap faces) for per-section GPU occlusion culling.
+StructuredBuffer<uint4> ViewStaticMinDepthMeta;
+StructuredBuffer<float> StaticMinDepthGridData;
+uint NumStaticMinDepthViews;
+
 // this is just to avoid compiling packing code for unrelated shaders
 #if PLATFORM_USES_PRIMITIVE_UBO
 #include "../SceneDataMobileWriter.ush"
@@ -189,7 +194,60 @@ bool IsInstanceVisible(FPrimitiveSceneData PrimitiveData, FInstanceSceneData Ins
 		BRANCH
 		if( Cull.bIsVisible )
 		{
-			Cull.Frustum();
+			FFrustumCullData FrustumCull = Cull.Frustum();
+			BRANCH
+			if (Cull.bIsVisible
+				&& ViewDataIndex < NumStaticMinDepthViews
+				&& !FrustumCull.bCrossesNearPlane
+				&& !DrawCommandDesc.bMaterialAlwaysEvaluatesWorldPositionOffset)
+			{
+				const uint4 StaticMinDepthMeta = ViewStaticMinDepthMeta[ViewDataIndex];
+				if (StaticMinDepthMeta.x != 0xFFFFFFFFu)
+				{
+					const uint GridOffset = StaticMinDepthMeta.x;
+					const uint GridDim = StaticMinDepthMeta.y;
+					const float TexelPad = asfloat(StaticMinDepthMeta.z);
+					const float SpotMinOverMax = asfloat(StaticMinDepthMeta.w);
+					const float4 RectUV = saturate(float4(FrustumCull.RectMin.xy, FrustumCull.RectMax.xy) * float2(0.5f, -0.5f).xyxy + 0.5f).xwzy;
+					const int MaxCell = int(GridDim) - 1;
+					const int cx0 = clamp(int(floor((RectUV.x - TexelPad) * float(GridDim))), 0, MaxCell);
+					const int cy0 = clamp(int(floor((RectUV.y - TexelPad) * float(GridDim))), 0, MaxCell);
+					const int cx1 = clamp(int(floor((RectUV.z + TexelPad) * float(GridDim))), 0, MaxCell);
+					const int cy1 = clamp(int(floor((RectUV.w + TexelPad) * float(GridDim))), 0, MaxCell);
+					// Conservative reverse-Z threshold above the tight per-section AABB closest depth.
+					// For 2D perspective spot shadows (SpotMinOverMax > 0), convert hyperbolic RectMax.z to exact linear reverse-Z
+					// matching 1 - ShadowDepth stored in the 2D static occlusion grid.
+					float ThresholdZ;
+					if (SpotMinOverMax > 0.0f)
+					{
+						const float RevLinZ = saturate(FrustumCull.RectMax.z / max(FrustumCull.RectMax.z * (1.0f - SpotMinOverMax) + SpotMinOverMax, 1.0e-6f));
+						ThresholdZ = RevLinZ + 0.008f;
+					}
+					else
+					{
+						ThresholdZ = FrustumCull.RectMax.z * 1.04f + 2.0e-5f;
+					}
+					bool bAnyUnoccluded = false;
+					LOOP
+					for (int cy = cy0; cy <= cy1 && !bAnyUnoccluded; ++cy)
+					{
+						const uint RowBase = GridOffset + uint(cy) * GridDim;
+						LOOP
+						for (int cx = cx0; cx <= cx1; ++cx)
+						{
+							if (StaticMinDepthGridData[RowBase + uint(cx)] <= ThresholdZ)
+							{
+								bAnyUnoccluded = true;
+								break;
+							}
+						}
+					}
+					if (!bAnyUnoccluded)
+					{
+						Cull.bIsVisible = false;
+					}
+				}
+			}
 		}
 
 #if OCCLUSION_CULL_INSTANCES

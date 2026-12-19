@@ -105,6 +105,10 @@ float4 GlobalAlbedo;
 float4 GlobalEmissive;
 float GlobalExtinctionScale;
 
+Texture2D<float> ConservativeDepthTexture;
+Texture2D<float> PrevConservativeDepthTexture;
+uint UseConservativeDepthTexture;
+
 #ifndef THREADGROUP_SIZE 
 #define THREADGROUP_SIZE 1
 #endif
@@ -129,6 +133,26 @@ void MaterialSetupCS(
 	uint3 GroupThreadId : SV_GroupThreadID)
 {
 	uint3 GridCoordinate = DispatchThreadId;
+
+	// Skip froxels strictly behind the conservative front depth (LightScatteringCS early-outs these without reading VBufferA/B).
+	if (UseConservativeDepthTexture > 0)
+	{
+		const float FarCellDepth = ComputeDepthFromZSlice(VolumetricFog.GridZParams, max((float)GridCoordinate.z - 0.5f, 0.0f));
+		const float CellDeviceZ = ConvertToDeviceZ(FarCellDepth);
+		const uint2 ConservativeDepthCoord = min(GridCoordinate.xy, uint2(VolumetricFog.ViewGridSizeInt.xy) - 1);
+		const float SceneDepth = ConservativeDepthTexture.Load(uint3(ConservativeDepthCoord, 0));
+		if (SceneDepth > CellDeviceZ)
+		{
+			if (all((int3)GridCoordinate < VolumetricFog.ResourceGridSizeInt))
+			{
+				RWVBufferA[GridCoordinate] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+#if USE_EMISSIVE
+				RWVBufferB[GridCoordinate] = float4(0.0f, 0.0f, 0.0f, 0.0f);
+#endif
+			}
+			return;
+		}
+	}
 
 	// Center of the voxel
 	float3 VoxelOffset = .5f;
@@ -352,9 +376,7 @@ int VirtualShadowMapId;
 
 #include "LightFunctionAtlas/LightFunctionAtlasCommon.usf"
 
-Texture2D<float> ConservativeDepthTexture;
-Texture2D<float> PrevConservativeDepthTexture;
-uint UseConservativeDepthTexture;
+// ConservativeDepthTexture, PrevConservativeDepthTexture, UseConservativeDepthTexture declared above MaterialSetupCS
 
 #if USE_RAYTRACED_SHADOWS
 
@@ -881,44 +903,39 @@ void LightScatteringCS(
 	float3 LightScattering = 0;
 	uint NumSuperSamples = 1;
 
-#if USE_TEMPORAL_REPROJECTION
-	float3 HistoryUV = ComputeHistoryVolumeUVFromTranslatedPos(ComputeCellTranslatedWorldPosition(GridCoordinate, .5f), UnjitteredPrevTranslatedWorldToClip);
-	bool bHasValidHistory = true;
-#endif
-
-	// If the froxel is behind front depth, do not evaluate any lighting.
+	// If the froxel is behind front depth, early-out before computing history reprojection matrices.
 	if (UseConservativeDepthTexture > 0)
 	{
-		// expand by half voxel towards the camera to support bilinear filtering
-		const float3 FarDepthOffset = float3(0.5f, 0.5f, -0.5f);
-		float3 CellTranslatedWorldPosition = ComputeCellTranslatedWorldPosition(GridCoordinate, FarDepthOffset);
-
-		float4 CellNDCPosition = mul(float4(CellTranslatedWorldPosition, 1), PrimaryView.TranslatedWorldToClip);
-		CellNDCPosition.xyz /= CellNDCPosition.w;
-		float2 UVs = CellNDCPosition.xy * float2(0.5f, -0.5f) + 0.5f;
-
+		const float FarCellDepth = ComputeDepthFromZSlice(VolumetricFog.GridZParams, max((float)GridCoordinate.z - 0.5f, 0.0f));
+		const float CellDeviceZ = ConvertToDeviceZ(FarCellDepth);
 		// The conservative depth texture is allocated at the resource (max) grid size but only the view-grid sub-rect is written
 		const uint2 ConservativeDepthCoord = min(GridCoordinate.xy, uint2(VolumetricFog.ViewGridSizeInt.xy) - 1);
 		const float SceneDepth = ConservativeDepthTexture.Load(uint3(ConservativeDepthCoord, 0));
 
-		if (SceneDepth > CellNDCPosition.z)
+		if (SceneDepth > CellDeviceZ)
 		{
 			RWLightScattering[GridCoordinate] = float4(0.0f, 0.0f, 0.0f, 0.0f);
 			return;
 		}
+	}
 
-		#if USE_TEMPORAL_REPROJECTION
+#if USE_TEMPORAL_REPROJECTION
+	float3 HistoryUV = ComputeHistoryVolumeUVFromTranslatedPos(ComputeCellTranslatedWorldPosition(GridCoordinate, .5f), UnjitteredPrevTranslatedWorldToClip);
+	bool bHasValidHistory = true;
+	if (UseConservativeDepthTexture > 0)
+	{
 		IF_UBERSHADER(bUseTemporalReprojection)
 		{
-			// TODO: investigate whether using CellTranslatedWorldPosition (which is biased towards camera) is correct here
-			// it might be more accurate to transform unbiased translated world position to previous frame clip space and apply bias towards camera in that space?
+			// expand by half voxel towards the camera to support bilinear filtering
+			const float3 FarDepthOffset = float3(0.5f, 0.5f, -0.5f);
+			float3 CellTranslatedWorldPosition = ComputeCellTranslatedWorldPosition(GridCoordinate, FarDepthOffset);
 			float4 PrevCellNDCPosition = mul(float4(CellTranslatedWorldPosition, 1), UnjitteredPrevTranslatedWorldToClip);
 			PrevCellNDCPosition.xyz /= PrevCellNDCPosition.w;
 
 			HistoryUV.xy = FixupHistoryUV(HistoryUV.xy, View.VolumetricFogPrevResourceGridSize.xy, PrevCellNDCPosition.z, bHasValidHistory);
 		}
-		#endif
 	}
+#endif
 
 	#if USE_TEMPORAL_REPROJECTION
 	float HistoryAlpha = HistoryWeight;
@@ -943,6 +960,13 @@ void LightScatteringCS(
 	}
 	#endif
 
+	float4 MaterialScatteringAndExtinction = VBufferA[GridCoordinate];
+	float Extinction = MaterialScatteringAndExtinction.w;
+	const bool bHasScattering = any(MaterialScatteringAndExtinction.xyz > 0.0f);
+
+	BRANCH
+	if (bHasScattering)
+	{
 	for (uint SampleIndex = 0; SampleIndex < NumSuperSamples; SampleIndex++)
 	{
 		uint3 Rand32Bits = Rand4DPCG32(int4(GridCoordinate.xyz, View.StateFrameIndexMod8 + 8 * SampleIndex)).xyz;
@@ -1004,17 +1028,20 @@ void LightScatteringCS(
 #endif
 			}
 
-			FLightFunctionColor LightFunctionColor = GetDirectionalLightFunction(TranslatedWorldPosition);
-
-			float3 DirectionalLightColor = InDirectionalLightColor;
-
-			if (UseHeightFogColors.x > 0)
+			if (ShadowFactor > 0.0f)
 			{
-				// Attempt to maintain intensity ratio between sky and sun
-				DirectionalLightColor = VolumetricFog.HeightFogDirectionalLightInscatteringColor * Luminance(InDirectionalLightColor);
-			}
+				FLightFunctionColor LightFunctionColor = GetDirectionalLightFunction(TranslatedWorldPosition);
 
-			LightScattering += DirectionalLightColor * LightFunctionColor * ShadowFactor * PhaseFunction(PhaseG, dot(InDirectionalLightDirection, -CameraVector));
+				float3 DirectionalLightColor = InDirectionalLightColor;
+
+				if (UseHeightFogColors.x > 0)
+				{
+					// Attempt to maintain intensity ratio between sky and sun
+					DirectionalLightColor = VolumetricFog.HeightFogDirectionalLightInscatteringColor * Luminance(InDirectionalLightColor);
+				}
+
+				LightScattering += DirectionalLightColor * LightFunctionColor * ShadowFactor * PhaseFunction(PhaseG, dot(InDirectionalLightDirection, -CameraVector));
+			}
 		}
 
 		FTwoBandSHVector RotatedHGZonalHarmonic;
@@ -1023,7 +1050,11 @@ void LightScatteringCS(
 		float3 BrickTextureUVs = 0;
 
 #if ALLOW_STATIC_LIGHTING && !SHADING_PATH_MOBILE // Mobile does not support VLM
-		if (View.SkyLightVolumetricScatteringIntensity > 0 || StaticLightingScatteringIntensity > 0)
+#if !LUMEN_GI || UBERSHADER
+		if ((View.SkyLightVolumetricScatteringIntensity > 0 && (!LUMEN_GI || !bLumenGI)) || StaticLightingScatteringIntensity > 0)
+#else
+		if (StaticLightingScatteringIntensity > 0)
+#endif
 		{
 			BrickTextureUVs = ComputeVolumetricLightmapBrickTextureUVs(WorldPosition);
 		}
@@ -1083,10 +1114,6 @@ void LightScatteringCS(
 		uint GridIndex = ComputeLightGridCellIndex(GridCoordinate.xy * VolumetricFog.FogGridToPixelXY, SceneDepth, 0);
 		const FCulledLightsGridHeader CulledLightsGridHeader = GetCulledLightsGridHeader(GridIndex);
 
-		float DistanceBiasSqr;
-		float LightVolumetricSoftFadeDistance;
-		GetFroxelGridDistanceBiasSqrAndSoftFadeDistance((uint2)VolumetricFog.ViewGridSizeInt.xy, VolumetricFog.GridZParams, UnjitteredClipToTranslatedWorld, TranslatedWorldPosition, GridCoordinate, CellOffset, InverseSquaredLightDistanceBiasScale, VolumetricFog.LightSoftFading, DistanceBiasSqr, LightVolumetricSoftFadeDistance);
-
 		uint NumLights = CulledLightsGridHeader.NumLights;
 		#if USE_MEGA_LIGHTS
 		IF_UBERSHADER(bUseMegaLights)
@@ -1096,33 +1123,97 @@ void LightScatteringCS(
 		}
 		#endif
 
+		float DistanceBiasSqr = 1.0f;
+		float LightVolumetricSoftFadeDistance = 0.0f;
+		bool bComputedFroxelBias = false;
+
 		// Forward lighting of unshadowed point and spot lights
 		LOOP
 		for (uint GridLightListIndex = 0; GridLightListIndex < NumLights; GridLightListIndex++)
 		{
-			const FLocalLightData LocalLight = GetLocalLightDataFromGrid(CulledLightsGridHeader.DataStartIndex + GridLightListIndex, 0);
-			#if USE_MEGA_LIGHTS
-			IF_UBERSHADER(bUseMegaLights)
-			{
-				checkSlow(!UnpackIsHandledByMegaLights(LocalLight));
-			}
-			#endif
+			// Lazy staged ForwardLightBuffer fetch: check VolumetricScatteringIntensity in Data3 first
+			// (rejects shadowed and non-volumetric lights in 1 load instead of 6).
+			const uint LocalLightIndex = GetCulledLightDataGrid(CulledLightsGridHeader.DataStartIndex + GridLightListIndex);
+			const uint LightBaseIndex = LocalLightIndex * FORWARD_LIGHT_DATA_STRIDE;
 
-			const float VolumetricScatteringIntensity = UnpackVolumetricScatteringIntensity(LocalLight);
+			const float4 Data3 = ForwardLightStruct.ForwardLightBuffer[LightBaseIndex + 3];
+			const float VolumetricScatteringIntensity = f16tof32(asuint(Data3.w) >> 16);
 
 			if (VolumetricScatteringIntensity > 0)
 			{
-				const bool bSoftFadeEnabled = VolumetricFog.LightSoftFading > 0 && bUseLightSoftFading;
+				const float4 Data0 = ForwardLightStruct.ForwardLightBuffer[LightBaseIndex + 0];
+				const float3 QuickToLight = Data0.xyz - TranslatedWorldPosition;
+				const float QuickInvRadius = Data0.w;
+				const float QuickDistSqr = dot(QuickToLight, QuickToLight);
+				if (QuickDistSqr * (QuickInvRadius * QuickInvRadius) >= 1.0f)
+				{
+					continue;
+				}
+				const float4 Data2 = ForwardLightStruct.ForwardLightBuffer[LightBaseIndex + 2];
+				const uint QuickLightType = UnpackLightType(asuint(Data2.w));
+				if (QuickLightType == LIGHT_TYPE_RECT && dot(Data2.xyz, QuickToLight) < 0.0f)
+				{
+					continue;
+				}
+				float QuickInvDist = 0.0f;
+				float3 QuickL = 0.0f;
+				float QuickSpotMask = 1.0f;
+				if (QuickLightType == LIGHT_TYPE_SPOT)
+				{
+					QuickInvDist = rsqrt(max(QuickDistSqr, 1e-8f));
+					QuickL = QuickToLight * QuickInvDist;
+					const float SpotDot = dot(QuickL, Data2.xyz);
+					if (SpotDot <= Data3.x)
+					{
+						continue;
+					}
+					QuickSpotMask = Square(saturate((SpotDot - Data3.x) * Data3.y));
+				}
+
+				const float4 Data1 = ForwardLightStruct.ForwardLightBuffer[LightBaseIndex + 1];
+				const float4 Data4 = ForwardLightStruct.ForwardLightBuffer[LightBaseIndex + 4];
+				const float4 Data5 = ForwardLightStruct.ForwardLightBuffer[LightBaseIndex + 5];
+				FLocalLightData LocalLight = (FLocalLightData)0;
+				LocalLight.Internal = GetForwardLightData_Internal(LocalLightIndex, 0, Data0, Data1, Data2, Data3, Data4, Data5);
+				#if USE_MEGA_LIGHTS
+				IF_UBERSHADER(bUseMegaLights)
+				{
+					checkSlow(!UnpackIsHandledByMegaLights(LocalLight));
+				}
+				#endif
+
 				const FDeferredLightData LightData = ConvertToDeferredLight(LocalLight);
 
-				float3 L = 0;
-				float3 ToLight = 0;
-				float LightMask = GetLocalLightAttenuation(TranslatedWorldPosition, LightData, ToLight, L);
+				// Reuse precomputed QuickToLight, QuickDistSqr, QuickInvRadius, and spot cone mask instead of calling GetLocalLightAttenuation.
+				const float3 ToLight = QuickToLight;
+				float LightMask = LightData.bInverseSquared
+					? Square(saturate(1.0f - Square(QuickDistSqr * Square(QuickInvRadius))))
+					: RadialAttenuation(ToLight * QuickInvRadius, LightData.FalloffExponent);
+				if (QuickLightType == LIGHT_TYPE_SPOT)
+				{
+					LightMask *= QuickSpotMask;
+				}
+				if (LightMask <= 0.0f)
+				{
+					continue;
+				}
+
+				if (!bComputedFroxelBias)
+				{
+					GetFroxelGridDistanceBiasSqrAndSoftFadeDistance((uint2)VolumetricFog.ViewGridSizeInt.xy, VolumetricFog.GridZParams, UnjitteredClipToTranslatedWorld, TranslatedWorldPosition, GridCoordinate, CellOffset, InverseSquaredLightDistanceBiasScale, VolumetricFog.LightSoftFading, DistanceBiasSqr, LightVolumetricSoftFadeDistance);
+					bComputedFroxelBias = true;
+				}
+
+				const bool bSoftFadeEnabled = VolumetricFog.LightSoftFading > 0 && bUseLightSoftFading;
 
 				float Lighting;
 				if( LightData.bRectLight )
 				{
 					FRect Rect = GetRect( ToLight, LightData );
+					if (!IsRectVisible(Rect))
+					{
+						continue;
+					}
 
 					float SofFade = 1.0f;
 #if USE_LIGHT_SOFT_FADING
@@ -1162,6 +1253,7 @@ void LightScatteringCS(
 				}
 				#endif
 
+				const float3 L = (QuickLightType == LIGHT_TYPE_SPOT) ? QuickL : (ToLight * rsqrt(max(QuickDistSqr, 1e-8f)));
 				LightScattering += LightData.Color * LightFunctionColor * (PhaseFunction(PhaseG, dot(L, -CameraVector)) * CombinedAttenuation * VolumetricScatteringIntensity);
 
 				// To debug culling
@@ -1183,9 +1275,8 @@ void LightScatteringCS(
 		LightScattering += MegaLightsVolume[GridCoordinate] * View.OneOverPreExposure;
 	}
 	#endif
+	}
 
-	float4 MaterialScatteringAndExtinction = VBufferA[GridCoordinate];
-	float Extinction = MaterialScatteringAndExtinction.w;
 	float3 MaterialEmissive = 0.0f;
 	BRANCH
 	if (UseEmissive > 0)
@@ -1242,36 +1333,63 @@ void FinalIntegrationCS(
 
 	float3 AccumulatedLighting = 0;
 	float AccumulatedTransmittance = 1.0f;
-	float3 PreviousSliceTranslatedWorldPosition = ComputeCellTranslatedWorldPosition(uint3(GridCoordinate.xy, 0), float3(0.5f, 0.5f, 0.0f));
+	// Along any fixed XY froxel ray, world-space distance is strictly proportional to linear scene depth.
+	float Depth0 = 0.0f;
+	float3 Pos0 = ComputeCellTranslatedWorldPosition(uint3(GridCoordinate.xy, 0), float3(0.5f, 0.5f, 0.0f), Depth0);
+	float Depth1 = 0.0f;
+	float3 Pos1 = ComputeCellTranslatedWorldPosition(uint3(GridCoordinate.xy, 1), float3(0.5f, 0.5f, 0.0f), Depth1);
+	const float RayLenPerDepth = length(Pos1 - Pos0) / max(Depth1 - Depth0, 1e-6f);
+	float PreviousDepth = Depth0;
 	float AccumulatedDepth = 0.0;
-	for (int LayerIndex = 0; LayerIndex < VolumetricFog.ViewGridSizeInt.z; LayerIndex++)
+	int MaxActiveLayers = VolumetricFog.ViewGridSizeInt.z;
+	if (UseConservativeDepthTexture > 0)
+	{
+		const uint2 ConservativeDepthCoord = min(GridCoordinate.xy, uint2(VolumetricFog.ViewGridSizeInt.xy) - 1);
+		const float ConservativeSceneDeviceZ = ConservativeDepthTexture.Load(uint3(ConservativeDepthCoord, 0));
+		if (ConservativeSceneDeviceZ > 0.0f)
+		{
+			const float ConservativeSceneDepth = ConvertFromDeviceZ(ConservativeSceneDeviceZ);
+			// LightScatteringCS guarantees (0,0,0,0) for every slice with ComputeDepthFromZSlice(z - 0.5) > ConservativeSceneDepth.
+			MaxActiveLayers = clamp(int(ceil(ComputeZSliceFromDepth(VolumetricFog.GridZParams, ConservativeSceneDepth))) + 2, 0, VolumetricFog.ViewGridSizeInt.z);
+		}
+	}
+
+	for (int LayerIndex = 0; LayerIndex < MaxActiveLayers; LayerIndex++)
 	{
 		uint3 LayerCoordinate = uint3(GridCoordinate.xy, LayerIndex);
 		float4 PreExposedScatteringAndExtinction = LightScattering[LayerCoordinate];
 
-		float3 LayerTranslatedWorldPosition = ComputeCellTranslatedWorldPosition(LayerCoordinate, .5f);
-		float StepLength = length(LayerTranslatedWorldPosition - PreviousSliceTranslatedWorldPosition);
-		PreviousSliceTranslatedWorldPosition = LayerTranslatedWorldPosition;
-
-		float Transmittance = exp(-PreExposedScatteringAndExtinction.w * StepLength);
-
+		const float LayerDepth = ComputeDepthFromZSlice(VolumetricFog.GridZParams, LayerIndex + 0.5f);
+		const float StepLength = (LayerDepth - PreviousDepth) * RayLenPerDepth;
+		PreviousDepth = LayerDepth;
 		AccumulatedDepth += StepLength;
 
-		// Fade in as a function of depth
-		float FadeInLerpValue = saturate(AccumulatedDepth * VolumetricFogNearFadeInDistanceInv);
+		if (PreExposedScatteringAndExtinction.w > 0.0f || any(PreExposedScatteringAndExtinction.rgb > 0.0f))
+		{
+			float Transmittance = exp(-PreExposedScatteringAndExtinction.w * StepLength);
 
-		// See "Physically Based and Unified Volumetric Rendering in Frostbite"
-		#define ENERGY_CONSERVING_INTEGRATION 1
-		#if ENERGY_CONSERVING_INTEGRATION
-			float3 ScatteringIntegratedOverSlice = FadeInLerpValue * (PreExposedScatteringAndExtinction.rgb - PreExposedScatteringAndExtinction.rgb * Transmittance) / max(PreExposedScatteringAndExtinction.w, .00001f);
-			AccumulatedLighting += ScatteringIntegratedOverSlice * AccumulatedTransmittance;
-		#else
-			AccumulatedLighting += FadeInLerpValue * PreExposedScatteringAndExtinction.rgb * AccumulatedTransmittance * StepLength;
-		#endif
-		
-		AccumulatedTransmittance *= lerp(1.0f, Transmittance, FadeInLerpValue);
+			// Fade in as a function of depth
+			float FadeInLerpValue = saturate(AccumulatedDepth * VolumetricFogNearFadeInDistanceInv);
+
+			// See "Physically Based and Unified Volumetric Rendering in Frostbite"
+			#define ENERGY_CONSERVING_INTEGRATION 1
+			#if ENERGY_CONSERVING_INTEGRATION
+				float3 ScatteringIntegratedOverSlice = FadeInLerpValue * (PreExposedScatteringAndExtinction.rgb - PreExposedScatteringAndExtinction.rgb * Transmittance) / max(PreExposedScatteringAndExtinction.w, .00001f);
+				AccumulatedLighting += ScatteringIntegratedOverSlice * AccumulatedTransmittance;
+			#else
+				AccumulatedLighting += FadeInLerpValue * PreExposedScatteringAndExtinction.rgb * AccumulatedTransmittance * StepLength;
+			#endif
+
+			AccumulatedTransmittance *= lerp(1.0f, Transmittance, FadeInLerpValue);
+		}
 
 		RWIntegratedLightScattering[LayerCoordinate] = float4(AccumulatedLighting, AccumulatedTransmittance);
+	}
+
+	const float4 FinalAccumulated = float4(AccumulatedLighting, AccumulatedTransmittance);
+	for (int LayerIndex = MaxActiveLayers; LayerIndex < VolumetricFog.ViewGridSizeInt.z; LayerIndex++)
+	{
+		RWIntegratedLightScattering[uint3(GridCoordinate.xy, LayerIndex)] = FinalAccumulated;
 	}
 }
 #endif

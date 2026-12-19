@@ -11,7 +11,7 @@
 #include "GPUProfiler.h"
 #include "MetalThirdParty.h"
 
-static constexpr uint32 GMetalMaxNumQueues = 1;
+static constexpr uint32 GMetalMaxNumQueues = (uint32)EMetalQueueType::Count;
 
 class FMetalSyncPoint;
 class FMetalCommandQueue;

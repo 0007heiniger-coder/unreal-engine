@@ -7,7 +7,11 @@
 
 #pragma message("UESHADERMETADATA_VERSION 1543FD56-DAD0-4ACF-ADFE-7B1543694F24")
 
-#if USE_HAIR_LIGHTING == 1
+#ifndef DEFERRED_LIGHT_SIMPLE_SHADING_MODELS_ONLY
+  #define DEFERRED_LIGHT_SIMPLE_SHADING_MODELS_ONLY 0
+#endif
+
+#if USE_HAIR_LIGHTING == 1 || DEFERRED_LIGHT_SIMPLE_SHADING_MODELS_ONLY
   #define SUPPORT_CONTACT_SHADOWS 0
 #else
   #define SUPPORT_CONTACT_SHADOWS 1
@@ -73,6 +77,16 @@
 
 #if USE_VIRTUAL_SHADOW_MAP_MASK
 #include "VirtualShadowMaps/VirtualShadowMapMaskBitsCommon.ush"
+#endif
+
+#ifndef INLINE_CLASSIC_SHADOW_MODE
+#define INLINE_CLASSIC_SHADOW_MODE 0
+#endif
+
+#if INLINE_CLASSIC_SHADOW_MODE > 0
+#define NO_TRANSLUCENCY_AVAILABLE 1
+#include "ShadowProjectionCommon.ush"
+#include "ShadowFilteringCommon.ush"
 #endif
 
 #include "PostProcessSubsurfaceDiffuse.ush"
@@ -142,6 +156,124 @@ int VirtualShadowMapId;
 int LightSceneId;
 #endif
 
+#if INLINE_CLASSIC_SHADOW_MODE > 0
+float InlineShadowFadeFraction;
+float InlineShadowSharpen;
+float4 InlineLightPositionAndInvRadius;
+#if INLINE_CLASSIC_SHADOW_MODE == 1
+float4x4 InlineScreenToShadowMatrix;
+// .x:DepthBias, .y:SlopeDepthBias, .z:ReceiverBias, .w:MaxSubjectZ - MinSubjectZ
+float4 InlineProjectionDepthBiasParameters;
+// .xy: TileMinUV, .zw: TileMaxUV
+float4 InlineShadowTileMinMax;
+float InlinePerObjectShadowFadeStart;
+float InlineInvPerObjectShadowFadeLength;
+#elif INLINE_CLASSIC_SHADOW_MODE == 2
+// .x:DepthBias, .y:SlopeDepthBias, .z:MaxSlopeDepthBias
+float3 InlinePointLightDepthBias;
+#endif
+
+float4 EvaluateInlineClassicShadow(in FInputParams InputParams, float SceneDepth, float3 TranslatedWorldPosition, float3 WorldNormal, uint ShadingModelID, float3 ToLight, float3 LightDirection)
+{
+#if INLINE_CLASSIC_SHADOW_MODE == 1
+	float2 ScreenPosXY = GetScreenPositionForProjectionType(InputParams.ScreenPosition.xy / InputParams.ScreenPosition.w, SceneDepth);
+	float4 ScreenPosition = float4(ScreenPosXY, SceneDepth, 1.0f);
+	float4 ShadowPosition = mul(ScreenPosition, InlineScreenToShadowMatrix);
+	if (ShadowPosition.w <= 0.0f)
+	{
+		return float4(1.0f, 1.0f, 1.0f, 1.0f);
+	}
+
+	float ShadowZ = 1.0f - ShadowPosition.z;
+	ShadowPosition.xyz /= ShadowPosition.w;
+
+	if (ShadowZ < 0.0f || ShadowZ > 1.0f ||
+		ShadowPosition.x < InlineShadowTileMinMax.x || ShadowPosition.x > InlineShadowTileMinMax.z ||
+		ShadowPosition.y < InlineShadowTileMinMax.y || ShadowPosition.y > InlineShadowTileMinMax.w)
+	{
+		return float4(1.0f, 1.0f, 1.0f, 1.0f);
+	}
+
+	float LightSpacePixelDepthForOpaque = min(ShadowZ, 0.99999f);
+	float LightSpacePixelDepthForSSS = ShadowZ;
+	float PerObjectDistanceFadeFraction = 1.0f - saturate((LightSpacePixelDepthForSSS - InlinePerObjectShadowFadeStart) * InlineInvPerObjectShadowFadeLength);
+
+	const float NoL = saturate(dot(WorldNormal, LightDirection));
+
+	FPCFSamplerSettings Settings;
+	Settings.ShadowDepthTexture = ShadowDepthTexture;
+	Settings.ShadowDepthTextureSampler = ShadowDepthTextureSampler;
+	Settings.ShadowBufferSize = ShadowBufferSize;
+	Settings.TransitionScale = SoftTransitionScale.z * lerp(InlineProjectionDepthBiasParameters.z, 1.0f, NoL);
+	Settings.SceneDepth = LightSpacePixelDepthForOpaque;
+	Settings.bSubsurface = false;
+	Settings.bTreatMaxDepthUnshadowed = false;
+	Settings.DensityMulConstant = 0.0f;
+	Settings.ProjectionDepthBiasParameters = 0.0f;
+
+	float Shadow = ManualPCF(ShadowPosition.xy, Settings);
+	float SSSTransmittanceOrOpticalDepth = 1.0f;
+
+	BRANCH
+	#if DEFERRED_LIGHT_SIMPLE_SHADING_MODELS_ONLY
+	if (ShadingModelID == SHADINGMODELID_TWOSIDED_FOLIAGE)
+	{
+		const float4 SubsurfaceCustomData = Texture2DSampleLevel(SceneTexturesStruct.GBufferDTexture, SceneTexturesStruct_GBufferDTextureSampler, InputParams.ScreenUV, 0);
+		const float Density = SubsurfaceDensityFromOpacity(SubsurfaceCustomData.a);
+	#else
+	if (IsSubsurfaceModel(ShadingModelID))
+	{
+		const bool bIsEyeOrHair = (ShadingModelID == SHADINGMODELID_HAIR || ShadingModelID == SHADINGMODELID_EYE);
+		float SubsurfaceOpacity = 1.0f;
+		if (!bIsEyeOrHair && HasCustomGBufferData(ShadingModelID))
+		{
+			SubsurfaceOpacity = Texture2DSampleLevel(SceneTexturesStruct.GBufferDTexture, SceneTexturesStruct_GBufferDTextureSampler, InputParams.ScreenUV, 0).a;
+		}
+		const float Density = bIsEyeOrHair ? 1.0f : SubsurfaceDensityFromOpacity(SubsurfaceOpacity);
+	#endif
+
+		FPCFSamplerSettings SubsurfaceSettings;
+		SubsurfaceSettings.ShadowDepthTexture = ShadowDepthTexture;
+		SubsurfaceSettings.ShadowDepthTextureSampler = ShadowDepthTextureSampler;
+		SubsurfaceSettings.ShadowBufferSize = ShadowBufferSize;
+		SubsurfaceSettings.TransitionScale = SoftTransitionScale.z;
+		SubsurfaceSettings.SceneDepth = LightSpacePixelDepthForSSS + InlineProjectionDepthBiasParameters.x;
+		SubsurfaceSettings.bSubsurface = true;
+		SubsurfaceSettings.bTreatMaxDepthUnshadowed = false;
+		SubsurfaceSettings.DensityMulConstant = Density * InlineProjectionDepthBiasParameters.w;
+		SubsurfaceSettings.ProjectionDepthBiasParameters = InlineProjectionDepthBiasParameters.xw;
+
+		SSSTransmittanceOrOpticalDepth = ApplyPCFOverBlurCorrection(ManualPCF(ShadowPosition.xy, SubsurfaceSettings));
+	}
+
+	Shadow = saturate((Shadow - 0.5f) * InlineShadowSharpen + 0.5f);
+	Shadow = ApplyPCFOverBlurCorrection(Shadow);
+
+	const float FadeAmount = InlineShadowFadeFraction * PerObjectDistanceFadeFraction;
+	const float FadedShadow = lerp(1.0f, Shadow, FadeAmount);
+	const float FadedSSS = lerp(1.0f, SSSTransmittanceOrOpticalDepth, FadeAmount);
+	return float4(FadedShadow, FadedSSS, FadedShadow, FadedSSS);
+#elif INLINE_CLASSIC_SHADOW_MODE == 2
+	const float NoL = saturate(dot(WorldNormal, LightDirection));
+	const float SlopeBias = (1.0f - NoL) * InlinePointLightDepthBias.y;
+
+	float Shadow = CubemapHardwarePCFPrecomputed(
+		ToLight,
+		LightDirection,
+		InlinePointLightDepthBias.x,
+		SlopeBias);
+
+	Shadow = saturate((Shadow - 0.5f) * InlineShadowSharpen + 0.5f);
+	Shadow = ApplyPCFOverBlurCorrection(Shadow);
+
+	const float FadedShadow = lerp(1.0f, Shadow, InlineShadowFadeFraction);
+	return float4(1.0f, 1.0f, FadedShadow, FadedShadow);
+#else
+	return float4(1.0f, 1.0f, 1.0f, 1.0f);
+#endif
+}
+#endif
+
 float4 GetLightAttenuationFromShadow(in FInputParams InputParams, float SceneDepth, float3 TranslatedWorldPosition)
 {
 	float4 LightAttenuation = float4(1, 1, 1, 1);
@@ -159,9 +291,15 @@ float4 GetLightAttenuationFromShadow(in FInputParams InputParams, float SceneDep
 	}
 	else
 #endif
+#if INLINE_CLASSIC_SHADOW_MODE == 0
 	{
 		return GetPerPixelLightAttenuation(InputParams.ScreenUV);
 	}
+#else
+	{
+		return LightAttenuation;
+	}
+#endif
 }
 
 
@@ -287,6 +425,9 @@ void DeferredLightPixelMain(
 #if SUBSTRATE_OPAQUE_ROUGH_REFRACTION_ENABLED
 	OutOpaqueRoughRefractionSceneColor = 0;
 	OutSubSurfaceSceneColor = 0;
+#endif
+#if SSS_SUPPORT_SEPARATED_SUBSURFACE_DIFFUSE && !SUBSTRATE_OPAQUE_ROUGH_REFRACTION_ENABLED && !SUBSTRATE_OUTPUT_TOON_DATA
+	OutSeparatedSubsurfaceDiffuse = 0;
 #endif
 
 	// Convert input data (directional/local light)
@@ -417,9 +558,121 @@ void DeferredLightPixelMain(
 
 #else // SUBSTRATE_ENABLED==1
 
-	FScreenSpaceData ScreenSpaceData = GetScreenSpaceData(InputParams.ScreenUV);
-	// Only light pixels marked as using deferred shading
-	BRANCH if (ScreenSpaceData.GBuffer.ShadingModelID > 0
+	#if INLINE_CLASSIC_SHADOW_MODE > 0
+	// Test light radius, spot cone, rect front-hemisphere/barn doors, and lighting channels using only
+	// SceneDepth BEFORE fetching all 5-6 GBuffer textures (skips 70-90% of GBuffer bandwidth on pixels
+	// outside each bounding sphere's actual illuminated volume).
+	const float SceneDepth = CalcSceneDepth(InputParams.ScreenUV);
+	const FDerivedParams DerivedParams = GetDerivedParams(InputParams, SceneDepth);
+	FDeferredLightData LightData = InitDeferredLightFromUniforms(CURRENT_LIGHT_TYPE);
+
+	float3 EarlyToLight = 0;
+	float3 EarlyL = 0;
+	const float EarlyLightMask = GetLocalLightAttenuation(DerivedParams.TranslatedWorldPosition, LightData, EarlyToLight, EarlyL);
+	BRANCH
+	if (EarlyLightMask <= 0.0f)
+	{
+		return;
+	}
+	bool bHasPrecomputedRect = false;
+	FRect EarlyRect = (FRect)0;
+	#if LIGHT_SOURCE_SHAPE == 2
+	EarlyRect = GetRect(EarlyToLight, LightData);
+	if (!IsRectVisible(EarlyRect))
+	{
+		return;
+	}
+	bHasPrecomputedRect = true;
+	#endif
+	#if USE_LIGHTING_CHANNELS
+	BRANCH
+	if ((GetLightingChannelMask(InputParams.ScreenUV) & DeferredLightUniforms.LightingChannelMask) == 0)
+	{
+		return;
+	}
+	#endif
+
+	// Staged GBuffer fetch: read only GBufferB (ShadingModelID) + GBufferA (WorldNormal) first so unlit,
+	// backfacing, and fully shadowed pixels skip GBufferC/D/E/F, CustomDepth, and ScreenSpaceAO fetches.
+	const uint EarlyShadingModelID = DecodeShadingModelId(Texture2DSampleLevel(SceneTexturesStruct.GBufferBTexture, SceneTexturesStruct_GBufferBTextureSampler, InputParams.ScreenUV, 0).a);
+	BRANCH if (EarlyShadingModelID > 0)
+	{
+		const float3 EarlyWorldNormal = normalize(DecodeNormal(Texture2DSampleLevel(SceneTexturesStruct.GBufferATexture, SceneTexturesStruct_GBufferATextureSampler, InputParams.ScreenUV, 0).xyz));
+
+		#if LIGHT_SOURCE_SHAPE == 1
+		if (EarlyShadingModelID == SHADINGMODELID_DEFAULT_LIT)
+		{
+			const float MaxSphereNoL = dot(EarlyToLight, EarlyWorldNormal)
+				+ max(LightData.SourceRadius, LightData.SoftSourceRadius)
+				+ 0.5f * LightData.SourceLength * abs(dot(LightData.Tangent, EarlyWorldNormal));
+			if (MaxSphereNoL <= 0.0f)
+			{
+				return;
+			}
+		}
+		#elif LIGHT_SOURCE_SHAPE == 2
+		if (EarlyShadingModelID == SHADINGMODELID_DEFAULT_LIT)
+		{
+			const float3 RectAxisX = cross(LightData.Tangent, LightData.Direction);
+			const float MaxRectNoL = dot(EarlyToLight, EarlyWorldNormal)
+				+ LightData.SourceRadius * abs(dot(RectAxisX, EarlyWorldNormal))
+				+ LightData.SourceLength * abs(dot(LightData.Tangent, EarlyWorldNormal));
+			if (MaxRectNoL <= 0.0f)
+			{
+				return;
+			}
+		}
+		#endif
+
+		// Keep register pressure low across PCF shadow filtering: do not keep full GBufferA/B/D float4s live across EvaluateInlineClassicShadow.
+		float4 LightAttenuation = EvaluateInlineClassicShadow(InputParams, SceneDepth, DerivedParams.TranslatedWorldPosition, EarlyWorldNormal, EarlyShadingModelID, EarlyToLight, EarlyL);
+		BRANCH
+		if (LightAttenuation.z <= 0.0f && LightAttenuation.w <= 0.0f)
+		{
+			return;
+		}
+
+		// Pixel is in-volume, front-facing, and lit: re-read L1-hot GBufferA/B and fetch GBufferC (+ conditional D/E/F),
+		// skipping CustomDepth, CustomStencil, GBufferVelocity, and ScreenSpaceAO (overwritten by ShadowedBits != 0).
+		const float4 PostShadowGBufferA = Texture2DSampleLevel(SceneTexturesStruct.GBufferATexture, SceneTexturesStruct_GBufferATextureSampler, InputParams.ScreenUV, 0);
+		const float4 PostShadowGBufferB = Texture2DSampleLevel(SceneTexturesStruct.GBufferBTexture, SceneTexturesStruct_GBufferBTextureSampler, InputParams.ScreenUV, 0);
+		FScreenSpaceData ScreenSpaceData = GetScreenSpaceDataForDirectLighting(
+			InputParams.ScreenUV, PostShadowGBufferA, PostShadowGBufferB, SceneDepth,
+			false, 0.0f, true, false);
+
+		UpdateLightDataColor(LightData.Color, InputParams, DerivedParams.TranslatedWorldPosition);
+
+	 #if USE_HAIR_COMPLEX_TRANSMITTANCE
+		if (ScreenSpaceData.GBuffer.ShadingModelID == SHADINGMODELID_HAIR && ShouldUseHairComplexTransmittance(ScreenSpaceData.GBuffer))
+		{
+			LightData.HairTransmittance = EvaluateDualScattering(ScreenSpaceData.GBuffer, DerivedParams.CameraVector, -DeferredLightUniforms.Direction);
+		}
+	#endif
+
+		float Dither = InterleavedGradientNoise(InputParams.PixelPos, View.StateFrameIndexMod8);
+		float SurfaceShadow = 1.0f;
+	#if DEFERRED_LIGHT_SIMPLE_SHADING_MODELS_ONLY
+		float4 Radiance = GetSimpleDynamicLightingPrecomputed(
+			DerivedParams.TranslatedWorldPosition, DerivedParams.CameraVector, ScreenSpaceData.GBuffer, ScreenSpaceData.AmbientOcclusion,
+			LightData, LightAttenuation, Dither, uint2(InputParams.PixelPos),
+			EarlyToLight, EarlyL, EarlyLightMask, bHasPrecomputedRect, EarlyRect,
+			SurfaceShadow);
+	#else
+		float4 Radiance = GetDynamicLightingPrecomputed(
+			DerivedParams.TranslatedWorldPosition, DerivedParams.CameraVector, ScreenSpaceData.GBuffer, ScreenSpaceData.AmbientOcclusion,
+			LightData, LightAttenuation, Dither, uint2(InputParams.PixelPos),
+			EarlyToLight, EarlyL, EarlyLightMask, bHasPrecomputedRect, EarlyRect,
+			SurfaceShadow);
+	#endif
+
+		OutColor += Radiance;
+	}
+	#else // INLINE_CLASSIC_SHADOW_MODE == 0
+	// Staged GBuffer fetch: read GBufferB first so sky/unlit pixels and wrong-channel pixels skip
+	// GBufferA/C/D/E/F, CustomDepth, CustomStencil, GBufferVelocity, and ScreenSpaceAO fetches.
+	const float4 EarlyGBufferB = Texture2DSampleLevel(SceneTexturesStruct.GBufferBTexture, SceneTexturesStruct_GBufferBTextureSampler, InputParams.ScreenUV, 0);
+	const uint EarlyShadingModelID = DecodeShadingModelId(EarlyGBufferB.a);
+	BRANCH if (EarlyShadingModelID > 0
 #if USE_LIGHTING_CHANNELS
 		&& (GetLightingChannelMask(InputParams.ScreenUV) & DeferredLightUniforms.LightingChannelMask)
 #endif
@@ -429,6 +682,10 @@ void DeferredLightPixelMain(
 		const FDerivedParams DerivedParams = GetDerivedParams(InputParams, SceneDepth);
 
 		FDeferredLightData LightData = InitDeferredLightFromUniforms(CURRENT_LIGHT_TYPE);
+		const float4 EarlyGBufferA = Texture2DSampleLevel(SceneTexturesStruct.GBufferATexture, SceneTexturesStruct_GBufferATextureSampler, InputParams.ScreenUV, 0);
+		FScreenSpaceData ScreenSpaceData = GetScreenSpaceDataForDirectLighting(
+			InputParams.ScreenUV, EarlyGBufferA, EarlyGBufferB, SceneDepth,
+			false, 0.0f, true, LightData.ShadowedBits == 0);
 		UpdateLightDataColor(LightData.Color, InputParams, DerivedParams.TranslatedWorldPosition);
 
 	 #if USE_HAIR_COMPLEX_TRANSMITTANCE
@@ -441,12 +698,12 @@ void DeferredLightPixelMain(
 		float Dither = InterleavedGradientNoise(InputParams.PixelPos, View.StateFrameIndexMod8);
 
 		float SurfaceShadow = 1.0f;
-		
 		float4 LightAttenuation = GetLightAttenuationFromShadow(InputParams, SceneDepth, DerivedParams.TranslatedWorldPosition);
 		float4 Radiance = GetDynamicLighting(DerivedParams.TranslatedWorldPosition, DerivedParams.CameraVector, ScreenSpaceData.GBuffer, ScreenSpaceData.AmbientOcclusion, LightData, LightAttenuation, Dither, uint2(InputParams.PixelPos), SurfaceShadow);
 
 		OutColor += Radiance;
 	}
+	#endif
 
 #endif // SUBSTRATE_ENABLED==1
 

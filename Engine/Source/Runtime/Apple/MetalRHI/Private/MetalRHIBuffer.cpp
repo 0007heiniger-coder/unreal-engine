@@ -86,11 +86,27 @@ static EMetalBufferUsage GetMetalBufferUsage(EBufferUsageFlags InUsage)
 	return Usage;
 }
 
+static TAutoConsoleVariable<int32> CVarMetalUMASharedDynamicBuffers(
+	TEXT("r.Metal.UMASharedDynamicBuffers"),
+	1,
+	TEXT("On Apple Silicon UMA, keep Dynamic/Volatile non-UAV buffers in StorageModeShared to eliminate per-frame TransferBuffer allocations and SwitchToBlit GPU DMA copies.\n"),
+	ECVF_RenderThreadSafe);
+
 bool FMetalRHIBuffer::UsePrivateMemory() const
 {
-	if(EnumHasAnyFlags(GetUsage(), BUF_KeepCPUAccessible) && FMetalCommandQueue::IsUMASystem())
+	if (FMetalCommandQueue::IsUMASystem())
 	{
-		return false;
+		if (EnumHasAnyFlags(GetUsage(), BUF_KeepCPUAccessible))
+		{
+			return false;
+		}
+
+		if (CVarMetalUMASharedDynamicBuffers.GetValueOnAnyThread() != 0 &&
+			EnumHasAnyFlags(GetUsage(), BUF_Dynamic | BUF_Volatile) &&
+			!EnumHasAnyFlags(GetUsage(), BUF_Static | BUF_UnorderedAccess | BUF_AccelerationStructure))
+		{
+			return false;
+		}
 	}
 	
 	return Device.SupportsFeature(EMetalFeaturesEfficientBufferBlits);
@@ -208,8 +224,90 @@ FMetalRHIBuffer::~FMetalRHIBuffer()
     ReleaseOwnership();
 }
 
+void FMetalRHIBuffer::ReleaseDynamicRing()
+{
+	for (uint32 i = 0; i < DynamicRingCount; ++i)
+	{
+		if (DynamicRingBuffers[i])
+		{
+			if (DynamicRingBuffers[i] != CurrentBuffer)
+			{
+				if (DynamicRingBuffers[i]->GetFreePolicy() != FMetalBuffer::FreePolicy::TransientHeap)
+				{
+					MetalBufferStats::UpdateBufferStats(GetDesc(), DynamicRingBuffers[i]->GetLength(), false);
+				}
+				METAL_INC_DWORD_STAT_BY(MemFreed, DynamicRingBuffers[i]->GetLength(), GetUsage());
+				FMetalDynamicRHI::Get().DeferredDelete(DynamicRingBuffers[i]);
+			}
+			DynamicRingBuffers[i].Reset();
+			DynamicRingLastUsedFrame[i] = 0;
+		}
+	}
+	DynamicRingCount = 0;
+	DynamicRingCursor = 0;
+	++DynamicRingGeneration;
+}
+
 void FMetalRHIBuffer::SwitchBuffer(FRHICommandListBase& RHICmdList)
 {
+	if (CanUseDynamicRing())
+	{
+		const uint32 CurrentFrame = Device.GetFrameNumberRHIThread();
+		if (DynamicRingCount == 0 && CurrentBuffer)
+		{
+			DynamicRingBuffers[0] = CurrentBuffer;
+			DynamicRingLastUsedFrame[0] = CurrentFrame;
+			DynamicRingCount = 1;
+			DynamicRingCursor = 0;
+		}
+
+		const uint32 NextSlot = (DynamicRingCursor + 1u) % DynamicRingCapacity;
+		if (NextSlot < DynamicRingCount
+			&& DynamicRingBuffers[NextSlot]
+			&& (CurrentFrame - DynamicRingLastUsedFrame[NextSlot]) >= DynamicRingCapacity)
+		{
+			// GPU has already finished reading NextSlot (>= DynamicRingCapacity frames ago); reuse in-place.
+			CurrentBuffer = DynamicRingBuffers[NextSlot];
+			DynamicRingCursor = NextSlot;
+			DynamicRingLastUsedFrame[NextSlot] = CurrentFrame;
+			UpdateLinkedViews(&FMetalRHICommandContext::Get(RHICmdList));
+			return;
+		}
+
+		if (DynamicRingCount < DynamicRingCapacity)
+		{
+			// Preserve the current slot in the ring without deferred-deleting it while warming up slots 0..3.
+			CurrentBuffer.Reset();
+			AllocateBuffer();
+			const uint32 NewSlot = DynamicRingCount++;
+			DynamicRingBuffers[NewSlot] = CurrentBuffer;
+			DynamicRingLastUsedFrame[NewSlot] = CurrentFrame;
+			DynamicRingCursor = NewSlot;
+			UpdateLinkedViews(&FMetalRHICommandContext::Get(RHICmdList));
+			return;
+		}
+
+		// Ring is full and NextSlot was used within the last DynamicRingCapacity frames (e.g. multiple locks in one frame).
+		// Evict NextSlot safely and allocate a fresh backing buffer into it.
+		if (DynamicRingBuffers[NextSlot] && DynamicRingBuffers[NextSlot] != CurrentBuffer)
+		{
+			if (DynamicRingBuffers[NextSlot]->GetFreePolicy() != FMetalBuffer::FreePolicy::TransientHeap)
+			{
+				MetalBufferStats::UpdateBufferStats(GetDesc(), DynamicRingBuffers[NextSlot]->GetLength(), false);
+			}
+			METAL_INC_DWORD_STAT_BY(MemFreed, DynamicRingBuffers[NextSlot]->GetLength(), GetUsage());
+			FMetalDynamicRHI::Get().DeferredDelete(DynamicRingBuffers[NextSlot]);
+		}
+		CurrentBuffer.Reset();
+		AllocateBuffer();
+		DynamicRingBuffers[NextSlot] = CurrentBuffer;
+		DynamicRingLastUsedFrame[NextSlot] = CurrentFrame;
+		DynamicRingCursor = NextSlot;
+		++DynamicRingGeneration;
+		UpdateLinkedViews(&FMetalRHICommandContext::Get(RHICmdList));
+		return;
+	}
+
 	AllocateBuffer();
 	UpdateLinkedViews(&FMetalRHICommandContext::Get(RHICmdList));
 }
@@ -578,6 +676,15 @@ void FMetalRHIBuffer::TakeOwnership(FMetalRHIBuffer& Other)
     Size = Other.Size;
     Mode = Other.Mode;
 	bIsFirstLock = Other.bIsFirstLock;
+	for (uint32 i = 0; i < DynamicRingCapacity; ++i)
+	{
+		DynamicRingBuffers[i] = MoveTemp(Other.DynamicRingBuffers[i]);
+		DynamicRingLastUsedFrame[i] = Other.DynamicRingLastUsedFrame[i];
+		Other.DynamicRingLastUsedFrame[i] = 0;
+	}
+	DynamicRingCount = Other.DynamicRingCount;
+	DynamicRingCursor = Other.DynamicRingCursor;
+	++DynamicRingGeneration;
     
 	Other.CurrentBuffer.Reset();
     Other.TransferBuffer = nullptr;
@@ -586,6 +693,9 @@ void FMetalRHIBuffer::TakeOwnership(FMetalRHIBuffer& Other)
     Other.LockSize = 0;
     Other.Size = 0;
 	Other.bIsFirstLock = true;
+	Other.DynamicRingCount = 0;
+	Other.DynamicRingCursor = 0;
+	++Other.DynamicRingGeneration;
 }
 
 void FMetalRHIBuffer::ReleaseOwnership()
@@ -596,6 +706,7 @@ void FMetalRHIBuffer::ReleaseOwnership()
 		FMetalDynamicRHI::Get().DeferredDelete(TransferBuffer);
     }
     
+	ReleaseDynamicRing();
 	ReleaseBuffer();
 
 #if METAL_RHI_RAYTRACING
@@ -740,8 +851,6 @@ static FLockTracker GBufferLockTracker;
 
 void* FMetalDynamicRHI::RHILockBuffer(class FRHICommandListBase& RHICmdList, FRHIBuffer* BufferRHI, uint32 Offset, uint32 SizeRHI, EResourceLockMode LockMode)
 {
-	MTL_SCOPED_AUTORELEASE_POOL;
-
 	FMetalRHIBuffer* Buffer = ResourceCast(BufferRHI);
 
 	if (RHICmdList.IsTopOfPipe())
@@ -749,6 +858,7 @@ void* FMetalDynamicRHI::RHILockBuffer(class FRHICommandListBase& RHICmdList, FRH
 		void* Result = nullptr;
 		if (LockMode != RLM_WriteOnly)
 		{
+			MTL_SCOPED_AUTORELEASE_POOL;
 			Result = Buffer->Lock(RHICmdList, LockMode, Offset, SizeRHI);
 
 			GBufferLockTracker.Lock(Buffer, nullptr, Offset, SizeRHI, LockMode);
@@ -759,6 +869,7 @@ void* FMetalDynamicRHI::RHILockBuffer(class FRHICommandListBase& RHICmdList, FRH
 			
 			if (Buffer->RequiresTransferBuffer())
 			{
+				MTL_SCOPED_AUTORELEASE_POOL;
 				FMetalBufferPtr TempBuffer = Device->GetResourceHeap().CreateBuffer(SizeRHI, BufferBackedLinearTextureOffsetAlignment, BUF_Dynamic, MTL::ResourceCPUCacheModeDefaultCache | MTL::ResourceStorageModeShared, true);
 
 				Result = TempBuffer->Contents();
@@ -776,12 +887,12 @@ void* FMetalDynamicRHI::RHILockBuffer(class FRHICommandListBase& RHICmdList, FRH
 		return Result;
 	}
 	
+	MTL_SCOPED_AUTORELEASE_POOL;
 	return Buffer->Lock(RHICmdList, LockMode, Offset, SizeRHI);
 }
 
 void FMetalDynamicRHI::RHIUnlockBuffer(class FRHICommandListBase& RHICmdList, FRHIBuffer* BufferRHI)
 {
-	MTL_SCOPED_AUTORELEASE_POOL;
 	QUICK_SCOPE_CYCLE_COUNTER(STAT_FDynamicRHI_UnlockBuffer_RenderThread);
 
 	FMetalRHIBuffer* Buffer = ResourceCast(BufferRHI);
@@ -792,12 +903,14 @@ void FMetalDynamicRHI::RHIUnlockBuffer(class FRHICommandListBase& RHICmdList, FR
 
 		if (Params.LockMode != RLM_WriteOnly)
 		{
+			MTL_SCOPED_AUTORELEASE_POOL;
 			Buffer->Unlock(RHICmdList);
 		}
 		else
 		{
 			if (Buffer->RequiresTransferBuffer())
 			{
+				MTL_SCOPED_AUTORELEASE_POOL;
 				FMetalRHILockBuffer* LockBuffer = reinterpret_cast<FMetalRHILockBuffer*>(Params.Buffer);
 
 				const uint32 UploadSize = AdjustLockSize(Params.BufferSize, Params.Offset);
@@ -827,6 +940,7 @@ void FMetalDynamicRHI::RHIUnlockBuffer(class FRHICommandListBase& RHICmdList, FR
 	}
 	else
 	{
+		MTL_SCOPED_AUTORELEASE_POOL;
 		Buffer->Unlock(RHICmdList);
 	}
 }

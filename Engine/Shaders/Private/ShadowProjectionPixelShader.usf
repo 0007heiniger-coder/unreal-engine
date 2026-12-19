@@ -139,7 +139,9 @@ void Main(
 #else
 	ShadowPosition = mul(ScreenPosition, ScreenToShadowMatrix);
 #endif
+#if USE_PCSS || FORWARD_SHADING || SHADING_PATH_MOBILE
 	float3 TranslateWorldPosition = mul(ScreenPosition, ResolvedView.ScreenToTranslatedWorld).xyz;
+#endif
 
 	float ShadowZ = 1 - ShadowPosition.z;
 	ShadowPosition.xyz /= ShadowPosition.w;
@@ -223,11 +225,18 @@ void Main(
 		#if SHADING_PATH_DEFERRED && !FORWARD_SHADING && !SUBPIXEL_SHADOW
 			// Attenuate soft transition based on the angle with the light and the shading normal (acts as a receiver bias)
 			const bool bIsDirectional = LightPositionOrDirection.w == 0;
-			const float3 LightDirection = bIsDirectional ? -LightPositionOrDirection.xyz : normalize(LightPositionOrDirection.xyz - TranslateWorldPosition);
+			float3 LightDirection = -LightPositionOrDirection.xyz;
+			if (!bIsDirectional)
+			{
+				const float3 LocalTranslatedWorldPos = mul(ScreenPosition, ResolvedView.ScreenToTranslatedWorld).xyz;
+				LightDirection = normalize(LightPositionOrDirection.xyz - LocalTranslatedWorldPos);
+			}
 
 		#if SUBSTRATE_GBUFFER_FORMAT==1
 			const FSubstrateTopLayerData TopLayerData = SubstrateUnpackTopLayerData(Substrate.TopLayerTexture.Load(uint3(SVPos.xy, 0)));
 			const float3 WorldNormal = TopLayerData.WorldNormal;
+		#elif !defined(GBUFFER_LAYOUT) || GBUFFER_LAYOUT == 0
+			const float3 WorldNormal = normalize(DecodeNormal(Texture2DSampleLevel(SceneTexturesStruct.GBufferATexture, SceneTexturesStruct_GBufferATextureSampler, ScreenUV, 0).xyz));
 		#else
 			FGBufferData GBufferData = GetGBufferData(ScreenUV);
 			const float3 WorldNormal = GBufferData.WorldNormal;
@@ -283,6 +292,14 @@ void Main(
 			bHasSubsurface				= SubstrateHeader.HasSubsurface() || bIsEyeOrHair;
 			bHasSubsurfaceTransmission	= SubstrateHeader.HasSubsurface() && !bIsToon;
 		}
+	#elif !defined(GBUFFER_LAYOUT) || GBUFFER_LAYOUT == 0
+		const uint GBufferShadingModelID = DecodeShadingModelId(Texture2DSampleLevel(SceneTexturesStruct.GBufferBTexture, SceneTexturesStruct_GBufferBTextureSampler, ScreenUV, 0).a);
+		{
+			bHasSubsurface = IsSubsurfaceModel(GBufferShadingModelID);
+			bHasSubsurfaceTransmission = GBufferShadingModelID == SHADINGMODELID_SUBSURFACE_PROFILE;
+			bIsEyeOrHair = GBufferShadingModelID == SHADINGMODELID_HAIR || GBufferShadingModelID == SHADINGMODELID_EYE;
+			bIsToon = GBufferShadingModelID == SHADINGMODELID_SUBSTRATE_TOON;
+		}
 	#else // SUBSTRATE_GBUFFER_FORMAT==0
 		FGBufferData GBufferData = GetGBufferData(ScreenUV);
 		{
@@ -296,6 +313,9 @@ void Main(
 		BRANCH
 		if (bIsSubsurfaceCompatible && bHasSubsurface)
 		{
+			#if SUBSTRATE_GBUFFER_FORMAT == 0 && (!defined(GBUFFER_LAYOUT) || GBUFFER_LAYOUT == 0)
+			const float4 SubsurfaceCustomData = Texture2DSampleLevel(SceneTexturesStruct.GBufferDTexture, SceneTexturesStruct_GBufferDTextureSampler, ScreenUV, 0);
+			#endif
 			#if SUBSTRATE_ENABLED
 			#if SUBSTRATE_GBUFFER_FORMAT==1
 			const FSubstrateSubsurfaceHeader SSSHeader = SubstrateLoadSubsurfaceHeader(Substrate.MaterialTextureArray, Substrate.FirstSliceStoringSubstrateSSSData, SVPos.xy);
@@ -319,6 +339,25 @@ void Main(
 					// Disble accurate SSS transmission if SSS type is no using Diffusion or Diffusion Profile
 					bHasSubsurfaceTransmission = bHasSubsurfaceTransmission && (SSSType >= SSS_TYPE_DIFFUSION);
 					Density = SubsurfaceDensityFromOpacity(SubstrateSubSurfaceHeaderGetOpacity(SSSHeader));
+				}
+			#elif !defined(GBUFFER_LAYOUT) || GBUFFER_LAYOUT == 0
+				#if SUBSTRATE_ENABLED
+				if (bIsToon)
+				{
+					bApplyPCFOverBlurCorrection = false;
+
+					float ToonProfileId = 0.0f;
+					float2 PatternUVs = ScreenUV;
+					UnpackToonCustomData(PackRGBA8(SubsurfaceCustomData), PatternUVs, ToonProfileId);
+
+					// Density is extinction as 1/cm (not 1/m) to match with the transmittance shadow evaluation from ManualPCF below.
+					FToonProfileShadowSettings ToonProfileShadowSettings = GetToonProfileShadowSettings(ToonProfileId);
+					Density = ToonProfileShadowSettings.ShadowExtinctionCoefficientInInvCentimeter;
+				}
+				else
+				#endif
+				{
+					Density = SubsurfaceDensityFromOpacity(SubsurfaceCustomData.a);
 				}
 			#else // SUBSTRATE_GBUFFER_FORMAT==0
 				#if SUBSTRATE_ENABLED
@@ -362,6 +401,9 @@ void Main(
 				const FSubstrateTopLayerData TopLayerData = SubstrateUnpackTopLayerData(Substrate.TopLayerTexture.Load(uint3(SVPos.xy, 0)));
 				const float3 WorldNormal = TopLayerData.WorldNormal;
 				FTransmissionProfileParams TransmissionParams = GetSubstrateSubsurfaceTransmissionProfileParams(SSSType, SSSHeader);
+			#elif !defined(GBUFFER_LAYOUT) || GBUFFER_LAYOUT == 0
+				const float3 WorldNormal = normalize(DecodeNormal(Texture2DSampleLevel(SceneTexturesStruct.GBufferATexture, SceneTexturesStruct_GBufferATextureSampler, ScreenUV, 0).xyz));
+				FTransmissionProfileParams TransmissionParams = GetTransmissionProfileParams(ExtractSubsurfaceProfileInt(SubsurfaceCustomData.r));
 			#else // SUBSTRATE_GBUFFER_FORMAT==1
 				float3 WorldNormal = GBufferData.WorldNormal;
 				FTransmissionProfileParams TransmissionParams = GetTransmissionProfileParams(ExtractSubsurfaceProfileInt(GBufferData));
@@ -492,10 +534,13 @@ void MainOnePassPointLightPS(
 #else // SUBSTRATE_GBUFFER_FORMAT==1
 	#if SHADING_PATH_MOBILE
 		FGBufferData GBufferData = MobileFetchAndDecodeGBuffer(ScreenUV, SVPos);
+		const float3 WorldNormal = GBufferData.WorldNormal;
+	#elif !defined(GBUFFER_LAYOUT) || GBUFFER_LAYOUT == 0
+		const float3 WorldNormal = normalize(DecodeNormal(Texture2DSampleLevel(SceneTexturesStruct.GBufferATexture, SceneTexturesStruct_GBufferATextureSampler, ScreenUV, 0).xyz));
 	#else
 		FGBufferData GBufferData = GetGBufferData(ScreenUV);
-	#endif
 		const float3 WorldNormal = GBufferData.WorldNormal;
+	#endif
 #endif // SUBSTRATE_GBUFFER_FORMAT==1
 
 		const float3 LightDirection = normalize(WorldSampleToLightVec);
@@ -540,6 +585,16 @@ void MainOnePassPointLightPS(
 	const float3 WorldNormal = TopLayerData.WorldNormal;
 	FTransmissionProfileParams TransmissionParams = GetSubstrateSubsurfaceTransmissionProfileParams(SSSType, SSSHeader);
 
+#elif !defined(GBUFFER_LAYOUT) || GBUFFER_LAYOUT == 0
+	const uint PointShadingModelID = DecodeShadingModelId(Texture2DSampleLevel(SceneTexturesStruct.GBufferBTexture, SceneTexturesStruct_GBufferBTextureSampler, ScreenUV, 0).a);
+	const bool IsSubsurfaceProfile = PointShadingModelID == SHADINGMODELID_SUBSURFACE_PROFILE;
+	if (IsSubsurfaceProfile)
+	{
+		const float3 WorldNormal = normalize(DecodeNormal(Texture2DSampleLevel(SceneTexturesStruct.GBufferATexture, SceneTexturesStruct_GBufferATextureSampler, ScreenUV, 0).xyz));
+		const float4 PointCustomData = Texture2DSampleLevel(SceneTexturesStruct.GBufferDTexture, SceneTexturesStruct_GBufferDTextureSampler, ScreenUV, 0);
+		FTransmissionProfileParams TransmissionParams = GetTransmissionProfileParams(ExtractSubsurfaceProfileInt(PointCustomData.r));
+		EncodedOpticalDepth = CalculateEncodedOpticalDepth(WorldNormal, TransmissionParams, WorldSampleToLightVec, PointLightProjParameters, LightPositionAndInvRadius.w, 0);
+	}
 #else // SUBSTRATE_GBUFFER_FORMAT==1
 
 	// TODO: Use existing GBuffer data, instead of overwriting?
@@ -549,13 +604,12 @@ void MainOnePassPointLightPS(
 	float3 WorldNormal = GBufferData.WorldNormal;
 	FTransmissionProfileParams TransmissionParams = GetTransmissionProfileParams(ExtractSubsurfaceProfileInt(GBufferData));
 
-#endif // SUBSTRATE_GBUFFER_FORMAT==1
-
 	//if bSubsurface get SSS shadow,else opaque shadow.
 	if (IsSubsurfaceProfile)
 	{
 		EncodedOpticalDepth = CalculateEncodedOpticalDepth(WorldNormal, TransmissionParams, WorldSampleToLightVec, PointLightProjParameters, LightPositionAndInvRadius.w, 0);
 	}
+#endif // SUBSTRATE_GBUFFER_FORMAT==1
 
 	// Transmittance for Subsurface shading model and Toon is not implemented today.
 

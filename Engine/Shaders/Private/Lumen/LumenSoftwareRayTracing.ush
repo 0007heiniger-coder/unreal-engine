@@ -150,37 +150,40 @@ void RayTraceSingleMeshSDF(
 	float3 WorldRayEnd = WorldRayStart + WorldRayDirection * MaxTraceDistance;
 	float3 VolumeRayStart = mul(float4(WorldRayStart, 1), WorldToVolume).xyz;
 	float3 VolumeRayEnd = mul(float4(WorldRayEnd, 1), WorldToVolume).xyz;
-	float3 VolumeRayDirection = VolumeRayEnd - VolumeRayStart;
-
-	float VolumeMaxTraceDistance = length(VolumeRayDirection);
-	float VolumeMinTraceDistance = VolumeMaxTraceDistance * (MinTraceDistance / MaxTraceDistance);
-	VolumeRayDirection /= VolumeMaxTraceDistance;
 
 	float2 VolumeSpaceIntersectionTimes = LineBoxIntersect(VolumeRayStart, VolumeRayEnd, -DFObjectData.VolumePositionExtent, DFObjectData.VolumePositionExtent);
-
-	VolumeSpaceIntersectionTimes *= VolumeMaxTraceDistance;
-	VolumeSpaceIntersectionTimes.x = max(VolumeSpaceIntersectionTimes.x, VolumeMinTraceDistance);
+	const float VolumeMinTraceFrac = MinTraceDistance / MaxTraceDistance;
+	VolumeSpaceIntersectionTimes.x = max(VolumeSpaceIntersectionTimes.x, VolumeMinTraceFrac);
 
 	BRANCH
 	if (VolumeSpaceIntersectionTimes.x < VolumeSpaceIntersectionTimes.y)
 	{
-		uint MaxMipIndex = LoadDFAssetData(DFObjectData.AssetIndex, 0).NumMips - 1;
-		// Start tracing at the highest resolution mip
-		uint ReversedMipIndex = MaxMipIndex;
-		FDFAssetData DFAssetMipData = LoadDFAssetData(DFObjectData.AssetIndex, ReversedMipIndex);
+		float3 VolumeRayDirection = VolumeRayEnd - VolumeRayStart;
+		const float VolumeMaxTraceDistance = length(VolumeRayDirection);
+		VolumeSpaceIntersectionTimes *= VolumeMaxTraceDistance;
+		VolumeRayDirection *= rcp(max(VolumeMaxTraceDistance, 1e-6f));
 
-		#if !SDF_TRACING_TRAVERSE_MIPS
-			ReversedMipIndex = MaxMipIndex;
-			DFAssetMipData = LoadDFAssetData(DFObjectData.AssetIndex, ReversedMipIndex);
+		#if SDF_TRACING_TRAVERSE_MIPS
+			uint MaxMipIndex = LoadDFAssetData(DFObjectData.AssetIndex, 0).NumMips - 1;
+			uint ReversedMipIndex = MaxMipIndex;
+			FDFAssetData DFAssetMipData = LoadDFAssetData(DFObjectData.AssetIndex, ReversedMipIndex);
+		#else
+			uint MaxMipIndex = 0;
+			uint ReversedMipIndex = 0;
+			FDFAssetData DFAssetMipData = LoadDFAssetDataHighestResolution(DFObjectData.AssetIndex);
 		#endif
 
 		float Coverage = DFObjectData.bMostlyTwoSided && bDitheredTransparency ? 0.0f : 1.0f;
 		float ExpandSurfaceScale = lerp(MeshSDFNotCoveredExpandSurfaceScale, 1.0f, Coverage);
+		const float ExpandSurfaceDistance = DFObjectData.VolumeSurfaceBias;
+		const float ExpandSurfaceDistanceScaled = ExpandSurfaceDistance * ExpandSurfaceScale;
+		const float InvExpandSurfaceFalloff = 0.5f / max(ExpandSurfaceDistance, 1e-6f);
 
 		float SampleRayTime = VolumeSpaceIntersectionTimes.x;
 
 		uint MaxSteps = 64;
 		float MinStepSize = 1.0f / (16.0f * MaxSteps);
+		const float LocalMinStepSize = MinStepSize * lerp(MeshSDFNotCoveredMinStepScale, 1.0f, Coverage);
 		uint StepIndex = 0;
 		bool bHit = false;
 		float MaxDistance = InitialMaxDistance;
@@ -196,11 +199,7 @@ void RayTraceSingleMeshSDF(
 
 			// Expand the surface to find thin features, but only away from the start of the trace where it won't introduce incorrect self-occlusion
 			// This still causes incorrect self-occlusion at grazing angles
-			float ExpandSurfaceDistance = DFObjectData.VolumeSurfaceBias;
-			const float ExpandSurfaceFalloff = 2.0f * ExpandSurfaceDistance;
-			const float ExpandSurfaceAmount = ExpandSurfaceDistance * saturate(ExpandSurfaceTime / ExpandSurfaceFalloff) * ExpandSurfaceScale;
-
-			float StepNoise = InterleavedGradientNoise(DitherScreenCoord.xy, View.StateFrameIndexMod8 * MaxSteps + StepIndex);
+			const float ExpandSurfaceAmount = ExpandSurfaceDistanceScaled * saturate(ExpandSurfaceTime * InvExpandSurfaceFalloff);
 
 #if SDF_TRACING_TRAVERSE_MIPS
 
@@ -221,18 +220,24 @@ void RayTraceSingleMeshSDF(
 			}
 			else 
 #endif
-			if (DistanceField < ExpandSurfaceAmount 
-				&& ReversedMipIndex == MaxMipIndex
-				&& (!bDitheredTransparency || StepNoise * (1 - Coverage) <= MeshSDFDitheredTransparencyStepThreshold))
+			if (DistanceField < ExpandSurfaceAmount && ReversedMipIndex == MaxMipIndex)
 			{
-				// One more step to the surface
-				// Pull back by ExpandSurfaceAmount to improve the gradient computed off of the hit point
-				SampleRayTime = clamp(SampleRayTime + DistanceField - ExpandSurfaceAmount, VolumeSpaceIntersectionTimes.x, VolumeSpaceIntersectionTimes.y);
-				bHit = true;
-				break;
+				bool bAcceptHit = true;
+				if (bDitheredTransparency && Coverage < 1.0f)
+				{
+					const float StepNoise = InterleavedGradientNoise(DitherScreenCoord.xy, View.StateFrameIndexMod8 * MaxSteps + StepIndex);
+					bAcceptHit = (StepNoise * (1.0f - Coverage) <= MeshSDFDitheredTransparencyStepThreshold);
+				}
+				if (bAcceptHit)
+				{
+					// One more step to the surface
+					// Pull back by ExpandSurfaceAmount to improve the gradient computed off of the hit point
+					SampleRayTime = clamp(SampleRayTime + DistanceField - ExpandSurfaceAmount, VolumeSpaceIntersectionTimes.x, VolumeSpaceIntersectionTimes.y);
+					bHit = true;
+					break;
+				}
 			}
 
-			float LocalMinStepSize = MinStepSize * lerp(MeshSDFNotCoveredMinStepScale, 1.0f, Coverage);
 			float StepDistance = max(DistanceField, LocalMinStepSize);
 			SampleRayTime += StepDistance;		
 
@@ -637,6 +642,15 @@ uint GlobalDistanceFieldPageObjectGridBufferSize;
 
 void EvaluateGlobalDistanceFieldHit(FConeTraceInput TraceInput, FGlobalSDFTraceResult SDFTraceResult, inout FConeTraceResult ConeTraceResult)
 {
+	if (TraceInput.bZeroRadianceIfRayStartsInsideGeometry && SDFTraceResult.HitTime <= TraceInput.MinTraceDistance)
+	{
+		ConeTraceResult.Lighting = 0.0f;
+		ConeTraceResult.Transparency = 0.0f;
+		ConeTraceResult.OpaqueHitDistance = SDFTraceResult.HitTime;
+		ConeTraceResult.GeometryWorldNormal = -TraceInput.ConeDirection;
+		return;
+	}
+
 	const float3 SampleWorldPosition = TraceInput.ConeOrigin + TraceInput.ConeDirection * SDFTraceResult.HitTime;
 	const float3 SampleTranslatedWorldPosition = TraceInput.ConeTranslatedOrigin + TraceInput.ConeDirection * SDFTraceResult.HitTime;
 	const float3 SampleWorldNormal = ComputeGlobalDistanceFieldNormal(SampleTranslatedWorldPosition, SDFTraceResult.HitClipmapIndex, -TraceInput.ConeDirection);
@@ -661,54 +675,56 @@ void EvaluateGlobalDistanceFieldHit(FConeTraceInput TraceInput, FGlobalSDFTraceR
 		RadianceFactor = 0.0f;
 	}
 
-	float3 ClipmapVolumeUV = ComputeGlobalUV(GridSampleTranslatedWorldPosition, SDFTraceResult.HitClipmapIndex);
-	FGlobalDistanceFieldPage Page = GetGlobalDistanceFieldPage(ClipmapVolumeUV, SDFTraceResult.HitClipmapIndex);
-	if (RadianceFactor > 0.0f && Page.bValid)
+	if (RadianceFactor > 0.0f)
 	{
-		float3 PageTableCoord = saturate(ClipmapVolumeUV) * GlobalDistanceFieldClipmapSizeInPages;
-		uint3 CellCoordInPage = frac(frac(PageTableCoord)) * DISTANCE_FIELD_OBJECT_GRID_PAGE_RESOLUTION;
-		uint CellOffsetInPage = ZOrder3DEncode(CellCoordInPage, log2(DISTANCE_FIELD_OBJECT_GRID_PAGE_RESOLUTION));
-		uint PageObjectGridBufferIndex = DISTANCE_FIELD_OBJECT_GRID_PAGE_STRIDE * Page.PageIndex + CellOffsetInPage;
-
-		if (PageObjectGridBufferIndex < GlobalDistanceFieldPageObjectGridBufferSize)
+		float3 ClipmapVolumeUV = ComputeGlobalUV(GridSampleTranslatedWorldPosition, SDFTraceResult.HitClipmapIndex);
+		FGlobalDistanceFieldPage Page = GetGlobalDistanceFieldPage(ClipmapVolumeUV, SDFTraceResult.HitClipmapIndex);
+		if (Page.bValid)
 		{
-			uint4 DistanceFieldObjectGridCell = GlobalDistanceFieldPageObjectGridBuffer[PageObjectGridBufferIndex];
+			float3 PageTableCoord = saturate(ClipmapVolumeUV) * GlobalDistanceFieldClipmapSizeInPages;
+			uint3 CellCoordInPage = frac(PageTableCoord) * DISTANCE_FIELD_OBJECT_GRID_PAGE_RESOLUTION;
+			uint CellOffsetInPage = ZOrder3DEncode(CellCoordInPage, log2(DISTANCE_FIELD_OBJECT_GRID_PAGE_RESOLUTION));
+			uint PageObjectGridBufferIndex = DISTANCE_FIELD_OBJECT_GRID_PAGE_STRIDE * Page.PageIndex + CellOffsetInPage;
 
-			FCardSampleAccumulator CardSampleAccumulator;
-			InitCardSampleAccumulator(CardSampleAccumulator);
-
-			for (uint ObjectIndexInList = 0; ObjectIndexInList < DISTANCE_FIELD_OBJECT_GRID_CELL_SIZE; ++ObjectIndexInList)
+			if (PageObjectGridBufferIndex < GlobalDistanceFieldPageObjectGridBufferSize)
 			{
-				FObjectGridCellIndex GridCellIndex = UnpackObjectGridCellIndex(DistanceFieldObjectGridCell[ObjectIndexInList]);
-				if (GridCellIndex.bValid)
+				uint4 DistanceFieldObjectGridCell = GlobalDistanceFieldPageObjectGridBuffer[PageObjectGridBufferIndex];
+
+				FCardSampleAccumulator CardSampleAccumulator;
+				InitCardSampleAccumulator(CardSampleAccumulator);
+
+				const float SurfaceCacheBias = DISTANCE_FIELD_OBJECT_GRID_CARD_INTERPOLATION_RANGE_IN_VOXELS * ClipmapVoxelExtent;
+				const float SampleRadius = TraceInput.ConeStartRadius + TraceInput.TanConeAngle * SDFTraceResult.HitTime;
+
+				for (uint ObjectIndexInList = 0; ObjectIndexInList < DISTANCE_FIELD_OBJECT_GRID_CELL_SIZE; ++ObjectIndexInList)
 				{
-					uint MeshCardsIndex = GetMeshCardsIndexFromSceneInstanceIndex(GridCellIndex.GPUSceneInstanceIndex);
-					if (MeshCardsIndex < LumenCardScene.NumMeshCards)
+					FObjectGridCellIndex GridCellIndex = UnpackObjectGridCellIndex(DistanceFieldObjectGridCell[ObjectIndexInList]);
+					if (GridCellIndex.bValid)
 					{
-						float SurfaceCacheBias = DISTANCE_FIELD_OBJECT_GRID_CARD_INTERPOLATION_RANGE_IN_VOXELS * ClipmapVoxelExtent;
-						float SampleRadius = TraceInput.ConeStartRadius + TraceInput.TanConeAngle * SDFTraceResult.HitTime;
-
-						SampleLumenMeshCards(
-							MeshCardsIndex,
-							SampleWorldPosition,
-							SampleWorldNormal,
-							SampleRadius,
-							SurfaceCacheBias,
-							TraceInput.bHiResSurface,
-							CardSampleAccumulator
-						);
-
-						if (CardSampleAccumulator.SampleWeightSum >= 0.9f)
+						uint MeshCardsIndex = GetMeshCardsIndexFromSceneInstanceIndex(GridCellIndex.GPUSceneInstanceIndex);
+						if (MeshCardsIndex < LumenCardScene.NumMeshCards)
 						{
-							break;	
+							SampleLumenMeshCards(
+								MeshCardsIndex,
+								SampleWorldPosition,
+								SampleWorldNormal,
+								SampleRadius,
+								SurfaceCacheBias,
+								TraceInput.bHiResSurface,
+								CardSampleAccumulator
+							);
+
+							if (CardSampleAccumulator.SampleWeightSum >= 0.9f)
+							{
+								break;	
+							}
 						}
 					}
+					else
+					{
+						break;
+					}
 				}
-				else
-				{
-					break;
-				}
-			}
 
 			#define DEBUG_CELL_COUNTER 0
 			#if DEBUG_CELL_COUNTER
@@ -747,13 +763,14 @@ void EvaluateGlobalDistanceFieldHit(FConeTraceInput TraceInput, FGlobalSDFTraceR
 			}
 			#endif
 
-			FSurfaceCacheSample SurfaceCacheSample = EvaluateRayHitFromCardSampleAccumulator(
+				FSurfaceCacheSample SurfaceCacheSample = EvaluateRayHitFromCardSampleAccumulator(
 					TraceInput.DitherScreenCoord,
 					SampleWorldPosition,
 					SampleWorldNormal,
 					CardSampleAccumulator
 				);
-			Radiance = RadianceFactor * SurfaceCacheSample.Radiance;
+				Radiance = RadianceFactor * SurfaceCacheSample.Radiance;
+			}
 		}
 	}
 

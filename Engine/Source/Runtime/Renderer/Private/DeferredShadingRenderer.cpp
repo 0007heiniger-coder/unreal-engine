@@ -1722,6 +1722,10 @@ extern void RenderRayTracingDebug(
 extern void RayTracingDebugDisplayOnScreenMessages(FScreenMessageWriter& Writer, const FViewInfo& View, bool bViewHasFarFieldInstances);
 #endif // RHI_RAYTRACING
 
+extern bool GShadowDeferredCullingAlreadyStarted;
+extern void* PrepareUnifiedCachedShadowBlitsForAsyncOverlap(FRDGBuilder& GraphBuilder, FSceneRenderer& SceneRenderer, bool bNaniteEnabled);
+extern void* GAsyncUnifiedShadowBlitState;
+
 void FDeferredShadingSceneRenderer::Render(FRDGBuilder& GraphBuilder, const FSceneRenderUpdateInputs* SceneUpdateInputs)
 {
 	CSV_SCOPED_TIMING_STAT_EXCLUSIVE(RenderOther);
@@ -2319,12 +2323,38 @@ void FDeferredShadingSceneRenderer::Render(FRDGBuilder& GraphBuilder, const FSce
 
 	ExternalAccessQueue.Submit(GraphBuilder);
 
+	// Initialise local fog & ambient lighting volume with dummy data before volumetric cloud view initialization
+	// and custom render passes (included in AllViews), as both can bind LFV / ALV data.
+	SetDummyLocalFogVolumeForViews(GraphBuilder, AllViews);
+	SetDummyAmbientLightingVolumeForViews(GraphBuilder, AllViews);
+
+	const bool bShouldRenderVolumetricCloudBase = ShouldRenderVolumetricCloud(Scene, ViewFamily.EngineShowFlags);
 	const bool bShouldRenderSkyAtmosphere = ShouldRenderSkyAtmosphere(Scene, ViewFamily.EngineShowFlags);
 	const ESkyAtmospherePassLocation SkyAtmospherePassLocation = GetSkyAtmospherePassLocation();
-	FSkyAtmospherePendingRDGResources SkyAtmospherePendingRDGResources;
-	if (SkyAtmospherePassLocation == ESkyAtmospherePassLocation::BeforePrePass && bShouldRenderSkyAtmosphere)
+	// On platforms with async compute, kick independent VolumetricCloudShadow + SkyAtmosphereLUTs on Graphics
+	// before PrePass so they overlap with early AsyncCompute work (such as GPUSkinCache) instead of running
+	// serially after PrePass while AsyncCompute is idle.
+	const bool bRunCloudsAndSkyLutBeforePrePass = GSupportsEfficientAsyncCompute
+		&& RendererOutput != ERendererOutput::DepthPrepassOnly
+		&& !bHasRayTracedOverlay
+		&& !IsForwardShadingEnabled(ShaderPlatform)
+		&& CustomRenderPassInfos.IsEmpty();
+	const bool bRanSkyAtmosphereBeforePrePass = bShouldRenderSkyAtmosphere
+		&& (SkyAtmospherePassLocation == ESkyAtmospherePassLocation::BeforePrePass || bRunCloudsAndSkyLutBeforePrePass);
+
+	if (bRunCloudsAndSkyLutBeforePrePass)
 	{
-		// Generate the Sky/Atmosphere look up tables overlaping the pre-pass
+		// Bind dummy forward light data before PrePass (PrepareForwardLightData replaces it after PrePass)
+		// because InitVolumetricCloudsForViews populates FRenderVolumetricCloudGlobalParameters::Forward.
+		SetDummyForwardLightUniformBufferOnViews(GraphBuilder, ShaderPlatform, Views);
+		// Run before RenderSkyAtmosphereLookUpTables for cloud shadows to be valid.
+		InitVolumetricCloudsForViews(GraphBuilder, bShouldRenderVolumetricCloudBase, InstanceCullingManager);
+	}
+
+	FSkyAtmospherePendingRDGResources SkyAtmospherePendingRDGResources;
+	if (bRanSkyAtmosphereBeforePrePass)
+	{
+		// Generate the Sky/Atmosphere look up tables overlapping GPUSkinCache / pre-pass
 		// Pass DynamicShadowsTaskData pointer in case that task needs to be waited before accessing VisibleLightInfo.ShadowsToProject
 		// (i.e FilterDynamicShadows runs on a parallel task and writes ShadowsToProject concurrently)
 		RenderSkyAtmosphereLookUpTables(GraphBuilder, /* out */ SkyAtmospherePendingRDGResources, InitViewTaskDatas.DynamicShadows);
@@ -2395,13 +2425,6 @@ void FDeferredShadingSceneRenderer::Render(FRDGBuilder& GraphBuilder, const FSce
 	};
 
 	*SceneTextures.DBufferTextures = CreateDBufferTextures(GraphBuilder, SceneTextures.Config.Extent, ShaderPlatform);
-
-	// Initialise local fog volume with dummy data before volumetric cloud view initialization (further down) which can bind LFV data.
-	// Also need to do this before custom render passes (included in AllViews), as base pass rendering may bind LFV data.
-	SetDummyLocalFogVolumeForViews(GraphBuilder, AllViews);
-
-	// Same for ambient lighting volume — keep its uniform buffer bind-safe everywhere prior to InitAmbientLightingVolumesForViews.
-	SetDummyAmbientLightingVolumeForViews(GraphBuilder, AllViews);
 
 	if (CustomRenderPassInfos.Num() > 0)
 	{
@@ -2626,7 +2649,6 @@ void FDeferredShadingSceneRenderer::Render(FRDGBuilder& GraphBuilder, const FSce
 		return FroxelRenderer;
 	};
 
-	const bool bShouldRenderVolumetricCloudBase = ShouldRenderVolumetricCloud(Scene, ViewFamily.EngineShowFlags);
 	const bool bShouldRenderVolumetricCloud = bShouldRenderVolumetricCloudBase && (!ViewFamily.EngineShowFlags.VisualizeVolumetricCloudConservativeDensity && !ViewFamily.EngineShowFlags.VisualizeVolumetricCloudEmptySpaceSkipping);
 	const bool bShouldVisualizeVolumetricCloud = bShouldRenderVolumetricCloudBase && (!!ViewFamily.EngineShowFlags.VisualizeVolumetricCloudConservativeDensity || !!ViewFamily.EngineShowFlags.VisualizeVolumetricCloudEmptySpaceSkipping);
 	const bool bAsyncComputeVolumetricCloud = IsVolumetricRenderTargetEnabled() && IsVolumetricRenderTargetAsyncCompute();
@@ -2728,7 +2750,10 @@ void FDeferredShadingSceneRenderer::Render(FRDGBuilder& GraphBuilder, const FSce
 		ComputeMegaLightsLightPowerDelta(GraphBuilder);
 
 		// Run before RenderSkyAtmosphereLookUpTables for cloud shadows to be valid.
-		InitVolumetricCloudsForViews(GraphBuilder, bShouldRenderVolumetricCloudBase, InstanceCullingManager);
+		if (!bRunCloudsAndSkyLutBeforePrePass)
+		{
+			InitVolumetricCloudsForViews(GraphBuilder, bShouldRenderVolumetricCloudBase, InstanceCullingManager);
+		}
 
 		BeginAsyncDistanceFieldShadowProjections(GraphBuilder, SceneTextures, InitViewTaskDatas.DynamicShadows);
 
@@ -2750,14 +2775,14 @@ void FDeferredShadingSceneRenderer::Render(FRDGBuilder& GraphBuilder, const FSce
 		// Generate sky LUTs
 		// TODO: Valid shadow maps (for volumetric light shafts) have not yet been generated at this point in the frame. Need to resolve dependency ordering!
 		// This also must happen before the BasePass for Sky material to be able to sample valid LUTs.
-		if (SkyAtmospherePassLocation == ESkyAtmospherePassLocation::BeforeBasePass && bShouldRenderSkyAtmosphere)
+		if (!bRanSkyAtmosphereBeforePrePass && SkyAtmospherePassLocation == ESkyAtmospherePassLocation::BeforeBasePass && bShouldRenderSkyAtmosphere)
 		{
 			// Generate the Sky/Atmosphere look up tables
 			RenderSkyAtmosphereLookUpTables(GraphBuilder, /* out */ SkyAtmospherePendingRDGResources);
 
 			SkyAtmospherePendingRDGResources.CommitToSceneAndViewUniformBuffers(GraphBuilder, /* out */ ExternalAccessQueue);
 		}
-		else if (SkyAtmospherePassLocation == ESkyAtmospherePassLocation::BeforePrePass && bShouldRenderSkyAtmosphere)
+		else if (bRanSkyAtmosphereBeforePrePass && bShouldRenderSkyAtmosphere)
 		{
 			SkyAtmospherePendingRDGResources.CommitToSceneAndViewUniformBuffers(GraphBuilder, /* out */ ExternalAccessQueue);
 		}
@@ -2941,6 +2966,12 @@ void FDeferredShadingSceneRenderer::Render(FRDGBuilder& GraphBuilder, const FSce
 #endif
 			{
 				LLM_SCOPE_BYTAG(Lumen);
+				// Upload shadow-view dynamic primitive data to GPUScene before AsyncCompute LumenSceneLighting (Radiosity)
+				// begins reading GPUScene, avoiding a post-BasePass Graphics stall waiting on Radiosity.
+				if (InitViewTaskDatas.DynamicShadows && Lumen::UseAsyncCompute(ViewFamily))
+				{
+					FinishDynamicShadowMeshPassSetup(GraphBuilder, InitViewTaskDatas.DynamicShadows);
+				}
 				BeginGatheringLumenSurfaceCacheFeedback(GraphBuilder, Views[0], LumenFrameTemporaries);
 				RenderLumenSceneLighting(GraphBuilder, LumenFrameTemporaries, InitViewTaskDatas.LumenDirectLighting);
 			}
@@ -3095,12 +3126,39 @@ void FDeferredShadingSceneRenderer::Render(FRDGBuilder& GraphBuilder, const FSce
 
 		FAsyncLumenIndirectLightingOutputs AsyncLumenIndirectLightingOutputs;
 		const bool bAsyncMegaLightsGenerateSamples = MegaLights::GenerateSamplesUseAsyncCompute(MegaLightsContext);
+		bool bStartedShadowDeferredCullingEarly = false;
+		void* AsyncUnifiedShadowBlitState = nullptr;
+		bool bGeneratedQuarterResDepthEarly = false;
 
 		if (!bHasRayTracedOverlay && RequiresStochasticLightingPass())
 		{
 			// Decals may modify GBuffers so they need to be done first. Can decals read velocities and/or custom depth? If so, they need to be rendered earlier too.
 			CompositionLighting.ProcessAfterBasePass(GraphBuilder, InstanceCullingManager, FCompositionLighting::EProcessAfterBasePassMode::OnlyBeforeLightingDecals, *SceneTextures.SubstrateSceneData);
 			AsyncLumenIndirectLightingOutputs.bHasDrawnBeforeLightingDecals = true;
+
+			// Execute shadow InstanceCulling compute, unified cached-shadow blits, and quarter-res cloud depth
+			// STRICTLY BEFORE StochasticLighting (which gates AsyncCompute Lumen via RDG fence).
+			// That guarantees zero Direct Compute/Blit encoders remain in flight when AsyncCompute Lumen forks,
+			// letting ShadowDepths Raster (Atlas0..14 + Cubemaps) overlap 100% concurrently with Lumen Indirect Lighting.
+			if (!bShadowMapsRenderedEarly
+				&& ViewFamily.EngineShowFlags.DynamicShadows
+				&& !VirtualShadowMapArray.IsEnabled()
+				&& GSupportsEfficientAsyncCompute)
+			{
+				if (InitViewTaskDatas.DynamicShadows)
+				{
+					FinishDynamicShadowMeshPassSetup(GraphBuilder, InitViewTaskDatas.DynamicShadows);
+				}
+				InstanceCullingManager.BeginDeferredCulling(GraphBuilder);
+				bStartedShadowDeferredCullingEarly = true;
+				AsyncUnifiedShadowBlitState = PrepareUnifiedCachedShadowBlitsForAsyncOverlap(GraphBuilder, *this, bNaniteEnabled);
+			}
+
+			if (bShouldRenderVolumetricCloud && bAsyncComputeVolumetricCloud)
+			{
+				GenerateQuarterResDepthMinMaxTexture(GraphBuilder, Views, SceneTextures.Depth.Resolve);
+				bGeneratedQuarterResDepthEarly = true;
+			}
 
 			RDG_EVENT_SCOPE_STAT(GraphBuilder, RenderDeferredLighting, "StochasticLighting");
 
@@ -3153,6 +3211,26 @@ void FDeferredShadingSceneRenderer::Render(FRDGBuilder& GraphBuilder, const FSce
 			RenderLumenWorldCache(GraphBuilder, SceneTextures, LumenFrameTemporaries);
 #endif // RHI_RAYTRACING
 
+			if (!bStartedShadowDeferredCullingEarly
+				&& !bShadowMapsRenderedEarly
+				&& ViewFamily.EngineShowFlags.DynamicShadows
+				&& !VirtualShadowMapArray.IsEnabled()
+				&& GSupportsEfficientAsyncCompute)
+			{
+				if (InitViewTaskDatas.DynamicShadows)
+				{
+					FinishDynamicShadowMeshPassSetup(GraphBuilder, InitViewTaskDatas.DynamicShadows);
+				}
+				InstanceCullingManager.BeginDeferredCulling(GraphBuilder);
+				bStartedShadowDeferredCullingEarly = true;
+				AsyncUnifiedShadowBlitState = PrepareUnifiedCachedShadowBlitsForAsyncOverlap(GraphBuilder, *this, bNaniteEnabled);
+			}
+
+			if (!bGeneratedQuarterResDepthEarly && bShouldRenderVolumetricCloud && bAsyncComputeVolumetricCloud)
+			{
+				GenerateQuarterResDepthMinMaxTexture(GraphBuilder, Views, SceneTextures.Depth.Resolve);
+			}
+
 			DispatchAsyncLumenIndirectLightingWork(
 				GraphBuilder,
 				SceneTextures,
@@ -3168,8 +3246,6 @@ void FDeferredShadingSceneRenderer::Render(FRDGBuilder& GraphBuilder, const FSce
 			// Volumetric Clouds have a dependency on translucent, so should run second and overlap opaque work after Lumen async is done
 			if (bShouldRenderVolumetricCloud && bAsyncComputeVolumetricCloud)
 			{
-				GenerateQuarterResDepthMinMaxTexture(GraphBuilder, Views, SceneTextures.Depth.Resolve);
-
 				bool bSkipVolumetricRenderTarget = false;
 				bool bSkipPerPixelTracing = true;
 				RenderVolumetricCloud(GraphBuilder, SceneTextures, bSkipVolumetricRenderTarget, bSkipPerPixelTracing,
@@ -3197,6 +3273,8 @@ void FDeferredShadingSceneRenderer::Render(FRDGBuilder& GraphBuilder, const FSce
 			// If we haven't already rendered shadow maps, render them now (due to forward shading or r.shadow.ShadowMapsRenderEarly)
 			if (!bShadowMapsRenderedEarly)
 			{
+				TGuardValue<bool> ShadowCullingGuard(GShadowDeferredCullingAlreadyStarted, bStartedShadowDeferredCullingEarly);
+				TGuardValue<void*> AsyncBlitStateGuard(GAsyncUnifiedShadowBlitState, AsyncUnifiedShadowBlitState);
 				RenderShadowDepthMaps(GraphBuilder, InitViewTaskDatas.DynamicShadows, InstanceCullingManager, ExternalAccessQueue);
 			}
 			CheckShadowDepthRenderCompleted();
@@ -3343,6 +3421,7 @@ void FDeferredShadingSceneRenderer::Render(FRDGBuilder& GraphBuilder, const FSce
 
 		TArray<FRDGTextureRef> DynamicBentNormalAOTextures;
 		TArray<FSubsurfaceTiles> PrebuiltSSSTiles;
+		bool bComputedVolumetricFogEarly = false;
 
 		if (bRenderDeferredLighting)
 		{
@@ -3394,6 +3473,17 @@ void FDeferredShadingSceneRenderer::Render(FRDGBuilder& GraphBuilder, const FSce
 				GatherTranslucencyVolumeMarkedVoxels(GraphBuilder, SortedLightSet);
 			}
 
+			// Launch VolumetricFog early when AsyncCompute is available and MegaLights is inactive so LightScattering + FinalIntegration
+			// overlap on the AsyncCompute pipe concurrently with Graphics RenderLights.
+			if (!IsForwardShadingEnabled(ShaderPlatform) && !bHasRayTracedOverlay && !MegaLightsContext.IsValid() && GSupportsEfficientAsyncCompute)
+			{
+				static const auto CVarVFAsync = IConsoleManager::Get().FindTConsoleVariableDataInt(TEXT("r.VolumetricFog.AsyncCompute"));
+				if (!CVarVFAsync || CVarVFAsync->GetValueOnRenderThread() != 0)
+				{
+					ComputeVolumetricFog(GraphBuilder, SceneTextures);
+					bComputedVolumetricFogEarly = true;
+				}
+			}
 			RenderLights(GraphBuilder, SceneTextures, LightingChannelsTexture, SortedLightSet);
 
 			if (MegaLightsContext.IsValid())
@@ -3629,7 +3719,7 @@ void FDeferredShadingSceneRenderer::Render(FRDGBuilder& GraphBuilder, const FSce
 		}
 
 		// Volumetric fog after Lumen GI and shadow depths
-		if (!IsForwardShadingEnabled(ShaderPlatform) && !bHasRayTracedOverlay)
+		if (!bComputedVolumetricFogEarly && !IsForwardShadingEnabled(ShaderPlatform) && !bHasRayTracedOverlay)
 		{
 			ComputeVolumetricFog(GraphBuilder, SceneTextures);
 		}

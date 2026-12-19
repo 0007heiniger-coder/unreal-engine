@@ -69,6 +69,7 @@ void WriteString(FArchive* OutputFile, const char* String)
 void FMetalBreadcrumbProfiler::ResolveBreadcrumbTrackerStream(FMetalCommandBuffer* CmdBuffer)
 {
 	FScopeLock Lock(&Mutex);
+	const EMetalQueueType QueueType = CmdBuffer->GetQueueType();
 
 	for(FMetalBreadcrumbTrackerObject& Tracker : CmdBuffer->BreadcrumbTrackerStream)
 	{
@@ -76,17 +77,17 @@ void FMetalBreadcrumbProfiler::ResolveBreadcrumbTrackerStream(FMetalCommandBuffe
 		{
 			case EMetalBreadcrumbTrackerType::Begin:
 			{
-				OnBreadcrumbBegin(Tracker.Instance);
+				OnBreadcrumbBegin(QueueType, Tracker.Instance);
 				break;
 			}
 			case EMetalBreadcrumbTrackerType::End:
 			{
-				OnBreadcrumbEnd(Tracker.Instance);
+				OnBreadcrumbEnd(QueueType, Tracker.Instance);
 				break;
 			}
 			case EMetalBreadcrumbTrackerType::Encode:
 			{
-				AddSample(Tracker.CounterSample);
+				AddSample(QueueType, Tracker.CounterSample);
 				break;
 			}
 			case EMetalBreadcrumbTrackerType::Invalid:
@@ -97,7 +98,7 @@ void FMetalBreadcrumbProfiler::ResolveBreadcrumbTrackerStream(FMetalCommandBuffe
 		}
 	}
 
-	ResolveTopForCmdBuffer(CmdBuffer);
+	ResolveTopForCmdBuffer(QueueType, CmdBuffer);
 }
 
 #endif

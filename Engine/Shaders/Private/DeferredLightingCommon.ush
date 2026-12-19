@@ -35,6 +35,59 @@
 
 #define REFERENCE_QUALITY	0
 
+#if !SUBSTRATE_ENABLED && SHADING_PATH_DEFERRED
+// Staged GBuffer fetch for direct local lighting: reuses already-fetched GBufferA, GBufferB, SceneDepth
+// (and optional GBufferD), skips unused CustomDepth/CustomStencil/GBufferVelocity, and only fetches
+// GBufferD/E/F when the pixel's ShadingModelID or SelectiveOutputMask actually requires them.
+FScreenSpaceData GetScreenSpaceDataForDirectLighting(
+	float2 UV,
+	float4 InGBufferA,
+	float4 InGBufferB,
+	float InSceneDepth,
+	bool bHasPrefetchedGBufferD,
+	float4 InPrefetchedGBufferD,
+	bool bNeedPrecomputedShadowFactors,
+	bool bNeedScreenSpaceAO)
+{
+#if defined(GBUFFER_LAYOUT) && GBUFFER_LAYOUT != 0
+	return GetScreenSpaceData(UV);
+#else
+	const uint ShadingModelID = DecodeShadingModelId(InGBufferB.a);
+	const uint SelectiveOutputMask = DecodeSelectiveOutputMask(InGBufferB.a);
+	const float4 GBufferC = Texture2DSampleLevel(SceneTexturesStruct.GBufferCTexture, SceneTexturesStruct_GBufferCTextureSampler, UV, 0);
+
+	float4 GBufferD = InPrefetchedGBufferD;
+	BRANCH
+	if (!bHasPrefetchedGBufferD && HasCustomGBufferData(ShadingModelID))
+	{
+		GBufferD = Texture2DSampleLevel(SceneTexturesStruct.GBufferDTexture, SceneTexturesStruct_GBufferDTextureSampler, UV, 0);
+	}
+
+	float4 GBufferE = 1;
+#if ALLOW_STATIC_LIGHTING
+	if (bNeedPrecomputedShadowFactors && !(SelectiveOutputMask & SKIP_PRECSHADOW_MASK))
+	{
+		GBufferE = Texture2DSampleLevel(SceneTexturesStruct.GBufferETexture, SceneTexturesStruct_GBufferETextureSampler, UV, 0);
+	}
+#endif
+
+	float4 GBufferF = 0;
+#if SUPPORTS_ANISOTROPIC_MATERIALS
+	BRANCH
+	if (HasAnisotropy(SelectiveOutputMask))
+	{
+		GBufferF = Texture2DSampleLevel(SceneTexturesStruct.GBufferFTexture, SceneTexturesStruct_GBufferFTextureSampler, UV, 0);
+	}
+#endif
+
+	FScreenSpaceData Out;
+	Out.GBuffer = DecodeGBufferData(InGBufferA, InGBufferB, GBufferC, GBufferD, GBufferE, GBufferF, 0.0f, 0.0f, 0u, InSceneDepth, true, CheckerFromSceneColorUV(UV));
+	Out.AmbientOcclusion = bNeedScreenSpaceAO ? Texture2DSampleLevel(SceneTexturesStruct.ScreenSpaceAOTexture, SceneTexturesStruct_ScreenSpaceAOTextureSampler, UV, 0).r : 1.0f;
+	return Out;
+#endif
+}
+#endif
+
 /** Returns 0 for positions closer than the fade near distance from the camera, and 1 for positions further than the fade far distance. */
 float DistanceFromCameraFade(float SceneDepth, FDeferredLightData LightData)
 {
@@ -386,6 +439,10 @@ FLightAccumulator AccumulateDynamicLighting(
 			if (LightData.bRectLight)
 			{
 				FRect Rect = GetRect( ToLight, LightData );
+				if (!IsRectVisible(Rect))
+				{
+					return LightAccumulator;
+				}
 				const FRectTexture SourceTexture = ConvertToRectTexture(LightData);
 
 				#if REFERENCE_QUALITY
@@ -446,6 +503,211 @@ float4 GetDynamicLighting(
 		SurfaceShadow);
 
 	return SplitLighting.SpecularLighting + SplitLighting.DiffuseLighting;
+}
+
+// Variant that reuses caller-precomputed ToLight, L, LightMask, and (for rect lights) FRect
+// so callers that already ran early attenuation/barn-door culling do not recompute them.
+float4 GetDynamicLightingPrecomputed(
+	float3 TranslatedWorldPosition, float3 CameraVector, FGBufferData GBuffer, half AmbientOcclusion,
+	FDeferredLightData LightData, half4 LightAttenuation, float Dither, uint2 SVPos,
+	float3 ToLight, float3 L, float LightMask, bool bHasPrecomputedRect, FRect PrecomputedRect,
+	inout float SurfaceShadow)
+{
+	FLightAccumulator LightAccumulator = (FLightAccumulator)0;
+
+	float3 V = -CameraVector;
+	half3 N = GBuffer.WorldNormal;
+	BRANCH if (GBuffer.ShadingModelID == SHADINGMODELID_CLEAR_COAT && CLEAR_COAT_BOTTOM_NORMAL)
+	{
+		const float2 oct1 = ((float2(GBuffer.CustomData.a, GBuffer.CustomData.z) * 4) - (512.0/255.0)) + UnitVectorToOctahedron(GBuffer.WorldNormal);
+		N = OctahedronToUnitVector(oct1);
+	}
+
+	float3 MaskedLightColor = LightData.Color * LightMask;
+	LightAccumulator.EstimatedCost += 0.3f;
+
+	BRANCH
+	if (LightMask > 0)
+	{
+		FShadowTerms Shadow;
+		Shadow.SurfaceShadow = AmbientOcclusion;
+		Shadow.TransmissionShadow = 1;
+		Shadow.TransmittanceOrOpticalThickness = 1;
+		Shadow.HairTransmittance.OpaqueVisibility = 1;
+		const float ContactShadowOpacity = GBuffer.CustomData.a;
+		GetShadowTerms(GBuffer.Depth, GBuffer.PrecomputedShadowFactors, GBuffer.ShadingModelID, ContactShadowOpacity,
+			LightData, TranslatedWorldPosition, L, LightAttenuation, Dither, Shadow);
+		SurfaceShadow = Shadow.SurfaceShadow;
+
+		LightAccumulator.EstimatedCost += 0.3f;
+
+	#if !COMPILER_FXC
+		BRANCH
+	#endif
+		if (Shadow.SurfaceShadow + Shadow.TransmissionShadow > 0)
+		{
+			const bool bNeedsSeparateSubsurfaceLightAccumulation = UseSubsurfaceProfile(GBuffer.ShadingModelID);
+
+		#if NON_DIRECTIONAL_DIRECT_LIGHTING
+			float Lighting;
+			if (LightData.bRectLight)
+			{
+				FRect Rect = PrecomputedRect;
+				if (!bHasPrecomputedRect)
+				{
+					Rect = GetRect(ToLight, LightData);
+				}
+				Lighting = IntegrateLight(Rect);
+			}
+			else
+			{
+				FCapsuleLight Capsule = GetCapsule(ToLight, LightData);
+				Lighting = IntegrateLight(Capsule, LightData.bInverseSquared);
+			}
+			float3 LightingDiffuse = Diffuse_Lambert(GBuffer.DiffuseColor) * Lighting;
+			LightAccumulator_AddSplit(LightAccumulator, LightingDiffuse, 0.0f, 0, MaskedLightColor * Shadow.SurfaceShadow, bNeedsSeparateSubsurfaceLightAccumulation);
+		#else
+			FDirectLighting Lighting;
+
+			if (LightData.bRectLight)
+			{
+				FRect Rect = PrecomputedRect;
+				if (!bHasPrecomputedRect)
+				{
+					Rect = GetRect(ToLight, LightData);
+					if (!IsRectVisible(Rect))
+					{
+						return 0;
+					}
+				}
+				const FRectTexture SourceTexture = ConvertToRectTexture(LightData);
+
+				#if REFERENCE_QUALITY
+					Lighting = IntegrateBxDF(GBuffer, N, V, Rect, Shadow, SourceTexture, SVPos);
+				#else
+					Lighting = IntegrateBxDF(GBuffer, N, V, Rect, Shadow, SourceTexture);
+				#endif
+			}
+			else
+			{
+				FCapsuleLight Capsule = GetCapsule(ToLight, LightData);
+
+				#if REFERENCE_QUALITY
+					Lighting = IntegrateBxDF(GBuffer, N, V, Capsule, Shadow, SVPos);
+				#else
+					Lighting = IntegrateBxDF(GBuffer, N, V, Capsule, Shadow, LightData.bInverseSquared);
+				#endif
+			}
+
+			Lighting.Specular *= LightData.SpecularScale;
+			Lighting.Diffuse  *= LightData.DiffuseScale;
+			Lighting.Transmission *= LightData.DiffuseScale;
+
+		#if USE_LIGHT_FUNCTION_ATLAS
+			MaskedLightColor *= GetLocalLightFunctionCommon(TranslatedWorldPosition, LightData.LightFunctionAtlasLightIndex);
+		#endif
+
+			LightAccumulator_AddSplit(LightAccumulator, Lighting.Diffuse, Lighting.Specular, Lighting.Diffuse, MaskedLightColor * Shadow.SurfaceShadow, bNeedsSeparateSubsurfaceLightAccumulation);
+			LightAccumulator_AddSplit(LightAccumulator, Lighting.Transmission, 0.0f, Lighting.Transmission, MaskedLightColor * Shadow.TransmissionShadow, bNeedsSeparateSubsurfaceLightAccumulation);
+
+			LightAccumulator.EstimatedCost += 0.4f;
+		#endif
+		}
+	}
+
+	FDeferredLightingSplit SplitLighting = LightAccumulator_GetResultSplit(LightAccumulator);
+	return SplitLighting.SpecularLighting + SplitLighting.DiffuseLighting;
+}
+
+// Fast direct lighting path when the view only contains DefaultLit (+ SingleLayerWater / ThinTranslucent) and TwoSidedFoliage.
+// Compiles out ClearCoat, Eye, Hair, Cloth, Subsurface, SubsurfaceProfile, and PreintegratedSkin to cut VGPR pressure.
+float4 GetSimpleDynamicLightingPrecomputed(
+	float3 TranslatedWorldPosition, float3 CameraVector, FGBufferData GBuffer, half AmbientOcclusion,
+	FDeferredLightData LightData, half4 LightAttenuation, float Dither, uint2 SVPos,
+	float3 ToLight, float3 L, float LightMask, bool bHasPrecomputedRect, FRect PrecomputedRect,
+	inout float SurfaceShadow)
+{
+	float3 V = -CameraVector;
+	half3 N = GBuffer.WorldNormal;
+	float3 MaskedLightColor = LightData.Color * LightMask;
+
+	BRANCH
+	if (LightMask <= 0)
+	{
+		return 0;
+	}
+
+	FShadowTerms Shadow;
+	Shadow.SurfaceShadow = AmbientOcclusion;
+	Shadow.TransmissionShadow = 1;
+	Shadow.TransmittanceOrOpticalThickness = 1;
+	Shadow.HairTransmittance.OpaqueVisibility = 1;
+	GetShadowTerms(GBuffer.Depth, GBuffer.PrecomputedShadowFactors, GBuffer.ShadingModelID, GBuffer.CustomData.a,
+		LightData, TranslatedWorldPosition, L, LightAttenuation, Dither, Shadow);
+	SurfaceShadow = Shadow.SurfaceShadow;
+
+	BRANCH
+	if (Shadow.SurfaceShadow + Shadow.TransmissionShadow <= 0)
+	{
+		return 0;
+	}
+
+	FDirectLighting Lighting = (FDirectLighting)0;
+	if (LightData.bRectLight)
+	{
+		FRect Rect = PrecomputedRect;
+		if (!bHasPrecomputedRect)
+		{
+			Rect = GetRect(ToLight, LightData);
+		}
+		const float Distance = dot(Rect.Axis[2], Rect.Origin);
+		if (IsRectVisible(Rect) && Distance > 0.001f)
+		{
+			const FRectTexture SourceTexture = ConvertToRectTexture(LightData);
+			FAreaLight AreaLight = CreateAreaLight(GBuffer.Roughness, N, V, Rect, SourceTexture);
+			if (Shadow.SurfaceShadow > 0.0h)
+			{
+				GBuffer.Roughness = max(GBuffer.Roughness, 0.02f);
+				Lighting = DefaultLitBxDF(GBuffer, N, V, AreaLight, Shadow);
+			}
+			if (GBuffer.ShadingModelID == SHADINGMODELID_TWOSIDED_FOLIAGE && Shadow.TransmissionShadow > 0.0h)
+			{
+				const half3 SubsurfaceColor = ExtractSubsurfaceColor(GBuffer);
+				const half Wrap = 0.5h;
+				const half WrapNoL = saturate((-dot(N, AreaLight.DiffuseL) + Wrap) / Square(1.0h + Wrap));
+				const half VoL = dot(V, AreaLight.DiffuseL);
+				const float Scatter = D_GGX(0.6f * 0.6f, saturate(-VoL));
+				Lighting.Transmission = AreaLight.FalloffColor * (AreaLight.Falloff * WrapNoL * Scatter) * SubsurfaceColor;
+			}
+		}
+	}
+	else
+	{
+		FCapsuleLight Capsule = GetCapsule(ToLight, LightData);
+		FAreaLight AreaLight = CreateAreaLight(GBuffer.Roughness, N, V, Capsule, LightData.bInverseSquared);
+		if (Shadow.SurfaceShadow > 0.0h)
+		{
+			Lighting = DefaultLitBxDF(GBuffer, N, V, AreaLight, Shadow);
+		}
+		if (GBuffer.ShadingModelID == SHADINGMODELID_TWOSIDED_FOLIAGE && Shadow.TransmissionShadow > 0.0h)
+		{
+			const half3 SubsurfaceColor = ExtractSubsurfaceColor(GBuffer);
+			const half Wrap = 0.5h;
+			const half WrapNoL = saturate((-dot(N, AreaLight.DiffuseL) + Wrap) / Square(1.0h + Wrap));
+			const half VoL = dot(V, AreaLight.DiffuseL);
+			const float Scatter = D_GGX(0.6f * 0.6f, saturate(-VoL));
+			Lighting.Transmission = AreaLight.FalloffColor * (AreaLight.Falloff * WrapNoL * Scatter) * SubsurfaceColor;
+		}
+	}
+
+#if USE_LIGHT_FUNCTION_ATLAS
+	MaskedLightColor *= GetLocalLightFunctionCommon(TranslatedWorldPosition, LightData.LightFunctionAtlasLightIndex);
+#endif
+
+	const float3 DirectRGB =
+		(Lighting.Diffuse * LightData.DiffuseScale + Lighting.Specular * LightData.SpecularScale) * (MaskedLightColor * Shadow.SurfaceShadow)
+		+ (Lighting.Transmission * LightData.DiffuseScale) * (MaskedLightColor * Shadow.TransmissionShadow);
+	return float4(DirectRGB, 0.0f);
 }
 
 /** 
