@@ -245,8 +245,11 @@ uint64 FScreenProbeGatherTemporalState::GetGPUSizeBytes(bool bLogSizes) const
 {
 	return
 		GetRenderTargetGPUSizeBytes(DiffuseIndirectHistoryRT, bLogSizes) +
+		GetRenderTargetGPUSizeBytes(BackfaceDiffuseIndirectHistoryRT, bLogSizes) +
 		GetRenderTargetGPUSizeBytes(RoughSpecularIndirectHistoryRT, bLogSizes) +
 		GetRenderTargetGPUSizeBytes(FastUpdateMode_NumFramesAccumulatedHistoryRT, bLogSizes) +
+		GetRenderTargetGPUSizeBytes(ShortRangeAOHistoryRT, bLogSizes) +
+		GetRenderTargetGPUSizeBytes(ShortRangeGIHistoryRT, bLogSizes) +
 		GetRenderTargetGPUSizeBytes(HistoryScreenProbeSceneDepth, bLogSizes) +
 		GetRenderTargetGPUSizeBytes(HistoryScreenProbeTranslatedWorldPosition, bLogSizes) +
 		GetRenderTargetGPUSizeBytes(ProbeHistoryScreenProbeRadiance, bLogSizes) +
@@ -349,6 +352,7 @@ uint64 FLumenSceneData::GetGPUSizeBytes(bool bLogSizes) const
 		GetRenderTargetGPUSizeBytes(RadiosityProbeSHRedAtlas, bLogSizes) +
 		GetRenderTargetGPUSizeBytes(RadiosityProbeSHGreenAtlas, bLogSizes) +
 		GetRenderTargetGPUSizeBytes(RadiosityProbeSHBlueAtlas, bLogSizes) +
+		GetBufferGPUSizeBytes(TileShadowDownsampleFactorAtlas, bLogSizes) +
 		SurfaceCacheFeedback.GetGPUSizeBytes(bLogSizes) +
 		GetBufferGPUSizeBytes(PageTableBuffer, bLogSizes) +
 		PageTableUploadBuffer.GetNumBytes();

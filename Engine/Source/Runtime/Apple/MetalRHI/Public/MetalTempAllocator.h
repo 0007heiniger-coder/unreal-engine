@@ -21,7 +21,7 @@ public:
 	FMetalBufferPtr Allocate(const uint32_t Size);
 	void Cleanup();
     
-	virtual void ReleaseBuffer(FMetalBuffer*) override {}
+	virtual void ReleaseBuffer(FMetalBuffer* InBuffer) override;
 	
 private:
 	struct FTempBufferInfo
@@ -33,6 +33,7 @@ private:
 	
 	FMetalDevice& Device;
 	TArray<FTempBufferInfo> Buffers;
+	TMap<MTL::Buffer*, int32> LiveSubAllocCounts;
 	
 	FCriticalSection AllocatorLock;
 	

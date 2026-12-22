@@ -653,7 +653,9 @@ public:
 
 	uint64 GetHeapSize(uint64 RequestedHeapSize) const
 	{
-		return FMath::Max(FMath::RoundUpToPowerOfTwo64(RequestedHeapSize), Initializer.MinimumHeapSize);
+		const uint64 Alignment = FMath::Min<uint64>(4ull << 20, FMath::Max<uint64>(Initializer.MinimumHeapSize, 64ull << 10));
+		const uint64 AlignedSize = Align(RequestedHeapSize, Alignment);
+		return FMath::Max(AlignedSize, Initializer.MinimumHeapSize);
 	}
 
 private:

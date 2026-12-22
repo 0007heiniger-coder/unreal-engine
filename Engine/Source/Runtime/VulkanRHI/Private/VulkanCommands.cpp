@@ -763,11 +763,11 @@ void FVulkanCommandListContext::RHIDrawIndexedPrimitive(FRHIBuffer* IndexBufferR
 	PendingGfxState->PrepareForDraw(*this);
 
 	FVulkanBuffer* IndexBuffer = ResourceCast(IndexBufferRHI);
-	const VkCommandBuffer CommandBufferHandle = GetCommandBuffer().GetHandle();
-	VulkanRHI::vkCmdBindIndexBuffer(CommandBufferHandle, IndexBuffer->GetHandle(), IndexBuffer->GetOffset(), IndexBuffer->GetIndexType());
+	FVulkanCommandBuffer& CmdBuffer = GetCommandBuffer();
+	CmdBuffer.BindIndexBuffer(IndexBuffer->GetHandle(), IndexBuffer->GetOffset(), IndexBuffer->GetIndexType());
 
 	uint32 NumIndices = GetVertexCountForPrimitiveCount(NumPrimitives, PendingGfxState->PrimitiveType);
-	VulkanRHI::vkCmdDrawIndexed(CommandBufferHandle, NumIndices, NumInstances, StartIndex, BaseVertexIndex, FirstInstance);
+	VulkanRHI::vkCmdDrawIndexed(CmdBuffer.GetHandle(), NumIndices, NumInstances, StartIndex, BaseVertexIndex, FirstInstance);
 }
 
 void FVulkanCommandListContext::RHIDrawIndexedPrimitiveIndirect(FRHIBuffer* IndexBufferRHI, FRHIBuffer* ArgumentBufferRHI, uint32 ArgumentOffset)
@@ -782,12 +782,12 @@ void FVulkanCommandListContext::RHIDrawIndexedPrimitiveIndirect(FRHIBuffer* Inde
 	PendingGfxState->PrepareForDraw(*this);
 
 	FVulkanBuffer* IndexBuffer = ResourceCast(IndexBufferRHI);
-	const VkCommandBuffer CommandBufferHandle = GetCommandBuffer().GetHandle();
-	VulkanRHI::vkCmdBindIndexBuffer(CommandBufferHandle, IndexBuffer->GetHandle(), IndexBuffer->GetOffset(), IndexBuffer->GetIndexType());
+	FVulkanCommandBuffer& CmdBuffer = GetCommandBuffer();
+	CmdBuffer.BindIndexBuffer(IndexBuffer->GetHandle(), IndexBuffer->GetOffset(), IndexBuffer->GetIndexType());
 
 	FVulkanBuffer* ArgumentBuffer = ResourceCast(ArgumentBufferRHI);
 
-	VulkanRHI::vkCmdDrawIndexedIndirect(CommandBufferHandle, ArgumentBuffer->GetHandle(), ArgumentBuffer->GetOffset() + ArgumentOffset, 1, sizeof(VkDrawIndexedIndirectCommand));
+	VulkanRHI::vkCmdDrawIndexedIndirect(CmdBuffer.GetHandle(), ArgumentBuffer->GetHandle(), ArgumentBuffer->GetOffset() + ArgumentOffset, 1, sizeof(VkDrawIndexedIndirectCommand));
 }
 
 #if PLATFORM_SUPPORTS_MESH_SHADERS

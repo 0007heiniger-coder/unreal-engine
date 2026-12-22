@@ -1185,7 +1185,7 @@ void USkeletalMesh::GetClothingAssetsInUse(TArray<UClothingAssetBase*>& OutCloth
 
 bool USkeletalMesh::NeedCPUData(int32 LODIndex) const
 {
-	return GetSamplingInfo().IsSamplingEnabled(this, LODIndex);
+	return GetSamplingInfo().IsSamplingEnabled(this, LODIndex) || GetEnablePerPolyCollision();
 }
 
 void USkeletalMesh::InitResources()

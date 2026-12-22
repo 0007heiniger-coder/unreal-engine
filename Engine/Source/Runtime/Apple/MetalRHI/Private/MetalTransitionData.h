@@ -51,6 +51,8 @@ public:
 	// End resource transitions.
 	void EndResourceTransitions(FMetalCommandEncoder& CurrentEncoder, MTL::BarrierScope& OutBarrierScope) const;
 
+	bool HasAliasingInfo() const { return bHasAliasingInfo; }
+
 private:
 	ERHIPipeline              SrcPipelines   = ERHIPipeline::Num;
 	ERHIPipeline              DstPipelines   = ERHIPipeline::Num;

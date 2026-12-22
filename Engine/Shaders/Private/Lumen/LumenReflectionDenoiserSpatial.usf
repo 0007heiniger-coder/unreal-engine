@@ -127,39 +127,39 @@ void LumenReflectionDenoiserSpatialCS(
 
 				if (all(and(NeighborCoord >= View.ViewRectMinAndSize.xy, NeighborCoord < (View.ViewRectMinAndSize.xy + View.ViewRectMinAndSize.zw))))
 				{
-					const float2 NeighborScreenUV = (NeighborCoord + 0.5f) * View.BufferSizeAndInvSize.zw;
-					#if SUBSTRATE_GBUFFER_FORMAT == 0 && !FRONT_LAYER_TRANSLUCENCY && MATERIAL_SOURCE != MATERIAL_SOURCE_HAIR_STRANDS && SHADING_PATH_DEFERRED && FEATURE_LEVEL >= FEATURE_LEVEL_SM5 && (!defined(GBUFFER_LAYOUT) || GBUFFER_LAYOUT == 0)
-					const float NeighborSceneDepth = ConvertFromDeviceZ(LookupDeviceZ(uint2(NeighborCoord)));
-					const float3 NeighborWorldNormal = normalize(DecodeNormal(SceneTexturesStruct.GBufferATexture.Load(int3(NeighborCoord, 0)).xyz));
-					#else
-					const FLumenMaterialCoord NeighborMaterialCoord = GetLumenMaterialCoord(NeighborCoord, Coord.ClosureIndex);
-					const FLumenMaterialData NeighborMaterial = ApplySmoothBias(ReadMaterialData(NeighborMaterialCoord, MaxRoughnessToTrace, false/*bAllowStochaticMaterial*/), true /*bTopLayerRoughness*/);
-					const float NeighborSceneDepth = NeighborMaterial.SceneDepth;
-					const float3 NeighborWorldNormal = NeighborMaterial.WorldNormal;
-					#endif
-
-					// Depth weight (exact algebraic plane-distance without per-neighbor 4x4 matmul for perspective projection)
-					float PlaneDistance;
-					if (bIsPerspective)
-					{
-						const float2 NeighborScreenPos = (NeighborScreenUV - View.ScreenPositionScaleBias.wz) / View.ScreenPositionScaleBias.xy;
-						PlaneDistance = abs(dot(float3(NeighborScreenPos, 1.0f), PlaneCoeff) * NeighborSceneDepth + PlaneOffset);
-					}
-					else
-					{
-						const float3 NeighborTranslatedWorldPosition = GetTranslatedWorldPositionFromScreenUV(NeighborScreenUV, NeighborSceneDepth);
-						PlaneDistance = abs(dot(float4(NeighborTranslatedWorldPosition, -1), ScenePlane));
-					}
-					float RelativeDepthDifference = PlaneDistance * InvMaterialSceneDepth;
-					float DepthWeight = exp2(-SpatialFilterDepthWeightScale * (RelativeDepthDifference * RelativeDepthDifference));
-
-					// Normal weight
-					float AngleBetweenNormals = acosFast(saturate(dot(ScenePlane.xyz, NeighborWorldNormal)));
-					float NormalWeight = 1.0f - saturate(AngleBetweenNormals / LobeHalfAngle);
-
 					float3 NeighborSpecularLighting = RGBToDenoiserSpace(SpecularLightingAndSecondMomentTexture[uint3(NeighborCoord, Coord.SvPositionFlatten.z)].xyz);
 					if (IsLightingValidForDenoiser(NeighborSpecularLighting))
 					{
+						const float2 NeighborScreenUV = (NeighborCoord + 0.5f) * View.BufferSizeAndInvSize.zw;
+						#if SUBSTRATE_GBUFFER_FORMAT == 0 && !FRONT_LAYER_TRANSLUCENCY && MATERIAL_SOURCE != MATERIAL_SOURCE_HAIR_STRANDS && SHADING_PATH_DEFERRED && FEATURE_LEVEL >= FEATURE_LEVEL_SM5 && (!defined(GBUFFER_LAYOUT) || GBUFFER_LAYOUT == 0)
+						const float NeighborSceneDepth = ConvertFromDeviceZ(LookupDeviceZ(uint2(NeighborCoord)));
+						const float3 NeighborWorldNormal = normalize(DecodeNormal(SceneTexturesStruct.GBufferATexture.Load(int3(NeighborCoord, 0)).xyz));
+						#else
+						const FLumenMaterialCoord NeighborMaterialCoord = GetLumenMaterialCoord(NeighborCoord, Coord.ClosureIndex);
+						const FLumenMaterialData NeighborMaterial = ApplySmoothBias(ReadMaterialData(NeighborMaterialCoord, MaxRoughnessToTrace, false/*bAllowStochaticMaterial*/), true /*bTopLayerRoughness*/);
+						const float NeighborSceneDepth = NeighborMaterial.SceneDepth;
+						const float3 NeighborWorldNormal = NeighborMaterial.WorldNormal;
+						#endif
+
+						// Depth weight (exact algebraic plane-distance without per-neighbor 4x4 matmul for perspective projection)
+						float PlaneDistance;
+						if (bIsPerspective)
+						{
+							const float2 NeighborScreenPos = (NeighborScreenUV - View.ScreenPositionScaleBias.wz) / View.ScreenPositionScaleBias.xy;
+							PlaneDistance = abs(dot(float3(NeighborScreenPos, 1.0f), PlaneCoeff) * NeighborSceneDepth + PlaneOffset);
+						}
+						else
+						{
+							const float3 NeighborTranslatedWorldPosition = GetTranslatedWorldPositionFromScreenUV(NeighborScreenUV, NeighborSceneDepth);
+							PlaneDistance = abs(dot(float4(NeighborTranslatedWorldPosition, -1), ScenePlane));
+						}
+						float RelativeDepthDifference = PlaneDistance * InvMaterialSceneDepth;
+						float DepthWeight = exp2(-SpatialFilterDepthWeightScale * (RelativeDepthDifference * RelativeDepthDifference));
+
+						// Normal weight
+						float AngleBetweenNormals = acosFast(saturate(dot(ScenePlane.xyz, NeighborWorldNormal)));
+						float NormalWeight = 1.0f - saturate(AngleBetweenNormals / LobeHalfAngle);
+
 						float LuminanceDelta = abs(Luminance(CenterSpecularLightingAndSecondMoment.xyz) - Luminance(NeighborSpecularLighting));
 						float LuminanceWeight = exp2(-LuminanceDelta / max(CenterSpecularStdDev, 0.001));
 						LuminanceWeight = lerp(LuminanceWeight, 1.0, DisocclusionFactor);

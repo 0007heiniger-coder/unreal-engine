@@ -197,7 +197,8 @@ void FMetalDescriptorHeap::BindToEncoder(FMetalCommandEncoder* Encoder, MTL::Fun
 	FRHIDescriptorAllocatorRange AllocatedRange(0, 0);
 	if (Manager && Manager->GetAllocatedRange(AllocatedRange))
 	{
-		uint32 DescriptorCount = AllocatedRange.Last;
+		// AllocatedRange.Last is an inclusive descriptor index, so the buffer must cover Last + 1 entries.
+		const uint32 DescriptorCount = AllocatedRange.Last + 1;
 		const uint64 HeapSize = DescriptorCount * sizeof(IRDescriptorTableEntry);
 		
 		Encoder->SetShaderBuffer(FunctionType, ResourceHeap->GetCurrentBuffer(), 0, HeapSize, BindIndex, MTL::ResourceUsageRead);
@@ -447,6 +448,9 @@ void FMetalBindlessDescriptorManager::FlushPendingDescriptorUpdates(FMetalRHICom
 	FMetalCommandBuffer* CurrentCmdBuf = Context.GetCurrentCommandBuffer();
 	if (CurrentCmdBuf && CurrentCmdBuf->GetMTLCmdBuffer())
 	{
+		CurrentCmdBuf->RetainTempBuffer(DescriptorEntriesBuffer);
+		CurrentCmdBuf->RetainTempBuffer(DescriptorIndiciesBuffer);
+		CurrentCmdBuf->RetainTempBuffer(NullBuffer);
 		MTL::HandlerFunction Handler = [PoolRef, StagingEntry](MTL::CommandBuffer*)
 		{
 			if (PoolRef.IsValid())

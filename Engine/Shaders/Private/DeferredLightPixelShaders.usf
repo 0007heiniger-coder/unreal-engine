@@ -668,6 +668,104 @@ void DeferredLightPixelMain(
 		OutColor += Radiance;
 	}
 	#else // INLINE_CLASSIC_SHADOW_MODE == 0
+	#if LIGHT_SOURCE_SHAPE > 0
+	// Local light (non-inline path, including all unshadowed local lights on SM5/Android and shadow-masked local lights):
+	// Test light radius, spot cone, rect front-hemisphere/barn doors, and lighting channels using only SceneDepth
+	// BEFORE reading GBufferB/A/C/D/E/F and ShadowMask (skips 70-90% of GBuffer bandwidth on out-of-volume pixels).
+	const float SceneDepth = CalcSceneDepth(InputParams.ScreenUV);
+	const FDerivedParams DerivedParams = GetDerivedParams(InputParams, SceneDepth);
+	FDeferredLightData LightData = InitDeferredLightFromUniforms(CURRENT_LIGHT_TYPE);
+
+	float3 EarlyToLight = 0;
+	float3 EarlyL = 0;
+	const float EarlyLightMask = GetLocalLightAttenuation(DerivedParams.TranslatedWorldPosition, LightData, EarlyToLight, EarlyL);
+	BRANCH
+	if (EarlyLightMask <= 0.0f)
+	{
+		return;
+	}
+	bool bHasPrecomputedRect = false;
+	FRect EarlyRect = (FRect)0;
+	#if LIGHT_SOURCE_SHAPE == 2
+	EarlyRect = GetRect(EarlyToLight, LightData);
+	if (!IsRectVisible(EarlyRect))
+	{
+		return;
+	}
+	bHasPrecomputedRect = true;
+	#endif
+	#if USE_LIGHTING_CHANNELS
+	BRANCH
+	if ((GetLightingChannelMask(InputParams.ScreenUV) & DeferredLightUniforms.LightingChannelMask) == 0)
+	{
+		return;
+	}
+	#endif
+
+	const float4 EarlyGBufferB = Texture2DSampleLevel(SceneTexturesStruct.GBufferBTexture, SceneTexturesStruct_GBufferBTextureSampler, InputParams.ScreenUV, 0);
+	const uint EarlyShadingModelID = DecodeShadingModelId(EarlyGBufferB.a);
+	BRANCH if (EarlyShadingModelID > 0)
+	{
+		const float4 EarlyGBufferA = Texture2DSampleLevel(SceneTexturesStruct.GBufferATexture, SceneTexturesStruct_GBufferATextureSampler, InputParams.ScreenUV, 0);
+		const float3 EarlyWorldNormal = normalize(DecodeNormal(EarlyGBufferA.xyz));
+
+		#if LIGHT_SOURCE_SHAPE == 1
+		if (EarlyShadingModelID == SHADINGMODELID_DEFAULT_LIT)
+		{
+			const float MaxSphereNoL = dot(EarlyToLight, EarlyWorldNormal)
+				+ max(LightData.SourceRadius, LightData.SoftSourceRadius)
+				+ 0.5f * LightData.SourceLength * abs(dot(LightData.Tangent, EarlyWorldNormal));
+			if (MaxSphereNoL <= 0.0f)
+			{
+				return;
+			}
+		}
+		#elif LIGHT_SOURCE_SHAPE == 2
+		if (EarlyShadingModelID == SHADINGMODELID_DEFAULT_LIT)
+		{
+			const float3 RectAxisX = cross(LightData.Tangent, LightData.Direction);
+			const float MaxRectNoL = dot(EarlyToLight, EarlyWorldNormal)
+				+ LightData.SourceRadius * abs(dot(RectAxisX, EarlyWorldNormal))
+				+ LightData.SourceLength * abs(dot(LightData.Tangent, EarlyWorldNormal));
+			if (MaxRectNoL <= 0.0f)
+			{
+				return;
+			}
+		}
+		#endif
+
+		float4 LightAttenuation = GetLightAttenuationFromShadow(InputParams, SceneDepth, DerivedParams.TranslatedWorldPosition);
+		FScreenSpaceData ScreenSpaceData = GetScreenSpaceDataForDirectLighting(
+			InputParams.ScreenUV, EarlyGBufferA, EarlyGBufferB, SceneDepth,
+			false, 0.0f, true, LightData.ShadowedBits == 0);
+		UpdateLightDataColor(LightData.Color, InputParams, DerivedParams.TranslatedWorldPosition);
+
+	 #if USE_HAIR_COMPLEX_TRANSMITTANCE
+		if (ScreenSpaceData.GBuffer.ShadingModelID == SHADINGMODELID_HAIR && ShouldUseHairComplexTransmittance(ScreenSpaceData.GBuffer))
+		{
+			LightData.HairTransmittance = EvaluateDualScattering(ScreenSpaceData.GBuffer, DerivedParams.CameraVector, -DeferredLightUniforms.Direction);
+		}
+	#endif
+
+		float Dither = InterleavedGradientNoise(InputParams.PixelPos, View.StateFrameIndexMod8);
+		float SurfaceShadow = 1.0f;
+	#if DEFERRED_LIGHT_SIMPLE_SHADING_MODELS_ONLY
+		float4 Radiance = GetSimpleDynamicLightingPrecomputed(
+			DerivedParams.TranslatedWorldPosition, DerivedParams.CameraVector, ScreenSpaceData.GBuffer, ScreenSpaceData.AmbientOcclusion,
+			LightData, LightAttenuation, Dither, uint2(InputParams.PixelPos),
+			EarlyToLight, EarlyL, EarlyLightMask, bHasPrecomputedRect, EarlyRect,
+			SurfaceShadow);
+	#else
+		float4 Radiance = GetDynamicLightingPrecomputed(
+			DerivedParams.TranslatedWorldPosition, DerivedParams.CameraVector, ScreenSpaceData.GBuffer, ScreenSpaceData.AmbientOcclusion,
+			LightData, LightAttenuation, Dither, uint2(InputParams.PixelPos),
+			EarlyToLight, EarlyL, EarlyLightMask, bHasPrecomputedRect, EarlyRect,
+			SurfaceShadow);
+	#endif
+
+		OutColor += Radiance;
+	}
+	#else // LIGHT_SOURCE_SHAPE == 0 (Directional)
 	// Staged GBuffer fetch: read GBufferB first so sky/unlit pixels and wrong-channel pixels skip
 	// GBufferA/C/D/E/F, CustomDepth, CustomStencil, GBufferVelocity, and ScreenSpaceAO fetches.
 	const float4 EarlyGBufferB = Texture2DSampleLevel(SceneTexturesStruct.GBufferBTexture, SceneTexturesStruct_GBufferBTextureSampler, InputParams.ScreenUV, 0);
@@ -703,6 +801,7 @@ void DeferredLightPixelMain(
 
 		OutColor += Radiance;
 	}
+	#endif
 	#endif
 
 #endif // SUBSTRATE_ENABLED==1

@@ -172,6 +172,13 @@ public:
 	void BindPipeline(VkPipelineBindPoint BindPoint, VkPipeline PipelineHandle, bool bBindless);
 	void BindGraphicsShaderObjects(TArrayView<FVulkanShader*> VulkanShaders);
 	void BindComputeShaderObject(FVulkanShader* VulkanShader);
+	void BindIndexBuffer(VkBuffer BufferHandle, VkDeviceSize Offset, VkIndexType IndexType);
+	void InvalidateIndexBuffer()
+	{
+		CurrentIndexBuffer = VK_NULL_HANDLE;
+		CurrentIndexBufferOffset = 0;
+		CurrentIndexType = VK_INDEX_TYPE_MAX_ENUM;
+	}
 
 	void SetStaticUniformBufferPushConstants(TConstArrayView<uint32> StaticUniformBuffers);
 	void SetBindingPushConstants(EShaderFrequency Frequency, uint64 GlobalsAddressOrFirstBinding, TConstArrayView<uint32> Bindings);
@@ -185,6 +192,9 @@ private:
 	FVulkanCommandBufferPool& CommandBufferPool;
 
 	VkPipeline CurrentPipelineHandle = VK_NULL_HANDLE;
+	VkBuffer CurrentIndexBuffer = VK_NULL_HANDLE;
+	VkDeviceSize CurrentIndexBufferOffset = 0;
+	VkIndexType CurrentIndexType = VK_INDEX_TYPE_MAX_ENUM;
 	VkShaderEXT CurrentComputeShaderObject = VK_NULL_HANDLE;
 	VkShaderEXT CurrentGraphicsShaderObjects[ShaderStage::NumGraphicsStages] = { VK_NULL_HANDLE };
 	TArray<uint32> CurrentPushConstants;

@@ -265,10 +265,39 @@ float SpecularDirectionHistoryWeight;
 uint HasSpecularDirectionHistory;
 uint HasMarkHistory;
 
+#if !USE_TEMPORAL_FILTER && USE_SPATIAL_FILTER && THREADGROUP_SIZE_X == 4 && THREADGROUP_SIZE_Y == 4 && THREADGROUP_SIZE_Z == 4
+#define TRANSLUCENT_FILTER_SHARED_CORNER_CACHE 1
+groupshared float4 SharedCornerAmbient[125];
+groupshared float4 SharedCornerDirectional[125];
+#else
+#define TRANSLUCENT_FILTER_SHARED_CORNER_CACHE 0
+#endif
+
 /** Filters the volume lighting to reduce aliasing. */
 [numthreads(THREADGROUP_SIZE_X, THREADGROUP_SIZE_Y, THREADGROUP_SIZE_Z)]
-void FilterTranslucentVolumeCS(uint3 DispatchThreadId : SV_DispatchThreadID)
+void FilterTranslucentVolumeCS(
+	uint3 DispatchThreadId : SV_DispatchThreadID,
+	uint3 GroupId : SV_GroupID,
+	uint3 GroupThreadId : SV_GroupThreadID,
+	uint GroupIndex : SV_GroupIndex)
 {
+#if TRANSLUCENT_FILTER_SHARED_CORNER_CACHE
+	// Cooperatively fetch the 5x5x5 = 125 shared trilinear corner samples once per 4x4x4 workgroup
+	// instead of 64 * 8 = 512 redundant trilinear lookups (100% identical UVs and summation order).
+	const uint3 GroupBaseCoord = GroupId * uint3(4, 4, 4);
+	for (uint CornerIdx = GroupIndex; CornerIdx < 125u; CornerIdx += 64u)
+	{
+		const uint CornerZ = CornerIdx / 25u;
+		const uint CornerRem = CornerIdx - CornerZ * 25u;
+		const uint CornerY = CornerRem / 5u;
+		const uint CornerX = CornerRem - CornerY * 5u;
+		const float3 CornerUV = float3(GroupBaseCoord + uint3(CornerX, CornerY, CornerZ)) * TexelSize;
+		SharedCornerAmbient[CornerIdx] = Texture3DSampleLevel(TranslucencyLightingVolumeAmbient, TranslucencyLightingVolumeAmbientSampler, CornerUV, 0);
+		SharedCornerDirectional[CornerIdx] = Texture3DSampleLevel(TranslucencyLightingVolumeDirectional, TranslucencyLightingVolumeDirectionalSampler, CornerUV, 0);
+	}
+	GroupMemoryBarrierWithGroupSync();
+#endif
+
 	const uint3 VolumeCoord = DispatchThreadId.xyz;
 
 	if (any(VolumeCoord >= VolumeSize))
@@ -347,6 +376,35 @@ void FilterTranslucentVolumeCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		TextureValue0 = 0.0f;
 		TextureValue1 = 0.0f;
 
+		#if TRANSLUCENT_FILTER_SHARED_CORNER_CACHE
+		const uint BaseIdx = GroupThreadId.x + GroupThreadId.y * 5u + GroupThreadId.z * 25u;
+		const uint I111 = BaseIdx + 31u;
+		const uint I011 = BaseIdx + 30u;
+		const uint I101 = BaseIdx + 26u;
+		const uint I001 = BaseIdx + 25u;
+		const uint I110 = BaseIdx + 6u;
+		const uint I010 = BaseIdx + 5u;
+		const uint I100 = BaseIdx + 1u;
+		const uint I000 = BaseIdx;
+
+		TextureValue0 += SharedCornerAmbient[I111];
+		TextureValue0 += SharedCornerAmbient[I011];
+		TextureValue0 += SharedCornerAmbient[I101];
+		TextureValue0 += SharedCornerAmbient[I001];
+		TextureValue0 += SharedCornerAmbient[I110];
+		TextureValue0 += SharedCornerAmbient[I010];
+		TextureValue0 += SharedCornerAmbient[I100];
+		TextureValue0 += SharedCornerAmbient[I000];
+
+		TextureValue1 += SharedCornerDirectional[I111];
+		TextureValue1 += SharedCornerDirectional[I011];
+		TextureValue1 += SharedCornerDirectional[I101];
+		TextureValue1 += SharedCornerDirectional[I001];
+		TextureValue1 += SharedCornerDirectional[I110];
+		TextureValue1 += SharedCornerDirectional[I010];
+		TextureValue1 += SharedCornerDirectional[I100];
+		TextureValue1 += SharedCornerDirectional[I000];
+		#else
 		// Use trilinear filtering to filter neighbors to the current voxel with minimal texture fetches
 		TextureValue0 += Texture3DSample(TranslucencyLightingVolumeAmbient, TranslucencyLightingVolumeAmbientSampler, VolumeUV + .5f * TexelSize * float3(1, 1, 1));
 		TextureValue0 += Texture3DSample(TranslucencyLightingVolumeAmbient, TranslucencyLightingVolumeAmbientSampler, VolumeUV + .5f * TexelSize * float3(-1, 1, 1));
@@ -365,6 +423,7 @@ void FilterTranslucentVolumeCS(uint3 DispatchThreadId : SV_DispatchThreadID)
 		TextureValue1 += Texture3DSample(TranslucencyLightingVolumeDirectional, TranslucencyLightingVolumeDirectionalSampler, VolumeUV + .5f * TexelSize * float3(-1, 1, -1));
 		TextureValue1 += Texture3DSample(TranslucencyLightingVolumeDirectional, TranslucencyLightingVolumeDirectionalSampler, VolumeUV + .5f * TexelSize * float3(1, -1, -1));
 		TextureValue1 += Texture3DSample(TranslucencyLightingVolumeDirectional, TranslucencyLightingVolumeDirectionalSampler, VolumeUV + .5f * TexelSize * float3(-1, -1, -1));
+		#endif
 
 		InvWeight = 1.0f / 8;
 	}

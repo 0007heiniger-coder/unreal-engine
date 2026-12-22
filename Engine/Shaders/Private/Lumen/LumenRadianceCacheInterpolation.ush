@@ -346,6 +346,10 @@ FRadianceCacheSample SampleRadianceCacheProbeWithParallaxCorrection(uint3 ProbeC
 	ProbeTMin = ProbeTMin == 0.0f ? 1000.0f : ProbeTMin;	
 
 	uint ProbeIndex = GetProbeIndexFromIndirectionTexture(ProbeCoord, ProbeClipmapIndex);
+	if (ProbeIndex == INVALID_PROBE_INDEX)
+	{
+		return (FRadianceCacheSample)0;
+	}
 	float3 ProbeTranslatedWorldPosition = GetProbeTranslatedWorldPosition(ProbeCoord, ProbeClipmapIndex, ProbeIndex);
 
 	float3 ReprojectedDirection = WorldSpaceDirection;

@@ -271,13 +271,20 @@ static IRRuntimeDrawInfo IRRuntimeCalculateDrawInfoForGSEmulation(IRRuntimePrimi
 
 void FMetalRHICommandContext::RHIDispatchComputeShader(uint32 ThreadGroupCountX, uint32 ThreadGroupCountY, uint32 ThreadGroupCountZ)
 {
+	if (ThreadGroupCountX == 0u || ThreadGroupCountY == 0u || ThreadGroupCountZ == 0u)
+	{
+#if METAL_USE_METAL_SHADER_CONVERTER
+		// Match D3D12/Vulkan no-op semantics for zero-sized compute dispatches instead of clamping
+		// 0 -> 1 (which executes an out-of-bounds threadgroup on dummy 1-element buffers), and drop
+		// any pending compute-stage raw resource residency pointers bound for the skipped dispatch.
+		StateCache.ClearStageResidency(EMetalShaderStages::Compute);
+#endif
+		return;
+	}
+
 	RHI_DISPATCH_CALL_INC();
 
     MTL_SCOPED_AUTORELEASE_POOL;
-    
-	ThreadGroupCountX = FMath::Max(ThreadGroupCountX, 1u);
-	ThreadGroupCountY = FMath::Max(ThreadGroupCountY, 1u);
-	ThreadGroupCountZ = FMath::Max(ThreadGroupCountZ, 1u);
 	
 	BeginComputeEncoder();
 	check(CurrentEncoder.GetCommandBuffer());
@@ -541,7 +548,10 @@ struct FMetalShaderBinder
 #if PLATFORM_SUPPORTS_BINDLESS_RENDERING
 		if (bBindlessResources)
 		{
-			StateCache.IRMakeTextureResident(Stage, Surface->Texture.get());
+			if (Surface && Surface->Texture)
+			{
+				StateCache.IRMakeTextureResident(Stage, Surface->Texture.get());
+			}
 		}
 		else
 #endif
@@ -595,6 +605,10 @@ struct FMetalShaderBinder
 #if PLATFORM_SUPPORTS_BINDLESS_RENDERING
 	void SetResourceCollection(FRHIResourceCollection* ResourceCollection, uint32 Index)
 	{
+		if (!ResourceCollection)
+		{
+			return;
+		}
 		FMetalResourceCollection* MetalResourceCollection = ResourceCast(ResourceCollection);
 		SetSRV(MetalResourceCollection->GetShaderResourceView(), Index);
 	}

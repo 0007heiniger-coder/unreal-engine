@@ -371,6 +371,7 @@ void FMetalRHICommandContext::RHIBeginRenderPass(const FRHIRenderPassInfo& InInf
 		{
 			CurrentEncoderFence = CurrentEncoder.EndEncoding();
 			StateCache.ResetBindings();
+			StateCache.SetRenderTargetsActive(StateCache.GetHasValidRenderTarget());
 		}
 		CurrentEncoder.SetRenderPassDescriptor(RenderPassDesc);
 		bool bUseStageCounterSamples = Device.SupportsFeature(EMetalFeaturesStageCounterSampling);
@@ -533,6 +534,10 @@ void FMetalRHICommandContext::CopyFromTextureToBuffer(MTL::Texture* Texture, uin
 void FMetalRHICommandContext::CopyFromBufferToTexture(FMetalBufferPtr Buffer, uint32 sourceOffset, uint32 sourceBytesPerRow, uint32 sourceBytesPerImage, MTL::Size sourceSize, MTL::Texture* toTexture, uint32 destinationSlice, uint32 destinationLevel, MTL::Origin destinationOrigin, MTL::BlitOption options)
 {
 	BeginBlitEncoder();
+	if (Buffer && Buffer->GetFreePolicy() == FMetalBuffer::FreePolicy::BufferAllocator && CurrentEncoder.GetCommandBuffer())
+	{
+		CurrentEncoder.GetCommandBuffer()->RetainTempBuffer(Buffer);
+	}
 	MTL::BlitCommandEncoder* Encoder = CurrentEncoder.GetBlitCommandEncoder();
 	check(Encoder);
 
@@ -565,6 +570,10 @@ void FMetalRHICommandContext::CopyFromTextureToTexture(MTL::Texture* Texture, ui
 void FMetalRHICommandContext::CopyFromBufferToBuffer(FMetalBufferPtr SourceBuffer, NS::UInteger SourceOffset, FMetalBufferPtr DestinationBuffer, NS::UInteger DestinationOffset, NS::UInteger Size)
 {
 	BeginBlitEncoder();
+	if (SourceBuffer && SourceBuffer->GetFreePolicy() == FMetalBuffer::FreePolicy::BufferAllocator && CurrentEncoder.GetCommandBuffer())
+	{
+		CurrentEncoder.GetCommandBuffer()->RetainTempBuffer(SourceBuffer);
+	}
 	
 	MTL::BlitCommandEncoder* Encoder = CurrentEncoder.GetBlitCommandEncoder();
 	check(Encoder);
@@ -710,6 +719,8 @@ void FMetalRHICommandContext::EndCommandBuffer()
 	{
 		CurrentEncoder.EndEncoding();
 	}
+	StateCache.ResetBindings();
+	CurrentEncoderFence = nullptr;
 	CurrentEncoder.EndCommandBuffer(this);
 }
 

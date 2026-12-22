@@ -10,6 +10,15 @@
 #include "Misc/PackageName.h"
 #include "UObject/Package.h"
 #include "UObject/SavePackage.h"
+#if WITH_EDITOR
+#include "Async/ParallelFor.h"
+#include "CodecV1.h"
+#include "GeometryCacheCodecV1.h"
+#include "Interfaces/ITargetPlatform.h"
+#include "Misc/ConfigCacheIni.h"
+#include "Serialization/BufferReader.h"
+#include "Serialization/MemoryWriter.h"
+#endif
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(GeometryCacheTrackStreamable)
 
@@ -103,7 +112,177 @@ void UGeometryCacheTrackStreamable::GetResourceSizeEx(FResourceSizeEx& Cumulativ
 void UGeometryCacheTrackStreamable::Serialize(FArchive& Ar)
 {
 	Super::Serialize(Ar);
-	
+
+#if WITH_EDITOR
+	if (Ar.IsCooking() && Ar.IsSaving() && Chunks.Num() > 0 && Ar.CookingTarget() != nullptr)
+	{
+		UGeometryCacheCodecV1* CodecV1 = Cast<UGeometryCacheCodecV1>(Codec);
+		if (CodecV1 != nullptr)
+		{
+			float CookVertexPrecision = 0.0f;
+			int32 CookUVBits = 0;
+			int32 CookStripImportedVertexNums = 0;
+			int32 CookStripMotionVectors = 0;
+			int32 CookFrameStride = 1;
+
+			if (FConfigCacheIni* TargetConfig = Ar.CookingTarget()->GetConfigSystem())
+			{
+				TargetConfig->GetFloat(TEXT("/Script/Engine.RendererSettings"), TEXT("GeometryCache.Cook.VertexQuantizationPrecision"), CookVertexPrecision, GEngineIni);
+				TargetConfig->GetInt(TEXT("/Script/Engine.RendererSettings"), TEXT("GeometryCache.Cook.UVQuantizationBitRange"), CookUVBits, GEngineIni);
+				TargetConfig->GetInt(TEXT("/Script/Engine.RendererSettings"), TEXT("GeometryCache.Cook.StripImportedVertexNumbers"), CookStripImportedVertexNums, GEngineIni);
+				TargetConfig->GetInt(TEXT("/Script/Engine.RendererSettings"), TEXT("GeometryCache.Cook.StripMotionVectors"), CookStripMotionVectors, GEngineIni);
+				TargetConfig->GetInt(TEXT("/Script/Engine.RendererSettings"), TEXT("GeometryCache.Cook.FrameStride"), CookFrameStride, GEngineIni);
+			}
+
+			const bool bReencodeChunks = (CookVertexPrecision > 0.0f || CookUVBits > 0 || CookStripImportedVertexNums != 0 || CookStripMotionVectors != 0);
+			const bool bCanStride = (CookFrameStride > 1) && (Samples.Num() == Chunks.Num()) && (Chunks.Num() > 2) && CodecV1->IsSameTopology(0, Chunks.Num() - 1);
+
+			if (bReencodeChunks || bCanStride)
+			{
+				TArray<int32> KeptIndices;
+				const int32 Stride = bCanStride ? CookFrameStride : 1;
+				for (int32 Idx = 0; Idx < Chunks.Num(); Idx += Stride)
+				{
+					KeptIndices.Add(Idx);
+				}
+				if (KeptIndices.Last() != Chunks.Num() - 1)
+				{
+					KeptIndices.Add(Chunks.Num() - 1);
+				}
+
+				const int32 OutNumChunks = KeptIndices.Num();
+				TArray<TArray<uint8>> SourcePayloads;
+				SourcePayloads.SetNum(OutNumChunks);
+				int64 OriginalTotalBytes = 0;
+				for (int32 ChunkId = 0; ChunkId < Chunks.Num(); ++ChunkId)
+				{
+					OriginalTotalBytes += Chunks[ChunkId].DataSize;
+				}
+				for (int32 OutIdx = 0; OutIdx < OutNumChunks; ++OutIdx)
+				{
+					FStreamedGeometryCacheChunk& SrcChunk = Chunks[KeptIndices[OutIdx]];
+					const int64 BulkSize = SrcChunk.BulkData.GetBulkDataSize();
+					if (BulkSize > 0)
+					{
+						if (const void* SrcPtr = SrcChunk.BulkData.LockReadOnly())
+						{
+							SourcePayloads[OutIdx].SetNumUninitialized(static_cast<int32>(BulkSize));
+							FMemory::Memcpy(SourcePayloads[OutIdx].GetData(), SrcPtr, static_cast<size_t>(BulkSize));
+							SrcChunk.BulkData.Unlock();
+						}
+					}
+				}
+
+				TArray<TArray<uint8>> OutPayloads;
+				OutPayloads.SetNum(OutNumChunks);
+				if (bReencodeChunks)
+				{
+					FCodecV1EncoderConfig Config = FCodecV1EncoderConfig::DefaultConfig();
+					if (CookVertexPrecision > 0.0f)
+					{
+						Config.VertexQuantizationPrecision = CookVertexPrecision;
+					}
+					if (CookUVBits > 0)
+					{
+						Config.UVQuantizationBitRange = FMath::Clamp(CookUVBits, 6, 16);
+					}
+
+					ParallelFor(OutNumChunks, [&](int32 OutIdx)
+					{
+						const TArray<uint8>& SrcBytes = SourcePayloads[OutIdx];
+						if (SrcBytes.IsEmpty())
+						{
+							return;
+						}
+						FGeometryCacheMeshData DecodedMesh;
+						FCodecV1Decoder Decoder;
+						FBufferReader Reader(const_cast<uint8*>(SrcBytes.GetData()), SrcBytes.Num(), false, true);
+						if (!Decoder.DecodeFrameData(Reader, DecodedMesh))
+						{
+							OutPayloads[OutIdx] = SrcBytes;
+							return;
+						}
+						if (CookStripImportedVertexNums != 0)
+						{
+							DecodedMesh.VertexInfo.bHasImportedVertexNumbers = false;
+							DecodedMesh.ImportedVertexNumbers.Reset();
+						}
+						if (CookStripMotionVectors != 0)
+						{
+							DecodedMesh.VertexInfo.bHasMotionVectors = false;
+							DecodedMesh.MotionVectors.Reset();
+						}
+						TArray<uint8> ReencodedBytes;
+						FMemoryWriter Writer(ReencodedBytes, true);
+						FCodecV1Encoder Encoder(Config);
+						const int32 OrigIdx = KeptIndices[OutIdx];
+						const float SampleTime = Samples.IsValidIndex(OrigIdx) ? Samples[OrigIdx].SampleTime : 0.0f;
+						FGeometryCacheCodecEncodeArguments EncodeArgs(DecodedMesh, SampleTime, OutIdx > 0);
+						if (Encoder.EncodeFrameData(Writer, EncodeArgs) && ReencodedBytes.Num() > 0 && ReencodedBytes.Num() < SrcBytes.Num())
+						{
+							OutPayloads[OutIdx] = MoveTemp(ReencodedBytes);
+						}
+						else
+						{
+							OutPayloads[OutIdx] = SrcBytes;
+						}
+					});
+				}
+				else
+				{
+					OutPayloads = MoveTemp(SourcePayloads);
+				}
+
+				int32 SerializedNumChunks = OutNumChunks;
+				Ar << SerializedNumChunks;
+
+				int64 OutTotalBytes = 0;
+				for (int32 OutIdx = 0; OutIdx < OutNumChunks; ++OutIdx)
+				{
+					const TArray<uint8>& Payload = OutPayloads[OutIdx];
+					FStreamedGeometryCacheChunk TempChunk;
+					TempChunk.DataSize = Payload.Num();
+					TempChunk.FirstFrame = static_cast<float>(OutIdx);
+					TempChunk.LastFrame = static_cast<float>(OutIdx);
+					if (Payload.Num() > 0)
+					{
+						TempChunk.BulkData.Lock(LOCK_READ_WRITE);
+						void* Dst = TempChunk.BulkData.Realloc(Payload.Num());
+						FMemory::Memcpy(Dst, Payload.GetData(), Payload.Num());
+						TempChunk.BulkData.Unlock();
+					}
+					TempChunk.Serialize(Ar, this, OutIdx);
+					OutTotalBytes += Payload.Num();
+				}
+
+				TArray<FGeometryCacheTrackStreamableSampleInfo> OutSamples;
+				if (bCanStride)
+				{
+					OutSamples.Reserve(OutNumChunks);
+					for (int32 OrigIdx : KeptIndices)
+					{
+						OutSamples.Add(Samples[OrigIdx]);
+					}
+					Ar << OutSamples;
+				}
+				else
+				{
+					Ar << Samples;
+				}
+				Ar << VisibilitySamples;
+
+				UE_LOG(LogGeoCaStreamingCodecV1, Display, TEXT("GeometryCache mobile cook [%s] %s: %d -> %d chunks, %.1f MiB -> %.1f MiB (%.1f%% saved, prec=%.3f, uvBits=%d, stride=%d)"),
+					*Ar.CookingTarget()->PlatformName(), *GetPathName(), Chunks.Num(), OutNumChunks,
+					static_cast<double>(OriginalTotalBytes) / (1024.0 * 1024.0),
+					static_cast<double>(OutTotalBytes) / (1024.0 * 1024.0),
+					OriginalTotalBytes > 0 ? (100.0 * (1.0 - static_cast<double>(OutTotalBytes) / static_cast<double>(OriginalTotalBytes))) : 0.0,
+					CookVertexPrecision, CookUVBits, Stride);
+				return;
+			}
+		}
+	}
+#endif
+
 	int32 NumChunks = Chunks.Num();
 	Ar << NumChunks;
 

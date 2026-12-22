@@ -404,7 +404,11 @@ FMalloc* FApplePlatformMemory::BaseAllocator()
         {
             // get free memory
 			vm_statistics64 Stats{};
+#ifdef HOST_VM_INFO64_REV3_COUNT
+            mach_msg_type_number_t StatsSize = HOST_VM_INFO64_REV3_COUNT;
+#else
             mach_msg_type_number_t StatsSize = HOST_VM_INFO64_COUNT;
+#endif
             host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info_t)&Stats, &StatsSize);
             // 1 << FMath::CeilLogTwo(MemoryConstants.TotalPhysical) should really be FMath::RoundUpToPowerOfTwo,
             // but that overflows to 0 when MemoryConstants.TotalPhysical is close to 4GB, since CeilLogTwo returns 32
@@ -437,7 +441,11 @@ FPlatformMemoryStats FApplePlatformMemory::GetStats()
 	// Gather platform memory stats for the host and the specific process.
 	vm_statistics64 Stats{};
 	task_vm_info ProcessStats{};
+#ifdef HOST_VM_INFO64_REV3_COUNT
+	mach_msg_type_number_t StatsSize = HOST_VM_INFO64_REV3_COUNT;
+#else
 	mach_msg_type_number_t StatsSize = HOST_VM_INFO64_COUNT;
+#endif
 	mach_msg_type_number_t ProcessStatsSize = TASK_VM_INFO_COUNT;
 	FMemory::Memset(&Stats, 0, sizeof(Stats));
 	if (host_statistics64(mach_host_self(), HOST_VM_INFO64, (host_info_t)&Stats, &StatsSize))
@@ -515,14 +523,18 @@ const FPlatformMemoryConstants& FApplePlatformMemory::GetConstants()
 
 		// Calculate total and available Virtual Memory
 		mach_port_t HostPort = mach_host_self();
+#ifdef HOST_VM_INFO64_REV3_COUNT
+		mach_msg_type_number_t HostSize = HOST_VM_INFO64_REV3_COUNT;
+#else
 		mach_msg_type_number_t HostSize = sizeof(vm_statistics64_data_t) / sizeof(integer_t);
+#endif
 
 		// verify that actual device pagesize matches defined size in vm_page_size.h
 		vm_size_t PageSize = 0;
 		host_page_size(HostPort, &PageSize);
 		ensure(vm_page_size == PageSize);
 
-		vm_statistics64_data_t vm_stat;
+		vm_statistics64_data_t vm_stat{};
 		if (host_statistics64(HostPort, HOST_VM_INFO64, (host_info_t)&vm_stat, &HostSize) != KERN_SUCCESS)
 		{
 			UE_LOGF(LogTemp, Warning, "Failed to fetch vm statistics");
@@ -673,6 +685,7 @@ void* _Nullable FApplePlatformMemory::BinnedAllocFromOS(SIZE_T Size)
 	}
 
 	// we're done with this allocation, fill in the descriptor with the info
+#if UE_PLATFORM_SANITY_CHECK_OS_ALLOCATIONS
 	if (LIKELY(DescriptorSize > 0))
 	{
 		FOSAllocationDescriptor* AllocDescriptor = reinterpret_cast<FOSAllocationDescriptor*>(reinterpret_cast<SIZE_T>(Pointer) + Size);
@@ -681,6 +694,7 @@ void* _Nullable FApplePlatformMemory::BinnedAllocFromOS(SIZE_T Size)
 		AllocDescriptor->SizeToUnmap = SizeInWholePages + DescriptorSize;
 		AllocDescriptor->OriginalSizeAsPassed = Size;
 	}
+#endif
 
 	LLM_IF_ENABLED(FLowLevelMemTracker::Get().OnLowLevelAlloc(ELLMTracker::Platform, Pointer, Size));
 	return Pointer;

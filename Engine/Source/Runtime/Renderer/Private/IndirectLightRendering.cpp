@@ -1376,7 +1376,15 @@ void FDeferredShadingSceneRenderer::RenderDiffuseIndirectAndAmbientOcclusion(
 			AddClearRenderTargetPass(GraphBuilder, SceneColorTexture, FLinearColor::Black);
 		}
 
-		bool bEnableCopyPass = (!RHISupportsDualSourceBlending(ShaderPlatform) || CVarDiffuseIndirectForceCopyPass.GetValueOnRenderThread()) 
+		// For Lumen diffuse indirect (bApplyAOToSceneColor == false), FinalAmbientOcclusion is always 1.0f,
+		// so direct single-target additive blending (SceneColor + Indirect) preserves exact parity without
+		// dual-source blending or a full-screen SceneColor copy pass on platforms without dual-source support.
+		const bool bLumenDirectAdditive = (ViewPipelineState.DiffuseIndirectMethod == EDiffuseIndirectMethod::Lumen)
+			&& !bIsVisualizePass
+			&& !UseSeparatedSubsurfaceDiffuse(ShaderPlatform);
+
+		bool bEnableCopyPass = ((!RHISupportsDualSourceBlending(ShaderPlatform) && !bLumenDirectAdditive)
+								|| CVarDiffuseIndirectForceCopyPass.GetValueOnRenderThread())
 								&& DenoiserOutputs.Textures[0];
 
 		FRDGTextureRef SceneColorCopyTexture;

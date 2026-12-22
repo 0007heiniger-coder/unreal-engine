@@ -527,6 +527,7 @@ private:
 		Buffer = 0,
 		Texture = 1,
 		AccelerationStructure = 2,
+		RenderTarget = 3,
 	};
 
 	struct MemoryBlock

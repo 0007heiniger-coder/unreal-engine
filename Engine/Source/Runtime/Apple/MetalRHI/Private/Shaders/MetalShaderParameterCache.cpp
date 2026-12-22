@@ -7,6 +7,7 @@
 
 
 #include "MetalShaderParameterCache.h"
+#include "MetalCommandBuffer.h"
 #include "MetalCommandEncoder.h"
 #include "MetalResources.h"
 #include "MetalRHIPrivate.h"
@@ -64,6 +65,8 @@ void FMetalShaderParameterCache::Reset()
 		PackedGlobalUniformDirty[ArrayIndex].LowVector = 0;
 		PackedGlobalUniformDirty[ArrayIndex].HighVector = 0;
 	}
+	LastRetainedCmdBuf = nullptr;
+	LastRetainedTempSlab = nullptr;
 }
 
 void FMetalShaderParameterCache::MarkAllDirty()
@@ -73,6 +76,8 @@ void FMetalShaderParameterCache::MarkAllDirty()
 		PackedGlobalUniformDirty[ArrayIndex].LowVector = 0;
 		PackedGlobalUniformDirty[ArrayIndex].HighVector = PackedGlobalUniformsSizes[ArrayIndex] / SizeOfFloat;
 	}
+	LastRetainedCmdBuf = nullptr;
+	LastRetainedTempSlab = nullptr;
 }
 
 void FMetalShaderParameterCache::Set(uint32 BufferIndexName, uint32 ByteOffset, uint32 NumBytes, const void* NewValues)
@@ -116,6 +121,17 @@ void FMetalShaderParameterCache::CommitPackedGlobals(FMetalStateCache* Cache, FM
 				FMetalBufferPtr Buffer;
 				PackedGlobalUniforms[Index]->Len = Size;
 				Cache->IRBindPackedUniforms((EMetalShaderStages)Frequency, UniformBufferIndex, Bytes, TotalSize, Buffer);
+				if (Encoder && Buffer)
+				{
+					FMetalCommandBuffer* CmdBuf = Encoder->GetCommandBuffer();
+					MTL::Buffer* RawSlab = Buffer->GetMTLBuffer();
+					if (CmdBuf && RawSlab && (CmdBuf != LastRetainedCmdBuf || RawSlab != LastRetainedTempSlab))
+					{
+						CmdBuf->RetainTempBuffer(Buffer);
+						LastRetainedCmdBuf = CmdBuf;
+						LastRetainedTempSlab = RawSlab;
+					}
+				}
 			}
 			else
 #endif

@@ -943,6 +943,8 @@ void ModifyBasePassCSPSCompilationEnvironment(const FMeshMaterialShaderPermutati
 	}
 }
 
+static bool HasEditorPrimitivesForDPG(const FViewInfo& View, ESceneDepthPriorityGroup DepthPriorityGroup);
+
 void FDeferredShadingSceneRenderer::RenderBasePass(
 	FDeferredShadingSceneRenderer& Renderer,
 	FRDGBuilder& GraphBuilder,
@@ -1027,6 +1029,9 @@ void FDeferredShadingSceneRenderer::RenderBasePass(
 	FRDGTextureRef BasePassDepthTexture = SceneTextures.Depth.Target;
 	FLinearColor SceneColorClearValue = FLinearColor::Black;
 
+	bool bFuseGBufferClearIntoBasePass = false;
+	bool bFusedClearGBufferD = true;
+
 	if (bRequiresRHIClear)
 	{
 		ClearDebugAux(GraphBuilder, ViewFamily, SceneTextures.DebugAux, SceneTextures.QuadOverdrawBuffer);
@@ -1051,79 +1056,105 @@ void FDeferredShadingSceneRenderer::RenderBasePass(
 			ColorLoadAction = ERenderTargetLoadAction::ENoAction;
 		}
 
-		auto* PassParameters = GraphBuilder.AllocParameters<FRenderTargetParameters>();
-		PassParameters->RenderTargets = GetRenderTargetBindings(ColorLoadAction, BasePassTexturesView);
-
 		const FGBufferBindings& GBufferBindings = SceneTextures.Config.GBufferBindings[GBL_Default];
-		if (!CVarClearGBufferDBeforeBasePass.GetValueOnRenderThread() && GBufferBindings.GBufferD.Index > 0 && GBufferBindings.GBufferD.Index < (int32)BasePassTextureCount)
+		const bool bClearGBufferD = CVarClearGBufferDBeforeBasePass.GetValueOnRenderThread() != 0;
+
+		// Fuse standalone hardware GBufferClear into the BasePass render pass when there is a single non-parallel
+		// BasePass view with no editor primitives or SkyAtmosphere notifications, avoiding an extra full-screen MRT clear pass on TBDR GPUs.
+		const bool bCanFuseGBufferClear =
+			ColorLoadAction == ERenderTargetLoadAction::EClear
+			&& !bDoParallelBasePass
+			&& !bNaniteEnabled
+			&& !bRenderLightmapDensity
+			&& !bDebugViewMode
+			&& !ViewFamily.EngineShowFlags.Wireframe
+			&& !ShouldRenderSkyAtmosphereEditorNotifications(InViews)
+			&& InViews.Num() == 1
+			&& InViews[0].ShouldRenderView()
+			&& InViews[0].ParallelMeshDrawCommandPasses[EMeshPass::BasePass] != nullptr
+			&& !HasEditorPrimitivesForDPG(InViews[0], SDPG_World)
+			&& !HasEditorPrimitivesForDPG(InViews[0], SDPG_Foreground);
+
+		if (bCanFuseGBufferClear)
 		{
-			PassParameters->RenderTargets[GBufferBindings.GBufferD.Index].SetLoadAction(ERenderTargetLoadAction::ENoAction);
+			bFuseGBufferClearIntoBasePass = true;
+			bFusedClearGBufferD = bClearGBufferD;
 		}
-
-		GraphBuilder.AddPass(RDG_EVENT_NAME("GBufferClear"), PassParameters, ERDGPassFlags::Raster,
-			[PassParameters, ColorLoadAction, SceneColorClearValue](FRDGAsyncTask, FRHICommandList& RHICmdList)
+		else
 		{
-			// If no fast-clear action was used, we need to do an MRT shader clear.
-			if (ColorLoadAction == ERenderTargetLoadAction::ENoAction)
+			auto* PassParameters = GraphBuilder.AllocParameters<FRenderTargetParameters>();
+			PassParameters->RenderTargets = GetRenderTargetBindings(ColorLoadAction, BasePassTexturesView);
+
+			if (!bClearGBufferD && GBufferBindings.GBufferD.Index > 0 && GBufferBindings.GBufferD.Index < (int32)BasePassTextureCount)
 			{
-				if (Substrate::IsSubstrateEnabled())
-				{
-					const FRenderTargetBindingSlots& RenderTargets = PassParameters->RenderTargets;
-					FLinearColor ClearColors[MaxSimultaneousRenderTargets];
-					int32 MRTCount = 0;
-					uint8 NumUintOutputs = 0;	// Substrate textures are always integers and we assume they are all at the end of the MRTs.
-
-					// Clear Only non-UINT targets.
-					RenderTargets.Enumerate([&](const FRenderTargetBinding& RenderTarget)
-						{
-							FRHITexture* TextureRHI = RenderTarget.GetTexture()->GetRHI();
-
-							EPixelFormat Format = TextureRHI->GetFormat();
-							if (!IsInteger(Format))
-							{
-								ClearColors[MRTCount] = MRTCount == 0 ? SceneColorClearValue : TextureRHI->GetClearColor();
-								++MRTCount;
-
-								// We do not support non integer textures after we have identified integer textures starting point.
-								check(NumUintOutputs == 0);
-							}
-							else
-							{
-								ClearColors[MRTCount] = TextureRHI->GetClearColor();
-								++NumUintOutputs;
-								++MRTCount;
-							}
-						});
-
-					// Clear color only; depth-stencil is fast cleared.
-					DrawClearQuadMRTWithUints(RHICmdList, true, MRTCount, ClearColors, false, 0, false, 0, NumUintOutputs);
-				}
-				else
-				{
-					const FRenderTargetBindingSlots& RenderTargets = PassParameters->RenderTargets;
-					FLinearColor ClearColors[MaxSimultaneousRenderTargets];
-					FRHITexture* Textures[MaxSimultaneousRenderTargets];
-					int32 TextureIndex = 0;
-
-					RenderTargets.Enumerate([&](const FRenderTargetBinding& RenderTarget)
-						{
-							FRHITexture* TextureRHI = RenderTarget.GetTexture()->GetRHI();
-							ClearColors[TextureIndex] = TextureIndex == 0 ? SceneColorClearValue : TextureRHI->GetClearColor();
-							Textures[TextureIndex] = TextureRHI;
-							++TextureIndex;
-						});
-
-					// Clear color only; depth-stencil is fast cleared.
-					DrawClearQuadMRT(RHICmdList, true, TextureIndex, ClearColors, false, 0, false, 0);
-				}
+				PassParameters->RenderTargets[GBufferBindings.GBufferD.Index].SetLoadAction(ERenderTargetLoadAction::ENoAction);
 			}
-		});
 
-		if (ShouldRenderSkyAtmosphereEditorNotifications(InViews))
-		{
-			// We only render this warning text when bRequiresRHIClear==true to make sure the scene color buffer is allocated at this stage.
-			// When false, the option specifies that all pixels must be written to by a sky dome anyway.
-			Renderer.RenderSkyAtmosphereEditorNotifications(GraphBuilder, InViews, SceneTextures.Color.Target);
+			GraphBuilder.AddPass(RDG_EVENT_NAME("GBufferClear"), PassParameters, ERDGPassFlags::Raster,
+				[PassParameters, ColorLoadAction, SceneColorClearValue](FRDGAsyncTask, FRHICommandList& RHICmdList)
+			{
+				// If no fast-clear action was used, we need to do an MRT shader clear.
+				if (ColorLoadAction == ERenderTargetLoadAction::ENoAction)
+				{
+					if (Substrate::IsSubstrateEnabled())
+					{
+						const FRenderTargetBindingSlots& RenderTargets = PassParameters->RenderTargets;
+						FLinearColor ClearColors[MaxSimultaneousRenderTargets];
+						int32 MRTCount = 0;
+						uint8 NumUintOutputs = 0;	// Substrate textures are always integers and we assume they are all at the end of the MRTs.
+
+						// Clear Only non-UINT targets.
+						RenderTargets.Enumerate([&](const FRenderTargetBinding& RenderTarget)
+							{
+								FRHITexture* TextureRHI = RenderTarget.GetTexture()->GetRHI();
+
+								EPixelFormat Format = TextureRHI->GetFormat();
+								if (!IsInteger(Format))
+								{
+									ClearColors[MRTCount] = MRTCount == 0 ? SceneColorClearValue : TextureRHI->GetClearColor();
+									++MRTCount;
+
+									// We do not support non integer textures after we have identified integer textures starting point.
+									check(NumUintOutputs == 0);
+								}
+								else
+								{
+									ClearColors[MRTCount] = TextureRHI->GetClearColor();
+									++NumUintOutputs;
+									++MRTCount;
+								}
+							});
+
+						// Clear color only; depth-stencil is fast cleared.
+						DrawClearQuadMRTWithUints(RHICmdList, true, MRTCount, ClearColors, false, 0, false, 0, NumUintOutputs);
+					}
+					else
+					{
+						const FRenderTargetBindingSlots& RenderTargets = PassParameters->RenderTargets;
+						FLinearColor ClearColors[MaxSimultaneousRenderTargets];
+						FRHITexture* Textures[MaxSimultaneousRenderTargets];
+						int32 TextureIndex = 0;
+
+						RenderTargets.Enumerate([&](const FRenderTargetBinding& RenderTarget)
+							{
+								FRHITexture* TextureRHI = RenderTarget.GetTexture()->GetRHI();
+								ClearColors[TextureIndex] = TextureIndex == 0 ? SceneColorClearValue : TextureRHI->GetClearColor();
+								Textures[TextureIndex] = TextureRHI;
+								++TextureIndex;
+							});
+
+						// Clear color only; depth-stencil is fast cleared.
+						DrawClearQuadMRT(RHICmdList, true, TextureIndex, ClearColors, false, 0, false, 0);
+					}
+				}
+			});
+
+			if (ShouldRenderSkyAtmosphereEditorNotifications(InViews))
+			{
+				// We only render this warning text when bRequiresRHIClear==true to make sure the scene color buffer is allocated at this stage.
+				// When false, the option specifies that all pixels must be written to by a sky dome anyway.
+				Renderer.RenderSkyAtmosphereEditorNotifications(GraphBuilder, InViews, SceneTextures.Color.Target);
+			}
 		}
 	}
 
@@ -1165,7 +1196,13 @@ void FDeferredShadingSceneRenderer::RenderBasePass(
 	}
 	ForwardBasePassTextures.bIs24BitUnormDepthStencil = ForwardBasePassTextures.SceneDepthIfResolved ? GPixelFormats[ForwardBasePassTextures.SceneDepthIfResolved->Desc.Format].bIs24BitUnormDepthStencil : 1;
 
+	extern bool GFusedBasePassGBufferClear;
+	extern bool GFusedBasePassClearGBufferD;
+	GFusedBasePassGBufferClear = bFuseGBufferClearIntoBasePass;
+	GFusedBasePassClearGBufferD = bFusedClearGBufferD;
 	RenderBasePassInternal(Renderer, GraphBuilder, InViews, SceneTextures, BasePassRenderTargets, BasePassDepthStencilAccess, ForwardBasePassTextures, bDoParallelBasePass, bRenderLightmapDensity, InstanceCullingManager, bNaniteEnabled, NaniteBasePassShadingCommands, NaniteRasterResults);
+	GFusedBasePassGBufferClear = false;
+	GFusedBasePassClearGBufferD = true;
 	
 	for (const TSharedRef<ISceneViewExtension>& ViewExtension : ViewFamily.ViewExtensions)
 	{
@@ -1326,6 +1363,9 @@ static void RenderEditorPrimitives(
 		RenderEditorPrimitivesForDPG(GraphBuilder, View, PassParameters, DrawRenderState, SDPG_Foreground, InstanceCullingManager);
 	}
 }
+
+bool GFusedBasePassGBufferClear = false;
+bool GFusedBasePassClearGBufferD = true;
 
 void FDeferredShadingSceneRenderer::RenderBasePassInternal(
 	FDeferredShadingSceneRenderer& Renderer,
@@ -1577,6 +1617,19 @@ void FDeferredShadingSceneRenderer::RenderBasePassInternal(
 				PassParameters->ReflectionCapture = View.ReflectionCaptureUniformBuffer;
 				PassParameters->BasePass = CreateOpaqueBasePassUniformBuffer(GraphBuilder, View, ViewIndex, ForwardBasePassTextures, *SceneTextures.DBufferTextures, bEnableSkylight);
 				PassParameters->RenderTargets = BasePassRenderTargets;
+				if (GFusedBasePassGBufferClear && ViewIndex == 0)
+				{
+					const FGBufferBindings& GBufferBindings = SceneTextures.Config.GBufferBindings[GBL_Default];
+					for (uint32 RTIndex = 0; RTIndex < MaxSimultaneousRenderTargets; ++RTIndex)
+					{
+						if (PassParameters->RenderTargets[RTIndex].GetTexture() != nullptr)
+						{
+							const bool bSkipGBufferD = !GFusedBasePassClearGBufferD && (int32)RTIndex == GBufferBindings.GBufferD.Index && GBufferBindings.GBufferD.Index > 0;
+							PassParameters->RenderTargets[RTIndex].SetLoadAction(bSkipGBufferD ? ERenderTargetLoadAction::ENoAction : ERenderTargetLoadAction::EClear);
+						}
+					}
+					GFusedBasePassGBufferClear = false;
+				}
 				PassParameters->RenderTargets.ShadingRateTexture = GVRSImageManager.GetVariableRateShadingImage(GraphBuilder, View, FVariableRateShadingImageManager::EVRSPassType::BasePass);
 
 				const bool bShouldRenderView = View.ShouldRenderView();

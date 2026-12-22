@@ -362,6 +362,8 @@ protected:
 	MTL::RenderPassDescriptor* RenderPassDesc = nullptr;
 
 	TRefCountPtr<FMetalFence> CurrentEncoderFence;
+	MTLEventPtr TransientAliasingEvent;
+	uint64 TransientAliasingEventValue = 0;
 	uint64_t UploadSyncCounter = 0;
 	
 	bool bWithinRenderPass = false;

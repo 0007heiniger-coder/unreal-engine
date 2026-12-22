@@ -550,6 +550,12 @@ void FRenderAssetStreamingMipCalcTask::TryDropMips(TArray<int32>& PrioritizedRen
 	}
 }
 
+static TAutoConsoleVariable<int32> CVarStreamingMaxRetainedMipsMB(
+	TEXT("r.Streaming.MaxRetainedMipsMB"),
+	-1,
+	TEXT("Maximum MiB of extra non-wanted texture/mesh mips retained above wanted mips when streaming pool headroom exists (-1 = unlimited, 0 = release extra non-wanted mips while keeping 100% of visible/wanted mips)."),
+	ECVF_RenderThreadSafe);
+
 void FRenderAssetStreamingMipCalcTask::TryKeepMips(TArray<int32>& PrioritizedRenderAssets, int64& MemoryBudgeted, const int64 InMemoryBudget)
 {
 	TArray<FStreamingRenderAsset>& StreamingRenderAssets = StreamingManager.AsyncUnsafeStreamingRenderAssets;
@@ -853,10 +859,17 @@ void FRenderAssetStreamingMipCalcTask::UpdateBudgetedMips_Async()
 		PrioritizedRenderAssets.Sort(FCompareRenderAssetByRetentionPriority(StreamingRenderAssets));
 		PrioritizedMeshes.Sort(FCompareRenderAssetByRetentionPriority(StreamingRenderAssets));
 
-		TryKeepMips(PrioritizedRenderAssets, MemoryBudgeted, MemoryBudget);
+		const int32 MaxRetainedMB = CVarStreamingMaxRetainedMipsMB.GetValueOnAnyThread();
+		const int64 EffectiveRetainBudget = (MaxRetainedMB >= 0)
+			? FMath::Min(MemoryBudget, MemoryBudgeted + static_cast<int64>(MaxRetainedMB) * 1024LL * 1024LL)
+			: MemoryBudget;
+		TryKeepMips(PrioritizedRenderAssets, MemoryBudgeted, EffectiveRetainBudget);
 		if (bUseSeparatePoolForMeshes)
 		{
-			TryKeepMips(PrioritizedMeshes, MeshMemoryBudgeted, MeshMemoryBudget);
+			const int64 EffectiveMeshRetainBudget = (MaxRetainedMB >= 0)
+				? FMath::Min(MeshMemoryBudget, MeshMemoryBudgeted + static_cast<int64>(MaxRetainedMB) * 1024LL * 1024LL)
+				: MeshMemoryBudget;
+			TryKeepMips(PrioritizedMeshes, MeshMemoryBudgeted, EffectiveMeshRetainBudget);
 		}
 	}
 

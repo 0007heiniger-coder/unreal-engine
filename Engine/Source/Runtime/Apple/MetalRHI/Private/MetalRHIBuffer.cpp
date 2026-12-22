@@ -39,6 +39,18 @@ static TAutoConsoleVariable<int32> CVarAppleSiliconUnifiedBuffers(
 	TEXT("  1: Enabled (default on iOS)\n"),
 	ECVF_RenderThreadSafe);
 
+static TAutoConsoleVariable<int32> CVarAppleSiliconUnifiedStaticBuffers(
+	TEXT("r.AppleSilicon.UnifiedStaticBuffers"),
+#if PLATFORM_IOS
+	1,
+#else
+	0,
+#endif
+	TEXT("When enabled (1) alongside r.AppleSilicon.UnifiedBuffers on Apple Silicon UMA, allocate read-only BUF_Static non-UAV buffers in StorageModeShared so CreateUnifiedMemoryBufferInitializer writes directly with zero staging malloc/TransferBuffer peak RAM spike during map load.\n")
+	TEXT("  0: Off (StorageModePrivate + staging upload)\n")
+	TEXT("  1: Enabled (default on iOS)\n"),
+	ECVF_RenderThreadSafe);
+
 FMetalBufferData::~FMetalBufferData()
 {
     if (Data)
@@ -104,6 +116,14 @@ bool FMetalRHIBuffer::UsePrivateMemory() const
 		if (CVarMetalUMASharedDynamicBuffers.GetValueOnAnyThread() != 0 &&
 			EnumHasAnyFlags(GetUsage(), BUF_Dynamic | BUF_Volatile) &&
 			!EnumHasAnyFlags(GetUsage(), BUF_Static | BUF_UnorderedAccess | BUF_AccelerationStructure))
+		{
+			return false;
+		}
+
+		if (CVarAppleSiliconUnifiedStaticBuffers.GetValueOnAnyThread() != 0 &&
+			CVarAppleSiliconUnifiedBuffers.GetValueOnAnyThread() != 0 &&
+			EnumHasAnyFlags(GetUsage(), BUF_Static) &&
+			!EnumHasAnyFlags(GetUsage(), BUF_UnorderedAccess | BUF_AccelerationStructure))
 		{
 			return false;
 		}
@@ -764,7 +784,25 @@ FRHIBufferInitializer FMetalDynamicRHI::RHICreateBufferInitializer(FRHICommandLi
 				// Match stock behavior: Zeroed and Initializer consume the first lock, whereas Default and ResourceArray preserve bIsFirstLock.
 				Buffer->bIsFirstLock = false;
 			}
-			return UE::RHICore::CreateUnifiedMemoryBufferInitializer(RHICmdList, CreateDesc, Buffer, BackingBuffer->Contents());
+			FRHIBufferInitializer Initializer = UE::RHICore::CreateUnifiedMemoryBufferInitializer(RHICmdList, CreateDesc, Buffer, BackingBuffer->Contents());
+#if PLATFORM_IOS
+			if (CreateDesc.InitAction == ERHIBufferInitAction::ResourceArray && CreateDesc.Size > 0)
+			{
+				static TAtomic<uint64> GSinceTrimBytes(0);
+				const uint64 PrevSinceTrim = GSinceTrimBytes.AddExchange(CreateDesc.Size);
+				if (PrevSinceTrim + CreateDesc.Size >= (32ull * 1024ull * 1024ull))
+				{
+					GSinceTrimBytes.Store(0);
+PRAGMA_DISABLE_DEPRECATION_WARNINGS
+					if (GMalloc)
+					{
+						GMalloc->Trim(false);
+					}
+PRAGMA_ENABLE_DEPRECATION_WARNINGS
+				}
+			}
+#endif
+			return Initializer;
 		}
 
 		if (CreateDesc.InitialData && CreateDesc.Size > 0)

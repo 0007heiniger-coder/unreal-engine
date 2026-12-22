@@ -851,6 +851,7 @@ class FGenerateUniformProbeTraceTilesCS : public FGlobalShader
 		SHADER_PARAMETER(float, SupersampleDistanceFromCameraSq)
 		SHADER_PARAMETER(float, DownsampleDistanceFromCameraSq)
 		SHADER_PARAMETER(uint32, ForcedUniformLevel)
+		SHADER_PARAMETER(uint32, MaxProbesToTrace)
 		SHADER_PARAMETER_STRUCT_REF(FViewUniformShaderParameters, View)
 		SHADER_PARAMETER_STRUCT_INCLUDE(LumenRadianceCache::FRadianceCacheInterpolationParameters, RadianceCacheParameters)
 		RDG_BUFFER_ACCESS(IndirectArgs, ERHIAccess::IndirectArgs)
@@ -2416,7 +2417,7 @@ void UpdateRadianceCaches(
 				&& UE::PixelFormat::HasCapabilities(RadianceCacheState.ProbeWorldOffsetFormat, EPixelFormatCapabilities::TypedUAVStore))
 			{
 				FRDGBufferUAVRef ProbeWorldOffsetUAV = GraphBuilder.CreateUAV(FRDGBufferUAVDesc(ProbeWorldOffset[RadianceCacheIndex], RadianceCacheState.ProbeWorldOffsetFormat));
-				ProbeTraceDataNoBarrierUAV[RadianceCacheIndex] = GraphBuilder.CreateUAV(ProbeTraceData[RadianceCacheIndex], PF_A32B32G32R32F, ERDGUnorderedAccessViewFlags::SkipBarrier);
+				ProbeTraceDataNoBarrierUAV[RadianceCacheIndex] = GraphBuilder.CreateUAV(ProbeTraceData[RadianceCacheIndex], PF_A32B32G32R32F);
 
 				FComputeProbeWorldOffsetsCS::FParameters* PassParameters = GraphBuilder.AllocParameters<FComputeProbeWorldOffsetsCS::FParameters>();
 				PassParameters->RWProbeWorldOffset = ProbeWorldOffsetUAV;
@@ -2537,13 +2538,9 @@ void UpdateRadianceCaches(
 
 			if (RadianceProbeSH_PDF[RadianceCacheIndex] == nullptr)
 			{
+				// Always bind ProbeTraceData as SRV so RDG establishes visibility after ComputeProbeWorldOffsets
+				// modifies the packed float4 word before GenerateUniformProbeTraceTiles reads it.
 				FRDGBufferUAVRef ProbeTraceDataUAV = nullptr;
-				if (UE::PixelFormat::HasCapabilities(PF_A32B32G32R32F, EPixelFormatCapabilities::TypedUAVLoad))
-				{
-					// ComputeProbeWorldOffsets only modifies the bFirstTrace bit in probe trace data.
-					// GenerateUniformProbeTraceTiles doesn't use the bit so read from the SkipBarrier UAV to avoid sync
-					ProbeTraceDataUAV = ProbeTraceDataNoBarrierUAV[RadianceCacheIndex];
-				}
 
 				FGenerateUniformProbeTraceTilesCS::FParameters* PassParameters = GraphBuilder.AllocParameters<FGenerateUniformProbeTraceTilesCS::FParameters>();
 				PassParameters->RWProbeTraceTileAllocator = GraphBuilder.CreateUAV(FRDGBufferUAVDesc(ProbeTraceTileAllocator[RadianceCacheIndex], PF_R32_UINT));
@@ -2554,6 +2551,7 @@ void UpdateRadianceCaches(
 				PassParameters->SupersampleDistanceFromCameraSq = LumenRadianceCache::GetSupersampleDistanceFromCameraSq();
 				PassParameters->DownsampleDistanceFromCameraSq = GLumenRadianceCacheDownsampleDistanceFromCamera * GLumenRadianceCacheDownsampleDistanceFromCamera;
 				PassParameters->ForcedUniformLevel = GetForcedUniformTraceTileLevel();
+				PassParameters->MaxProbesToTrace = Setup.UpdateParameters.TempProbeAtlasSizeInProbes.X * Setup.UpdateParameters.TempProbeAtlasSizeInProbes.Y;
 
 				PassParameters->View = View.ViewUniformBuffer;
 				PassParameters->RadianceCacheParameters = RadianceCacheParameters;

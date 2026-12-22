@@ -85,12 +85,7 @@ static FAutoConsoleVariableRef CVarMacMetalDedicatedHeapThresholdMB(
 
 static FORCEINLINE bool ShouldPurgeMetalResourcesInPool()
 {
-#if PLATFORM_IOS
-	return __atomic_load_n(&GMetalResourcePurgeInPool, __ATOMIC_RELAXED) != 0
-		|| __atomic_load_n(&GIOSMetalTieredHeaps, __ATOMIC_RELAXED) != 0;
-#else
 	return __atomic_load_n(&GMetalResourcePurgeInPool, __ATOMIC_RELAXED) != 0;
-#endif
 }
 
 static FORCEINLINE bool CanSetMetalPurgeableState(MTL::Resource* Resource)
@@ -109,14 +104,7 @@ static FORCEINLINE bool EnsureMetalResourceNonVolatile(MTL::Resource* Resource)
 		return true;
 	}
 	const MTL::PurgeableState PrevState = Resource->setPurgeableState(MTL::PurgeableStateNonVolatile);
-	if (PrevState != MTL::PurgeableStateEmpty)
-	{
-		return true;
-	}
-	// On Apple Silicon Metal drivers, transitioning Empty -> NonVolatile succeeds and zeroes pages
-	// on next fault; verify the resource is now NonVolatile so we reuse without allocation churn,
-	// and only discard if a driver leaves it Empty.
-	return Resource->setPurgeableState(MTL::PurgeableStateKeepCurrent) == MTL::PurgeableStateNonVolatile;
+	return PrevState != MTL::PurgeableStateEmpty;
 }
 
 static MTL::Buffer* AcquireNonPurgedPooledBuffer(FMetalBufferPool& Pool, const FMetalPooledBufferArgs& Args)
@@ -2280,7 +2268,10 @@ MTLTexturePtr FMetalResourceHeap::CreateTexture(MTL::TextureDescriptor* Desc, FM
 		uint32 Alignment = SizeAndAlign.align;
 		uint32 BlockSize = Align(Size, Alignment);
 		const MTL::ResourceOptions NormalizedOptions = NormalizeHeapResourceOptions(Desc->resourceOptions());
-		auto BlockIt = FindOrAllocateBlock(BlockSize, Alignment, NormalizedOptions, EHeapPoolClass::Texture);
+		const EHeapPoolClass PoolClass = ((Desc->usage() & MTL::TextureUsageRenderTarget) != 0)
+			? EHeapPoolClass::RenderTarget
+			: EHeapPoolClass::Texture;
+		auto BlockIt = FindOrAllocateBlock(BlockSize, Alignment, NormalizedOptions, PoolClass);
 		MemoryBlock& Block = *BlockIt;
 	
 		check(Block.Resource == nil && Block.Size == BlockSize);

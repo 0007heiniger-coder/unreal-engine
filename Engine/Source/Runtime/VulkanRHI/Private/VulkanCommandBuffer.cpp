@@ -325,6 +325,9 @@ void FVulkanCommandBuffer::Begin(FVulkanQueryPool* OptionalQueryPool, VkRenderPa
 	}
 
 	ResetBoundShaderObject();
+	CurrentIndexBuffer = VK_NULL_HANDLE;
+	CurrentIndexBufferOffset = 0;
+	CurrentIndexType = VK_INDEX_TYPE_MAX_ENUM;
 
 	bNeedsFullDynamicStateUpdate = true;
 }
@@ -398,6 +401,9 @@ void FVulkanCommandBuffer::ResetCurrentState()
 	CurrentStencilRef = 0;
 
 	CurrentPipelineHandle = VK_NULL_HANDLE;
+	CurrentIndexBuffer = VK_NULL_HANDLE;
+	CurrentIndexBufferOffset = 0;
+	CurrentIndexType = VK_INDEX_TYPE_MAX_ENUM;
 
 	CurrentPushConstants.SetNumUninitialized(FVulkanBindlessDescriptorManager::RequiredPushDataSize / sizeof(uint32));
 	FMemory::Memset(CurrentPushConstants.GetData(), 0xFF, CurrentPushConstants.NumBytes());
@@ -538,6 +544,17 @@ void FVulkanCommandBuffer::BindComputeShaderObject(FVulkanShader* VulkanShader)
 	{
 		VulkanRHI::vkCmdBindShadersEXT(CommandBufferHandle, 1, &ShaderStage, &ShaderObjectHandle);
 		CurrentComputeShaderObject = ShaderObjectHandle;
+	}
+}
+
+void FVulkanCommandBuffer::BindIndexBuffer(VkBuffer BufferHandle, VkDeviceSize Offset, VkIndexType IndexType)
+{
+	if (CurrentIndexBuffer != BufferHandle || CurrentIndexBufferOffset != Offset || CurrentIndexType != IndexType)
+	{
+		VulkanRHI::vkCmdBindIndexBuffer(CommandBufferHandle, BufferHandle, Offset, IndexType);
+		CurrentIndexBuffer = BufferHandle;
+		CurrentIndexBufferOffset = Offset;
+		CurrentIndexType = IndexType;
 	}
 }
 

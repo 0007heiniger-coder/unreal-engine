@@ -41,7 +41,7 @@ static FAutoConsoleVariableRef CVarMetalSupportsIntermediateBackBuffer(
 static int32 GMetalCommandQueueSize = 5120; // This number is large due to texture streaming - currently each texture is its own command-buffer.
 // The whole MetalRHI needs to be changed to use MTLHeaps/MTLFences & reworked so that operations with the same synchronisation requirements are collapsed into a single blit command-encoder/buffer.
 #else
-static int32 GMetalCommandQueueSize = 0;
+static int32 GMetalCommandQueueSize = 1024;
 #endif
 
 #if METAL_DEBUG_OPTIONS
@@ -58,7 +58,11 @@ static FAutoConsoleVariableRef CVarMetalResourceDeferDeleteNumFrames(
 	TEXT("Debug option: set to the number of frames that must have passed before resource free-lists are processed and resources disposed of. (Default: 0, Off)"));
 #endif
 
+#if PLATFORM_IOS
+int32 GMetalResourcePurgeOnDelete = 0;
+#else
 int32 GMetalResourcePurgeOnDelete = 1;
+#endif
 static FAutoConsoleVariableRef CVarMetalResourcePurgeOnDelete(
 	TEXT("rhi.Metal.ResourcePurgeOnDelete"),
 	GMetalResourcePurgeOnDelete,

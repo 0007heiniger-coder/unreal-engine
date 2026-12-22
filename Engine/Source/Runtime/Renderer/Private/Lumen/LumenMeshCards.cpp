@@ -443,8 +443,8 @@ void Lumen::UpdateCardSceneBuffer(FRDGBuilder& GraphBuilder, FRDGScatterUploadBu
 		{
 			const int32 NumCardEntries = LumenSceneData.Cards.Num();
 			const uint32 CardSceneNumFloat4s = NumCardEntries * FLumenCardGPUData::DataStrideInFloat4s;
-			const uint32 CardSceneNumBytes = FMath::DivideAndRoundUp(CardSceneNumFloat4s, 16384u) * 16384 * sizeof(FVector4f);
-			CardBuffer = ResizeStructuredBufferIfNeeded(GraphBuilder, LumenSceneData.CardBuffer, FMath::RoundUpToPowerOfTwo(CardSceneNumFloat4s) * sizeof(FVector4f), TEXT("Lumen.Cards"));
+			const uint32 CardSceneNumBytes = FMath::Max<uint32>(16384u * sizeof(FVector4f), FMath::DivideAndRoundUp(CardSceneNumFloat4s, 16384u) * 16384u * sizeof(FVector4f));
+			CardBuffer = ResizeStructuredBufferIfNeeded(GraphBuilder, LumenSceneData.CardBuffer, CardSceneNumBytes, TEXT("Lumen.Cards"));
 			FrameTemporaries.CardBufferSRV = GraphBuilder.CreateSRV(CardBuffer);
 		}
 

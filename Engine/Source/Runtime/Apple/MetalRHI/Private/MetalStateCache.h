@@ -168,6 +168,9 @@ public:
 	void CommitResourceTable(EMetalShaderStages const Frequency, MTL::FunctionType const Type, FMetalCommandEncoder& CommandEncoder);
 	void StartRenderPass(const FRHIRenderPassInfo& Info, FMetalQueryBufferRef QueryBuffer, MTL::RenderPassDescriptor* InDesc, bool bInIsParallelContext, bool bInIsParallelParent = false);
 	void EndRenderPass();
+#if METAL_USE_METAL_SHADER_CONVERTER
+	void ClearStageResidency(EMetalShaderStages const Frequency);
+#endif
 	
 	FMetalShaderParameterCache& GetShaderParameters(EMetalShaderStages const Stage) { return ShaderParameters[Stage]; }
 	FLinearColor const& GetBlendFactor() const { return BlendFactor; }

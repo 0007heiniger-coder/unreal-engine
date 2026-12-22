@@ -85,6 +85,9 @@ struct FMetalShaderData
 
     /** Index of the function (in the library) pointing to the function requested by the user (when GetCompiledFunction() is called with an explicit index). */
     uint32 LibraryFunctionIndex = -1;
+
+    /** Guards async newFunction completion callbacks against re-inserting freed libraries into the global compiled shader cache. */
+    TSharedPtr<TAtomic<bool>, ESPMode::ThreadSafe> AsyncAliveToken = MakeShared<TAtomic<bool>, ESPMode::ThreadSafe>(true);
 };
 
 template<typename BaseResourceType, int32 ShaderType>
@@ -113,11 +116,20 @@ public:
 	 *  while the FRHIShader may still be alive (held by materials, PSO cache, etc.). */
 	virtual void ReleaseMetalObjects()
 	{
+		if (AsyncAliveToken.IsValid())
+		{
+			AsyncAliveToken->Store(false);
+		}
 		FWriteScopeLock WriteLock(FunctionsLock);
 		for (const auto& Entry : Functions)
 		{
 			FMetalCompiledShaderKey Key(SourceLen, SourceCRC, bIsExtendedBytecode, LibrarySeed, Entry.Key);
 			GetMetalCompiledShaderCache().Remove(Key);
+		}
+		if (SourceLen != 0 || SourceCRC != 0)
+		{
+			FMetalCompiledShaderKey DefaultKey(SourceLen, SourceCRC, bIsExtendedBytecode, LibrarySeed, 0);
+			GetMetalCompiledShaderCache().Remove(DefaultKey);
 		}
 		Library.reset();
 		Functions.Empty();
@@ -467,6 +479,7 @@ void TMetalBaseShader<BaseResourceType, ShaderType>::Init(const FRHICreateShader
 template<typename BaseResourceType, int32 ShaderType>
 void TMetalBaseShader<BaseResourceType, ShaderType>::Destroy()
 {
+    ReleaseMetalObjects();
     if(MetalCodeNSString)
     {
         MetalCodeNSString->release();
@@ -583,10 +596,19 @@ MTLFunctionPtr TMetalBaseShader<BaseResourceType, ShaderType>::GetCompiledFuncti
 
 	if (bAsync)
 	{
-		const std::function<void(MTL::Function* pFunction, NS::Error* pError)> Handler = [Key, this, LogFunctionError](MTL::Function* NewFunction, NS::Error* Error)
+		TSharedPtr<TAtomic<bool>, ESPMode::ThreadSafe> AliveToken = AsyncAliveToken;
+		MTLLibraryPtr RetainedLibrary = Library;
+		const std::function<void(MTL::Function* pFunction, NS::Error* pError)> Handler = [Key, AliveToken, RetainedLibrary](MTL::Function* NewFunction, NS::Error* Error)
 		{
-			LogFunctionError(NewFunction, Error);
-			GetMetalCompiledShaderCache().Add(Key, Library, NS::RetainPtr(NewFunction));
+			if (NewFunction == nullptr)
+			{
+				UE_LOGF(LogMetal, Error, "Failed to create async function: %ls", Error ? *NSStringToFString(Error->description()) : TEXT("unknown"));
+				return;
+			}
+			if (AliveToken.IsValid() && AliveToken->Load())
+			{
+				GetMetalCompiledShaderCache().Add(Key, RetainedLibrary, NS::RetainPtr(NewFunction));
+			}
 		};
 
 		NS::Array* FunctionNames = Library->functionNames();

@@ -1035,14 +1035,16 @@ void FMallocBinned2::Trim(bool bTrimThreadCaches)
 				Private::FreeBundles(*this, Node, PoolIndex);
 			}
 		}
+	}
 
 #if !UE_USE_VERYLARGEPAGEALLOCATOR
+	{
 		UE::TUniqueLock Lock(ExternalAllocMutex);
-		// this cache is recycled anyway, if you need to trim it based on being OOM, it's already too late.
+		// Always drain cached OS pages even when bTrimThreadCaches == false (e.g. from iOS memory-warning
+		// or render-thread mesh-upload paths while the game thread is busy inside LoadMap).
 		CachedOSPageAllocator.FreeAll(&ExternalAllocMutex);
-#endif
-		//UE_LOGF(LogTemp, Display, "Trim CachedOSPageAllocator = %6.2fms", 1000.0f * float(FPlatformTime::Seconds() - StartTime));
 	}
+#endif
 }
 
 void FMallocBinned2::FlushCurrentThreadCacheInternal(bool bNewEpochOnly)

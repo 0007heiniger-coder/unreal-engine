@@ -456,8 +456,14 @@ void MainPS(
 	float4 SvPosition : SV_POSITION
 #if DIM_APPLY_DIFFUSE_INDIRECT
 #if ENABLE_DUAL_SRC_BLENDING
+	#if DIM_APPLY_DIFFUSE_INDIRECT == DIM_APPLY_DIFFUSE_INDIRECT_SCREEN_PROBE_GATHER
+	// Lumen handles material AO internally (FinalAmbientOcclusion == 1.0f) and binds plain One/One additive blending,
+	// so omit the unused SV_Target1 dual-source output (avoids shader/blend mismatch on Metal and skips SceneColor copy on Android).
+	, out float4 OutAddColor      : SV_Target0
+	#else
 	, out float4 OutAddColor      DUAL_SOURCE_BLENDING_SLOT(0) : SV_Target0
 	, out float4 OutMultiplyColor DUAL_SOURCE_BLENDING_SLOT(1) : SV_Target1
+	#endif
 #else
 	, out float4 OutColor 		  : SV_Target0
 #if SSS_SUPPORT_SEPARATED_SUBSURFACE_DIFFUSE
@@ -702,7 +708,9 @@ void MainPS(
 	}
 	#endif
 
+#if !(ENABLE_DUAL_SRC_BLENDING && DIM_APPLY_DIFFUSE_INDIRECT == DIM_APPLY_DIFFUSE_INDIRECT_SCREEN_PROBE_GATHER)
 	OutMultiplyColor = FinalAmbientOcclusion;
+#endif
 
 	#if !ENABLE_DUAL_SRC_BLENDING && DIM_APPLY_DIFFUSE_INDIRECT
 	OutColor = SceneColor * OutMultiplyColor + OutAddColor;

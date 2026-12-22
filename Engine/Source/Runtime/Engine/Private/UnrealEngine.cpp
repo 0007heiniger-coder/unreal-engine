@@ -1848,6 +1848,9 @@ static void EngineMemoryWarningHandler(const FGenericMemoryWarningContext& Gener
 #if PLATFORM_IOS
 	if (CVarIOSEnableActiveMemoryWarningTrim.GetValueOnAnyThread() != 0 && !GIsEditor && !IsEngineExitRequested())
 	{
+		// Immediately flush thread-safe allocator OS page caches even if the Game Thread is blocked inside LoadMap.
+		FMemory::Trim(false);
+
 		// Only Darwin CRITICAL pressure triggers critical full-GC/RHI-flush escalation;
 		// UIKit warnings (when status is Unknown/Nominal) and Darwin WARN run warning-level trim.
 		const FGenericPlatformMemoryStats::EMemoryPressureStatus PressureStatus = FIOSPlatformMemory::GetMemoryPressureStatus();

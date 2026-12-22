@@ -101,6 +101,28 @@ public:
 		BeginEvents.Reset();
 		Destination.Append(MoveTemp(EventStream));
 	}
+
+	// Keep one FMetalBufferPtr lease per unique FMetalTempAllocator MTL::Buffer slab for the full
+	// GPU lifetime of this command buffer (released in ~FMetalCommandBuffer after GPU completion),
+	// preventing FMetalTempAllocator::Cleanup() from recycling or freeing slabs referenced by
+	// parallel render passes or pipelined frames.
+	void RetainTempBuffer(const FMetalBufferPtr& Buffer)
+	{
+		if (!Buffer || !Buffer->GetMTLBuffer())
+		{
+			return;
+		}
+		MTL::Buffer* RawMTLBuffer = Buffer->GetMTLBuffer();
+		FScopeLock Lock(&RetainedTempBuffersCS);
+		for (const FMetalBufferPtr& Existing : RetainedTempBuffers)
+		{
+			if (Existing->GetMTLBuffer() == RawMTLBuffer)
+			{
+				return;
+			}
+		}
+		RetainedTempBuffers.Add(Buffer);
+	}
 	
 	TArray<FMetalRHIRenderQuery*> TimestampQueries;
 	TArray<FMetalRHIRenderQuery*> OcclusionQueries;
@@ -119,4 +141,6 @@ public:
 private:
     MTL::CommandBuffer* CommandBuffer;
     EMetalQueueType QueueType;
+	FCriticalSection RetainedTempBuffersCS;
+	TArray<FMetalBufferPtr, TInlineAllocator<16>> RetainedTempBuffers;
 };

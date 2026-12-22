@@ -21,6 +21,7 @@ SkeletalMeshUpdate.cpp: Helpers to stream in and out skeletal mesh LODs.
 #include "Streaming/IoStoreStreamingMetadata.h"
 
 extern int32 GStreamingMaxReferenceChecks;
+extern void UnregisterSkeletalShadowSubBoundsData(const FSkeletalMeshLODRenderData* LODData);
 
 template class TRenderAssetUpdate<FSkelMeshUpdateContext>;
 
@@ -357,6 +358,7 @@ void FSkeletalMeshStreamOut::ReleaseBuffers(const FContext& Context)
 			{
 				FSkeletalMeshLODRenderData& LODResource = *Context.LODResourcesView[LODIndex];
 				FStaticMeshVertexBuffers& VBs = LODResource.StaticVertexBuffers;
+				UnregisterSkeletalShadowSubBoundsData(&LODResource);
 				LODResource.DecrementMemoryStats();
 				VBs.StaticMeshVertexBuffer.ReleaseRHIForStreaming(Batcher);
 				VBs.PositionVertexBuffer.ReleaseRHIForStreaming(Batcher);

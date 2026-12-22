@@ -2160,9 +2160,13 @@ struct FDynamicShadowsTaskData
 		TArray<uint64, TInlineAllocator<32>> SectionMasks;
 		int32 EvaluatedLODIndex = INDEX_NONE;
 	};
-	// Per-frame thread-safe cache of conservative world-space skeletal cluster sub-bounds keyed by PrimitiveIndex.
-	FRWLock SkeletalSubBoundsCacheLock;
-	TMap<int32, FSkeletalSubBoundsCacheEntry> SkeletalSubBoundsCache;
+	// Per-frame lock-free cache of immutable conservative world-space skeletal cluster sub-bounds indexed by PrimitiveIndex.
+	// Cache hits perform a single acquire load with zero locks, zero map lookups, and zero array copies.
+	TUniquePtr<std::atomic<const FSkeletalSubBoundsCacheEntry*>[]> SkeletalSubBoundsSlots;
+	int32 NumSkeletalSubBoundsSlots = 0;
+	FCriticalSection SkeletalSubBoundsAllocLock;
+	TArray<TUniquePtr<FSkeletalSubBoundsCacheEntry>> SkeletalSubBoundsOwned;
+	TMap<int32, TUniquePtr<FSkeletalSubBoundsCacheEntry>> SkeletalSubBoundsOverflow;
 
 	// Generated from prepare task
 	TArray<FProjectedShadowInfo*, SceneRenderingAllocator> PreShadows;
@@ -2247,6 +2251,17 @@ struct FDynamicShadowsTaskData
 		// a runtime reflection capture, which use a different more aggressive screen culling size.  All views in such a scene renderer will
 		// have the same flags set.
 		MinScreenBoundsRadiusSquared = ScreenVisibilityGetMinScreenBoundsRadiusSquared(Views[0]);
+
+		const int32 NumScenePrimitives = Scene ? Scene->Primitives.Num() : 0;
+		if (NumScenePrimitives > 0)
+		{
+			SkeletalSubBoundsSlots = MakeUnique<std::atomic<const FSkeletalSubBoundsCacheEntry*>[]>(NumScenePrimitives);
+			NumSkeletalSubBoundsSlots = NumScenePrimitives;
+			for (int32 SlotIdx = 0; SlotIdx < NumScenePrimitives; ++SlotIdx)
+			{
+				SkeletalSubBoundsSlots[SlotIdx].store(nullptr, std::memory_order_relaxed);
+			}
+		}
 	}
 
 	~FDynamicShadowsTaskData()
@@ -5170,45 +5185,75 @@ void BuildLightViewFrustumConvexHulls(const FVector& LightOrigin, const TArray<F
 	}
 }
 
-static bool GetOrEvaluateSkeletalShadowSubBounds(
+static const FDynamicShadowsTaskData::FSkeletalSubBoundsCacheEntry* GetOrEvaluateSkeletalShadowSubBounds(
 	FDynamicShadowsTaskData& TaskData,
-	const FPrimitiveSceneInfo* PrimitiveSceneInfo,
-	TArray<FBoxSphereBounds, TInlineAllocator<32>>& OutSubBounds,
-	TArray<uint64, TInlineAllocator<32>>& OutSectionMasks,
-	int32& OutEvaluatedLODIndex)
+	const FPrimitiveSceneInfo* PrimitiveSceneInfo)
 {
-	OutSubBounds.Reset();
-	OutSectionMasks.Reset();
-	OutEvaluatedLODIndex = INDEX_NONE;
 	if (CVarShadowSkeletalSubBoundsCulling.GetValueOnAnyThread() == 0 || !PrimitiveSceneInfo || !PrimitiveSceneInfo->Proxy)
 	{
-		return false;
+		return nullptr;
 	}
 
+	static const FDynamicShadowsTaskData::FSkeletalSubBoundsCacheEntry GEmptySkeletalSubBoundsSentinel{};
 	const int32 PrimIdx = PrimitiveSceneInfo->GetIndex();
+	const bool bHasDirectSlot = (PrimIdx >= 0 && PrimIdx < TaskData.NumSkeletalSubBoundsSlots);
+	if (bHasDirectSlot)
 	{
-		FRWScopeLock ReadLock(TaskData.SkeletalSubBoundsCacheLock, SLT_ReadOnly);
-		if (const FDynamicShadowsTaskData::FSkeletalSubBoundsCacheEntry* Cached = TaskData.SkeletalSubBoundsCache.Find(PrimIdx))
+		if (const FDynamicShadowsTaskData::FSkeletalSubBoundsCacheEntry* Cached = TaskData.SkeletalSubBoundsSlots[PrimIdx].load(std::memory_order_acquire))
 		{
-			OutSubBounds = Cached->Bounds;
-			OutSectionMasks = Cached->SectionMasks;
-			OutEvaluatedLODIndex = Cached->EvaluatedLODIndex;
-			return !OutSubBounds.IsEmpty();
+			return Cached->Bounds.IsEmpty() ? nullptr : Cached;
+		}
+	}
+	else
+	{
+		FScopeLock Lock(&TaskData.SkeletalSubBoundsAllocLock);
+		if (const TUniquePtr<FDynamicShadowsTaskData::FSkeletalSubBoundsCacheEntry>* Found = TaskData.SkeletalSubBoundsOverflow.Find(PrimIdx))
+		{
+			return (*Found && !(*Found)->Bounds.IsEmpty()) ? Found->Get() : nullptr;
 		}
 	}
 
-	FDynamicShadowsTaskData::FSkeletalSubBoundsCacheEntry Computed;
-	EvaluateSkeletalProxyShadowSubBoundsWorld(PrimitiveSceneInfo->Proxy, Computed.Bounds, Computed.SectionMasks, Computed.EvaluatedLODIndex);
+	TUniquePtr<FDynamicShadowsTaskData::FSkeletalSubBoundsCacheEntry> Computed = MakeUnique<FDynamicShadowsTaskData::FSkeletalSubBoundsCacheEntry>();
+	EvaluateSkeletalProxyShadowSubBoundsWorld(PrimitiveSceneInfo->Proxy, Computed->Bounds, Computed->SectionMasks, Computed->EvaluatedLODIndex);
 
+	const FDynamicShadowsTaskData::FSkeletalSubBoundsCacheEntry* ResultPtr = nullptr;
+	if (Computed->Bounds.IsEmpty())
 	{
-		FRWScopeLock WriteLock(TaskData.SkeletalSubBoundsCacheLock, SLT_Write);
-		TaskData.SkeletalSubBoundsCache.FindOrAdd(PrimIdx) = Computed;
+		if (bHasDirectSlot)
+		{
+			const FDynamicShadowsTaskData::FSkeletalSubBoundsCacheEntry* Expected = nullptr;
+			TaskData.SkeletalSubBoundsSlots[PrimIdx].compare_exchange_strong(Expected, &GEmptySkeletalSubBoundsSentinel, std::memory_order_release, std::memory_order_acquire);
+		}
+		else
+		{
+			FScopeLock Lock(&TaskData.SkeletalSubBoundsAllocLock);
+			TaskData.SkeletalSubBoundsOverflow.FindOrAdd(PrimIdx) = MoveTemp(Computed);
+		}
+		return nullptr;
 	}
 
-	OutSubBounds = MoveTemp(Computed.Bounds);
-	OutSectionMasks = MoveTemp(Computed.SectionMasks);
-	OutEvaluatedLODIndex = Computed.EvaluatedLODIndex;
-	return !OutSubBounds.IsEmpty();
+	if (bHasDirectSlot)
+	{
+		FScopeLock Lock(&TaskData.SkeletalSubBoundsAllocLock);
+		if (const FDynamicShadowsTaskData::FSkeletalSubBoundsCacheEntry* Existing = TaskData.SkeletalSubBoundsSlots[PrimIdx].load(std::memory_order_acquire))
+		{
+			return Existing->Bounds.IsEmpty() ? nullptr : Existing;
+		}
+		ResultPtr = Computed.Get();
+		TaskData.SkeletalSubBoundsOwned.Add(MoveTemp(Computed));
+		TaskData.SkeletalSubBoundsSlots[PrimIdx].store(ResultPtr, std::memory_order_release);
+		return ResultPtr;
+	}
+	else
+	{
+		FScopeLock Lock(&TaskData.SkeletalSubBoundsAllocLock);
+		TUniquePtr<FDynamicShadowsTaskData::FSkeletalSubBoundsCacheEntry>& Slot = TaskData.SkeletalSubBoundsOverflow.FindOrAdd(PrimIdx);
+		if (!Slot)
+		{
+			Slot = MoveTemp(Computed);
+		}
+		return (!Slot->Bounds.IsEmpty()) ? Slot.Get() : nullptr;
+	}
 }
 
 bool IntersectsConvexHulls(FLightViewFrustumConvexHulls const& ConvexHulls, FBoxSphereBounds const& Bounds)
@@ -5841,11 +5886,11 @@ void FSceneRenderer::CreateWholeSceneProjectedShadow(
 								int32 VisibleSectionLOD = INDEX_NONE;
 								if ((StaticOcclusionData != nullptr || bIsRectLight || bHasFiniteLightSphere) && Bounds.BoxExtent.GetMax() >= 100.0)
 								{
-									TArray<FBoxSphereBounds, TInlineAllocator<32>> SubBounds;
-									TArray<uint64, TInlineAllocator<32>> SectionMasks;
-									int32 EvaluatedLODIndex = INDEX_NONE;
-									if (GetOrEvaluateSkeletalShadowSubBounds(TaskData, PrimitiveSceneInfo, SubBounds, SectionMasks, EvaluatedLODIndex))
+									if (const FDynamicShadowsTaskData::FSkeletalSubBoundsCacheEntry* CachedSub = GetOrEvaluateSkeletalShadowSubBounds(TaskData, PrimitiveSceneInfo))
 									{
+										const TConstArrayView<FBoxSphereBounds> SubBounds(CachedSub->Bounds);
+										const TConstArrayView<uint64> SectionMasks(CachedSub->SectionMasks);
+										const int32 EvaluatedLODIndex = CachedSub->EvaluatedLODIndex;
 										uint8 CombinedFaceMask = 0u;
 										uint64 CombinedSectionMask = 0ull;
 										const double PaddedLightRadiusSq = bHasFiniteLightSphere ? FMath::Square(LightBoundingSphere.W + 16.0) : 0.0;
@@ -6773,11 +6818,11 @@ struct FGatherShadowPrimitivesPacket
 					// Refine large GPU-skinned skeletal meshes (e.g. wide canopy/forest rigs) against cascade frustum & split-near extrusion.
 					if (bShadowRelevance && !bScreenSpaceSizeCulled && PrimitiveBounds.BoxExtent.GetMax() >= 150.0)
 					{
-						TArray<FBoxSphereBounds, TInlineAllocator<32>> SubBounds;
-						TArray<uint64, TInlineAllocator<32>> SectionMasks;
-						int32 EvaluatedLODIndex = INDEX_NONE;
-						if (GetOrEvaluateSkeletalShadowSubBounds(TaskData, PrimitiveSceneInfo, SubBounds, SectionMasks, EvaluatedLODIndex))
+						if (const FDynamicShadowsTaskData::FSkeletalSubBoundsCacheEntry* CachedSub = GetOrEvaluateSkeletalShadowSubBounds(TaskData, PrimitiveSceneInfo))
 						{
+							const TConstArrayView<FBoxSphereBounds> SubBounds(CachedSub->Bounds);
+							const TConstArrayView<uint64> SectionMasks(CachedSub->SectionMasks);
+							const int32 EvaluatedLODIndex = CachedSub->EvaluatedLODIndex;
 							const bool bCheckSplitNear =
 								ProjectedShadowInfo->CascadeSettings.ShadowSplitIndex > 0
 								&& LightDirection.Z < -0.05
@@ -7630,20 +7675,38 @@ void FSceneRenderer::AllocateShadowDepthTargets(FDynamicShadowsTaskData& TaskDat
 
 	FRHICommandList& RHICmdList = *TaskData.RHICmdListForAllocateTargets;
 
-	if (ShadowArrays.CachedPreShadows.Num() > 0)
 	{
-		if (!Scene->PreShadowCacheDepthZ)
+		static FCriticalSection GPreShadowCacheFrameLock;
+		static TMap<const FScene*, uint32> GPreShadowCacheLastUsedFrame;
+		if (ShadowArrays.CachedPreShadows.Num() > 0)
 		{
-			FPooledRenderTargetDesc Desc(FPooledRenderTargetDesc::Create2DDesc(GetPreShadowCacheTextureResolution(FeatureLevel), PF_ShadowDepth, FClearValueBinding::None, TexCreate_None, TexCreate_DepthStencilTargetable | TexCreate_ShaderResource, false));
-			GRenderTargetPool.FindFreeElement(RHICmdList, Desc, Scene->PreShadowCacheDepthZ, TEXT("PreShadowCacheDepthZ"));
-		}
+			{
+				FScopeLock Lock(&GPreShadowCacheFrameLock);
+				GPreShadowCacheLastUsedFrame.Add(Scene, ViewFamily.FrameNumber);
+			}
+			if (!Scene->PreShadowCacheDepthZ)
+			{
+				FPooledRenderTargetDesc Desc(FPooledRenderTargetDesc::Create2DDesc(GetPreShadowCacheTextureResolution(FeatureLevel), PF_ShadowDepth, FClearValueBinding::None, TexCreate_None, TexCreate_DepthStencilTargetable | TexCreate_ShaderResource, false));
+				GRenderTargetPool.FindFreeElement(RHICmdList, Desc, Scene->PreShadowCacheDepthZ, TEXT("PreShadowCacheDepthZ"));
+			}
 
-		SortedShadowsForShadowDepthPass.PreshadowCache.RenderTargets.DepthTarget = Scene->PreShadowCacheDepthZ;
-		for (int32 ShadowIndex = 0; ShadowIndex < ShadowArrays.CachedPreShadows.Num(); ShadowIndex++)
+			SortedShadowsForShadowDepthPass.PreshadowCache.RenderTargets.DepthTarget = Scene->PreShadowCacheDepthZ;
+			for (int32 ShadowIndex = 0; ShadowIndex < ShadowArrays.CachedPreShadows.Num(); ShadowIndex++)
+			{
+				FProjectedShadowInfo* ProjectedShadowInfo = ShadowArrays.CachedPreShadows[ShadowIndex];
+				ProjectedShadowInfo->RenderTargets.DepthTarget = Scene->PreShadowCacheDepthZ.GetReference();
+				SortedShadowsForShadowDepthPass.PreshadowCache.Shadows.Add(ProjectedShadowInfo);
+			}
+		}
+		else if (Scene->PreShadowCacheDepthZ && Scene->CachedPreshadows.IsEmpty())
 		{
-			FProjectedShadowInfo* ProjectedShadowInfo = ShadowArrays.CachedPreShadows[ShadowIndex];
-			ProjectedShadowInfo->RenderTargets.DepthTarget = Scene->PreShadowCacheDepthZ.GetReference();
-			SortedShadowsForShadowDepthPass.PreshadowCache.Shadows.Add(ProjectedShadowInfo);
+			FScopeLock Lock(&GPreShadowCacheFrameLock);
+			uint32& LastUsedFrame = GPreShadowCacheLastUsedFrame.FindOrAdd(Scene, ViewFamily.FrameNumber);
+			if ((ViewFamily.FrameNumber - LastUsedFrame) > 120u)
+			{
+				Scene->PreShadowCacheDepthZ.SafeRelease();
+				GPreShadowCacheLastUsedFrame.Remove(Scene);
+			}
 		}
 	}
 

@@ -159,7 +159,7 @@ namespace UE::IOSJetsamMemory::Private
 		double LastPollTimeSeconds = 0.0;
 
 		FManagedIntCVarState PoolSizeCVar{ TEXT("r.Streaming.PoolSize") };
-		FManagedIntCVarState MetalPurgeCVar{ TEXT("rhi.Metal.ResourcePurgeInPool") };
+		FManagedIntCVarState MaxRetainedMipsCVar{ TEXT("r.Streaming.MaxRetainedMipsMB") };
 		FManagedIntCVarState VerseHeapMinTriggerCVar{ TEXT("verse.HeapMinimumTrigger") };
 
 		void EnsureDelegatesBound()
@@ -196,7 +196,7 @@ namespace UE::IOSJetsamMemory::Private
 		void SnapshotAll()
 		{
 			PoolSizeCVar.Snapshot();
-			MetalPurgeCVar.Snapshot();
+			MaxRetainedMipsCVar.Snapshot();
 			VerseHeapMinTriggerCVar.Snapshot();
 
 			// Capture the effective streaming pool baseline ONCE on entry into contraction so
@@ -227,7 +227,7 @@ namespace UE::IOSJetsamMemory::Private
 		void RestoreAll()
 		{
 			PoolSizeCVar.Restore();
-			MetalPurgeCVar.Restore();
+			MaxRetainedMipsCVar.Restore();
 			VerseHeapMinTriggerCVar.Restore();
 			bContracted = false;
 			bHasCapturedPoolBaseline = false;
@@ -289,7 +289,14 @@ namespace UE::IOSJetsamMemory::Private
 			}
 
 			// Always enable zero-visual-impact memory reclamation controls under pressure.
-			MetalPurgeCVar.ApplyInt(1);
+			// Reclaiming extra non-wanted retained mips preserves 100% of visible/wanted mips.
+			if (MaxRetainedMipsCVar.bHasSnapshot)
+			{
+				MaxRetainedMipsCVar.ApplyInt(0);
+			}
+			// NOTE: Do NOT force rhi.Metal.ResourcePurgeInPool=1 under memory warnings: marking
+			// pooled Metal buffers/textures Volatile during active rendering lets Darwin evict
+			// backing pages to Empty and trigger IOGPU hangs under heavy scenes.
 			if (VerseHeapMinTriggerCVar.bHasSnapshot && VerseHeapMinTriggerCVar.SavedIntValue > 0)
 			{
 				const int32 TargetVerseTrigger = (Tier == EPressureTier::CriticalOrBackground)

@@ -67,16 +67,29 @@ namespace
 	FRWLock GSkeletalShadowSubBoundsLock;
 	TMap<const FSkeletalMeshLODRenderData*, TSharedPtr<FSkeletalShadowSubBoundsData>> GSkeletalShadowSubBoundsMap;
 
-	void UnregisterSkeletalShadowSubBoundsData(const FSkeletalMeshLODRenderData* LODData)
+	bool HasSkeletalShadowSubBoundsData(const FSkeletalMeshLODRenderData* LODData)
 	{
 		if (!LODData)
 		{
-			return;
+			return false;
 		}
-		FRWScopeLock WriteLock(GSkeletalShadowSubBoundsLock, SLT_Write);
-		GSkeletalShadowSubBoundsMap.Remove(LODData);
+		FRWScopeLock ReadLock(GSkeletalShadowSubBoundsLock, SLT_ReadOnly);
+		return GSkeletalShadowSubBoundsMap.Contains(LODData);
 	}
+}
 
+void UnregisterSkeletalShadowSubBoundsData(const FSkeletalMeshLODRenderData* LODData)
+{
+	if (!LODData)
+	{
+		return;
+	}
+	FRWScopeLock WriteLock(GSkeletalShadowSubBoundsLock, SLT_Write);
+	GSkeletalShadowSubBoundsMap.Remove(LODData);
+}
+
+namespace
+{
 	void BuildAndRegisterSkeletalShadowSubBoundsData(const FSkeletalMeshLODRenderData& LODData, const USkinnedAsset* Owner)
 	{
 		if (LODData.StaticVertexBuffers.PositionVertexBuffer.GetVertexData() == nullptr)
@@ -676,7 +689,10 @@ void FSkeletalMeshLODRenderData::InitResources(bool bNeedsVertexColors, int32 LO
 {
 	const FName OwnerName(USkinnedAsset::GetLODPathName(Owner, LODIndex));
 
-	BuildAndRegisterSkeletalShadowSubBoundsData(*this, Owner);
+	if (!HasSkeletalShadowSubBoundsData(this))
+	{
+		BuildAndRegisterSkeletalShadowSubBoundsData(*this, Owner);
+	}
 
 	if (bStreamedDataInlined)
 	{

@@ -212,7 +212,11 @@ void FRDGBufferPool::ReleaseRHI()
 
 void FRDGBufferPool::TickPoolElements()
 {
+#if PLATFORM_IOS || PLATFORM_ANDROID
+	const uint32 kFramesUntilRelease = 12;
+#else
 	const uint32 kFramesUntilRelease = 30;
+#endif
 
 	int32 BufferIndex = 0;
 	int32 NumReleasedBuffers = 0;

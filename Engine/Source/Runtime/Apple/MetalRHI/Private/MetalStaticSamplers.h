@@ -24,6 +24,7 @@ public:
 	~FMetalStaticSamplers();
 
 	uint64 GetGPUAddress() const;
+	MTL::Buffer* GetMTLBuffer() const { return StaticSamplersTable ? StaticSamplersTable->GetMTLBuffer() : nullptr; }
 
 private:
 	static const uint32 MAX_STATIC_SAMPLERS = 6;

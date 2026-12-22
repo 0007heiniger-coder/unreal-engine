@@ -43,7 +43,7 @@ int32 GIOSMetalPrivateRenderTargets = !WITH_IOS_SIMULATOR;
 FAutoConsoleVariableRef CVarIOSMetalPrivateRenderTargets(
 	TEXT("r.IOS.MetalPrivateRenderTargets"),
 	GIOSMetalPrivateRenderTargets,
-	TEXT("When enabled (1) on iOS, allocate GPU-only render targets, depth/stencil targets, resolve targets, and non-CPU-accessible UAV textures with StorageModePrivate to unlock Apple Silicon lossless compression (DCC) and isolate them from Shared buffer slabs. Default: 1 on iOS devices."),
+	TEXT("When enabled (1) on iOS, allocate GPU-only render targets, depth/stencil targets, resolve targets, and non-CPU-accessible UAV textures with StorageModePrivate to unlock Apple Silicon lossless compression (DCC) and prevent Shared-RT GPU hangs on iOS 26+. Default: 1 on iOS devices."),
 	ECVF_RenderThreadSafe);
 #endif
 
@@ -467,7 +467,7 @@ FMetalTextureCreateDesc::FMetalTextureCreateDesc(FMetalDevice& Device, FRHITextu
 			Desc->setStorageMode(MTL::StorageModePrivate);
 			Desc->setResourceOptions((MTL::ResourceOptions)(MTL::ResourceCPUCacheModeDefaultCache | MTL::ResourceStorageModePrivate));
 #else
-			const bool bUsePrivateRT = (GIOSMetalPrivateRenderTargets != 0) && !EnumHasAnyFlags(InDesc.Flags, TexCreate_CPUWritable | TexCreate_Presentable);
+			const bool bUsePrivateRT = (GIOSMetalPrivateRenderTargets != 0) && !EnumHasAnyFlags(InDesc.Flags, TexCreate_CPUWritable | TexCreate_CPUReadback | TexCreate_Presentable);
 			if (GMetalForceIOSTexturesShared && !bUsePrivateRT)
 			{
 				Desc->setStorageMode(MTL::StorageModeShared);
@@ -490,7 +490,7 @@ FMetalTextureCreateDesc::FMetalTextureCreateDesc(FMetalDevice& Device, FRHITextu
 #else
 			const bool bUsePrivateUAV = (GIOSMetalPrivateRenderTargets != 0)
 				&& EnumHasAnyFlags(InDesc.Flags, TexCreate_UAV)
-				&& !EnumHasAnyFlags(InDesc.Flags, TexCreate_CPUWritable)
+				&& !EnumHasAnyFlags(InDesc.Flags, TexCreate_CPUWritable | TexCreate_CPUReadback)
 				&& !IsPixelFormatPVRTCCompressed(InDesc.Format);
 			if (GMetalForceIOSTexturesShared && !bUsePrivateUAV)
 			{
@@ -1562,7 +1562,15 @@ static UE::RHICore::FDefaultLayoutTextureInitializer CreateWritableTextureInitia
 						}
 					}
 
-					FMetalDynamicRHI::Get().DeferredDelete(SourceBuffer);
+					if (bPrivateStorage)
+					{
+						FMetalDynamicRHI::Get().DeferredDelete(SourceBuffer);
+					}
+					else
+					{
+						// replaceRegion() copies synchronously on CPU into the Shared texture; release scratch buffer immediately.
+						SourceBuffer.Reset();
+					}
 				}
 			);
 

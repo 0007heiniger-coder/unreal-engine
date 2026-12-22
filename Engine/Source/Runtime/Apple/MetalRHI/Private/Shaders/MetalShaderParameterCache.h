@@ -67,5 +67,8 @@ private:
 
 	uint32 PackedGlobalUniformsSizes[CrossCompiler::PACKED_TYPEINDEX_MAX];
 
+	class FMetalCommandBuffer* LastRetainedCmdBuf = nullptr;
+	MTL::Buffer* LastRetainedTempSlab = nullptr;
+
 	void ResizeGlobalUniforms(uint32 TypeIndex, uint32 UniformArraySize);
 };

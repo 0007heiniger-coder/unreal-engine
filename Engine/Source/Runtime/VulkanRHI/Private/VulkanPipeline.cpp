@@ -2021,6 +2021,14 @@ bool FVulkanPipelineStateCacheManager::CreateGfxPipelineFromEntry(FVulkanGraphic
 		UE_LOGF(LogVulkanRHI, Error, "Failed to create graphics pipeline.\nShaders in pipeline: %ls", *ShaderHashes);
 		return false;
 	}
+#if PLATFORM_ANDROID
+	else if (GVulkanReleaseShaderModuleWhenEvictingPSO && !Device->GetOptionalExtensions().HasEXTGraphicsPipelineLibrary)
+	{
+		// Destroy the driver VkShaderModule copies immediately after graphics pipeline creation (matching compute);
+		// GetOrCreateHandle recreates them on demand from SpirvContainer if another PSO variant needs them.
+		PSO->PurgeShaderModules(Shaders);
+	}
+#endif
 
 	double EndTime = FPlatformTime::Seconds();
 	double Delta = EndTime - BeginTime;

@@ -1643,6 +1643,8 @@ void FSceneRenderer::GatherAndSortLights(FSortedLightSetSceneInfo& OutSortedLigh
 
 	const bool bUseLightFunctionAtlas = LightFunctionAtlas::IsEnabled(*Scene, ELightFunctionAtlasSystem::DeferredLighting);
 	bool bDynamicShadows = ViewFamily.EngineShowFlags.DynamicShadows && GetShadowQuality() > 0;
+	static const auto* ContactShadowsEnabledCVar = IConsoleManager::Get().FindTConsoleVariableDataInt(TEXT("r.ContactShadows"));
+	const bool bContactShadowsEnabled = (!ContactShadowsEnabledCVar || ContactShadowsEnabledCVar->GetValueOnRenderThread() != 0) && ViewFamily.EngineShowFlags.ContactShadows;
 
 	bool bIncludeOffscreenLights = false;
 	for (const FViewInfo& View : Views)
@@ -1724,12 +1726,14 @@ void FSceneRenderer::GatherAndSortLights(FSortedLightSetSceneInfo& OutSortedLigh
 				// In the forward case one directional light gets put into its own variables, and in the deferred case it gets a full-screen pass.
 				// Usually it'll have shadows and stuff anyway.
 				// Contact shadow are not supported. Same for first person self shadow.
+				const bool bHasEffectiveContactShadows = bContactShadowsEnabled && LightSceneInfo->Proxy->GetContactShadowLength() != 0;
+				const bool bHasRectSourceTexture = LightSceneInfo->Proxy->IsRectLight() && LightSceneInfo->Proxy->HasSourceTexture();
 				const bool bClusteredDeferredSupported =
 					(!SortedLightInfo->SortKey.Fields.bShadowed || bShadowedLightsInClustered) &&
 					(!SortedLightInfo->SortKey.Fields.bLightFunction || (bUseLightFunctionAtlas && SortedLightInfo->bIsCompatibleWithLightFunctionAtlas)) // If not compatible with the LightFunctionAtlas, light with light function materials must go the unbatched route.
 					&& LightSceneInfoCompact.LightType != LightType_Directional
-					&& LightSceneInfo->Proxy->GetContactShadowLength() == 0
-					&& !(LightSceneInfo->Proxy->IsRectLight() && LightSceneInfo->Proxy->HasSourceTexture())
+					&& !bHasEffectiveContactShadows
+					&& !bHasRectSourceTexture
 					&& !bCastsFirstPersonSelfShadow
 					&& !bStochasticLighting;
 
@@ -2525,7 +2529,50 @@ void FDeferredShadingSceneRenderer::RenderLights(
 				const FVisibleLightInfo& VisibleLightInfo = VisibleLightInfos[LightSceneInfo.Id];
 				const ELightOcclusionType OcclusionType = GetLightOcclusionType(LightSceneProxy, ViewFamily);
 
-				const bool bDrawShadows = SortedLightInfo.SortKey.Fields.bShadowed;
+				bool bDrawShadows = SortedLightInfo.SortKey.Fields.bShadowed;
+				if (bDrawShadows
+					&& OcclusionType == ELightOcclusionType::Shadowmap
+					&& !bUseHairLighting
+					&& !bIsHairPass
+					&& !ShadowSceneRenderer.GetVirtualShadowMapArray().HasAnyShadowData()
+					&& VisibleLightInfo.CapsuleShadowsToProject.IsEmpty()
+					&& !ShouldRenderFirstPersonSelfShadowForLight(*this, ViewFamily, Views, LightSceneInfo)
+					&& !ShouldHeterogeneousVolumesCastShadows())
+				{
+					// Skip clearing/sampling a full-screen ShadowMask when a shadowed light has zero allocated/projectable shadows
+					// (e.g., point lights when r.AllowPointLightCubemapShadows=0 or culled beyond shadow cache budget).
+					// Binding the 1x1 white dummy texture instead produces bit-exact lighting and lets RDG merge light passes.
+					bool bHasAnyShadowToProject = false;
+					for (const FProjectedShadowInfo* ProjectedShadowInfo : VisibleLightInfo.ShadowsToProject)
+					{
+						if (ProjectedShadowInfo->bRayTracedDistanceField || ProjectedShadowInfo->HasVirtualShadowMap())
+						{
+							bHasAnyShadowToProject = true;
+							break;
+						}
+						if (ProjectedShadowInfo->bAllocated)
+						{
+							for (int32 ViewIndex = 0; ViewIndex < Views.Num(); ++ViewIndex)
+							{
+								if ((Views[ViewIndex].IsInstancedStereo() || Views[ViewIndex].ShouldRenderView())
+									&& ProjectedShadowInfo->FadeAlphas.IsValidIndex(ViewIndex)
+									&& ProjectedShadowInfo->FadeAlphas[ViewIndex] > 1.0f / 256.0f)
+								{
+									bHasAnyShadowToProject = true;
+									break;
+								}
+							}
+							if (bHasAnyShadowToProject)
+							{
+								break;
+							}
+						}
+					}
+					if (!bHasAnyShadowToProject)
+					{
+						bDrawShadows = false;
+					}
+				}
 				const bool bDrawLightFunction = SortedLightInfo.SortKey.Fields.bLightFunction && (!bUseLightFunctionAtlas || !SortedLightInfo.bIsCompatibleWithLightFunctionAtlas);
 				const bool bDrawPreviewIndicator = ViewFamily.EngineShowFlags.PreviewShadowsIndicator && !LightSceneInfo.IsPrecomputedLightingValid() && LightSceneProxy.HasStaticShadowing();
 				const bool bDrawHairShadow = bDrawShadows && bUseHairLighting;

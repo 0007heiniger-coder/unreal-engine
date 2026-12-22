@@ -31,14 +31,14 @@ UE_TRACE_EVENT_END()
 
 static int32 GRenderTargetPoolMaxUnusedFrames =
 #if PLATFORM_IOS || PLATFORM_ANDROID
-	60;
+	12;
 #else
 	0;
 #endif
 static FAutoConsoleVariableRef CVarRenderTargetPoolMaxUnusedFrames(
 	TEXT("r.RenderTargetPool.MaxUnusedFrames"),
 	GRenderTargetPoolMaxUnusedFrames,
-	TEXT("When > 0, release pooled render targets that have been unused for more than this many frames even if total pool size is below r.RenderTargetPoolMin. (Default: 60 on iOS/Android, 0 on desktop)"),
+	TEXT("When > 0, release pooled render targets that have been unused for more than this many frames even if total pool size is below r.RenderTargetPoolMin. (Default: 12 on iOS/Android, 0 on desktop)"),
 	ECVF_RenderThreadSafe);
 
 static int32 GRenderTargetPoolLogCreationSizes = 0;

@@ -1582,7 +1582,13 @@ ENGINE_API bool EvaluateSkeletalProxyShadowSubBoundsWorld(
 
 	const int32 LODIndex = MeshObject->GetLOD();
 	const FSkeletalMeshRenderData& SkelRenderData = MeshObject->GetSkeletalMeshRenderData();
-	if (!SkelRenderData.LODRenderData.IsValidIndex(LODIndex) || MeshObject->GetDynamicBoundsStartOffset(LODIndex) < 0)
+	if (!SkelRenderData.LODRenderData.IsValidIndex(LODIndex))
+	{
+		return false;
+	}
+
+	const TConstArrayView<FMatrix44f> RefToLocal = MeshObject->GetReferenceToLocalMatrices();
+	if (RefToLocal.IsEmpty())
 	{
 		return false;
 	}
@@ -1597,7 +1603,7 @@ ENGINE_API bool EvaluateSkeletalProxyShadowSubBoundsWorld(
 		return false;
 	}
 
-	if (!EvaluateSkeletalShadowSubBoundsWorld(&LODRenderData, SkelProxy->GetLocalToWorld(), MeshObject->GetReferenceToLocalMatrices(), OutWorldClusterBounds, OutClusterSectionMasks))
+	if (!EvaluateSkeletalShadowSubBoundsWorld(&LODRenderData, SkelProxy->GetLocalToWorld(), RefToLocal, OutWorldClusterBounds, OutClusterSectionMasks))
 	{
 		return false;
 	}

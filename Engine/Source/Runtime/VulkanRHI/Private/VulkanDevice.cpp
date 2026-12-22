@@ -1522,6 +1522,21 @@ void FVulkanDevice::InitGPU()
 	// always look in the saved directory (for the cache from previous run that wasn't moved over to stage directory)
 	CacheFilenames.Add(VulkanRHI::GetPipelineCacheFilename());
 
+	// Compute timestamp render query support before constructing ImmediateContext so its
+	// bSupportsBreadcrumbs flag matches all parallel FVulkanCommandListContext instances.
+	{
+		const FVulkanQueue* GfxQueue = GetGraphicsQueue();
+		const bool bHasValidTimestampBits = GfxQueue && QueueFamilyProps.IsValidIndex(GfxQueue->GetFamilyIndex())
+			&& (QueueFamilyProps[GfxQueue->GetFamilyIndex()].timestampValidBits > 0);
+		// Older Android Vulkan 1.1 drivers (e.g. Mali-G78 1.1.177 on Galaxy S21) stall/deadlock in vkGetQueryPoolResults;
+		// require Vulkan 1.3+ on Android before enabling timestamp render queries for GPU-timed Dynamic Resolution.
+		const bool bAndroidTimestampApiSafe = !PLATFORM_ANDROID || (GpuProps.apiVersion >= VK_MAKE_VERSION(1, 3, 0));
+		GRHIGlobals.SupportsTimestampRenderQueries = FVulkanPlatform::SupportsTimestampRenderQueries()
+			&& bAndroidTimestampApiSafe
+			&& (GetLimits().timestampPeriod > 0.0f)
+			&& bHasValidTimestampBits;
+	}
+
 	ImmediateContext = new FVulkanCommandListContext(*this, ERHIPipeline::Graphics, true);
 
 #if VULKAN_SUPPORTS_VALIDATION_CACHE

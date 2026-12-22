@@ -683,6 +683,7 @@ void FVulkanCommandListContext::RHIEndParallelRenderPass()
 			ParentCommandBuffer.ExecutedSecondaryCommandBuffers.Append(MoveTemp(MergedPayload->CommandBuffers));
 
 			VulkanRHI::vkCmdExecuteCommands(ParentCommandBuffer.GetHandle(), CommandBufferHandles.Num(), CommandBufferHandles.GetData());
+			ParentCommandBuffer.InvalidateIndexBuffer();
 
 			ParentPayload.Merge(*MergedPayload);
 			delete MergedPayload;

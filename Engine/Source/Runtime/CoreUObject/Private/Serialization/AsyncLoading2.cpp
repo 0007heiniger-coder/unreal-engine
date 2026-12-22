@@ -644,6 +644,19 @@ static FAutoConsoleVariableRef CVarDetectRaceGracePeriod(
 );
 #endif // USING_INSTRUMENTATION
 
+static int32 GAsyncLoadingMaxInFlightIoMB =
+#if PLATFORM_IOS || PLATFORM_ANDROID
+	64;
+#else
+	0;
+#endif
+static FAutoConsoleVariableRef CVarGAsyncLoadingMaxInFlightIoMB(
+	TEXT("s.AsyncLoadingMaxInFlightIoMB"),
+	GAsyncLoadingMaxInFlightIoMB,
+	TEXT("Maximum in-flight ExportBundleData IoStore buffer memory (in MiB) held by AsyncLoading2 (0 = unlimited). Prevents multi-gigabyte read-ahead OOM spikes on mobile when fast flash storage outpaces deserialization."),
+	ECVF_Default
+);
+
 CSV_DECLARE_CATEGORY_MODULE_EXTERN(CORE_API, Basic);
 CSV_DECLARE_CATEGORY_MODULE_EXTERN(CORE_API, FileIO);
 
@@ -4178,6 +4191,7 @@ struct FAsyncPackage2
 			TRACE_CPUPROFILER_EVENT_SCOPE(FAsyncPackage2::ReleaseHeaderRef);
 			HeaderData.Reset();
 			SerializationState.ReleaseIoRequest();
+			ReleaseIoBudget();
 #if WITH_EDITOR
 			if (OptionalSegmentHeaderData.IsSet())
 			{
@@ -4271,6 +4285,9 @@ struct FAsyncPackage2
 
 	void ImportPackagesRecursive(FAsyncLoadingThreadState2& ThreadState, FIoBatch& IoBatch, FPackageStore& PackageStore);
 	void StartLoading(FAsyncLoadingThreadState2& ThreadState, FIoBatch& IoBatch);
+	void ReleaseIoBudget();
+	FAsyncLoadingThread2* NotifyParallelTaskStarted();
+	static void NotifyParallelTaskFinished(FAsyncLoadingThread2* InAlt);
 
 	void InitializeLinkerLoadState(const FLinkerInstancingContext* InstancingContext);
 	void CreateLinker(const FLinkerInstancingContext* InstancingContext);
@@ -4327,6 +4344,8 @@ private:
 	TAsyncAtomic<int32>			RefCount = 1;
 	/** RefCount on the HeaderData information to avoid use-after-free from other threads */
 	TAsyncAtomic<int32>			HeaderRefCount = 1;
+	/** Tracked ExportBundleData byte reservation in FAsyncLoadingThread2::ActiveIoBudgetBytes */
+	std::atomic<uint64>			TrackedIoBudgetBytes{ 0 };
 	bool						bHasStartedImportingPackages = false;
 	int32						ProcessedExportBundlesCount = 0;
 	/** Current bundle entry index in the current export bundle */
@@ -4885,6 +4904,14 @@ private:
 
 	TMpscQueue<FAsyncPackage2*> ExternalReadQueue;
 	TAsyncAtomic<int32> PendingIoRequestsCounter{ 0 };
+
+	/** Post-order FIFO throttle queue capping live ExportBundleData FIoBuffer memory on mobile */
+	TArray<FAsyncPackage2*> DeferredStartLoadingQueue;
+	int32 DeferredStartLoadingHead = 0;
+	std::atomic<bool> HasDeferredStartLoading{ false };
+	std::atomic<uint64> ActiveIoBudgetBytes{ 0 };
+	std::atomic<int32> ActiveIoBudgetPackages{ 0 };
+	std::atomic<int32> ActiveParallelTasksCount{ 0 };
 
 	/** List of all pending package requests */
 	TSet<int32> PendingRequests;
@@ -5532,6 +5559,8 @@ private:
 	void UpdateSyncLoadContext(FAsyncLoadingThreadState2& ThreadState, bool bAutoHandleSyncLoadContext = true);
 	void CleanupSyncLoadContext(FAsyncLoadingThreadState2& ThreadState);
 	bool CreateAsyncPackagesFromQueue(FAsyncLoadingThreadState2& ThreadState, bool bForceExitForGarbageCollect = false);
+	void EnqueueOrStartLoading(FAsyncLoadingThreadState2& ThreadState, FIoBatch& IoBatch, FAsyncPackage2* Package);
+	bool PumpDeferredStartLoading(FAsyncLoadingThreadState2& ThreadState, bool bForceAtLeastOne);
 
 	FAsyncPackage2* CreateAsyncPackage(FAsyncLoadingThreadState2& ThreadState, const FAsyncPackageDesc2& Desc)
 	{
@@ -6208,7 +6237,7 @@ bool FAsyncLoadingThread2::CreateAsyncPackagesFromQueue(FAsyncLoadingThreadState
 				ADD_CUSTOM_LOADTIMER_META(CreateAsyncPackage, PackageId, PendingPackage->Desc.UPackageId.Value())
 				ADD_CUSTOM_LOADTIMER_META(CreateAsyncPackage, PackageName, *WriteToString<256>(PendingPackage->Desc.UPackageName));
 			InitializeAsyncPackageFromPackageStore(ThreadState, &IoBatch, PendingPackage, PackageEntry);
-			PendingPackage->StartLoading(ThreadState, IoBatch);
+			EnqueueOrStartLoading(ThreadState, IoBatch, PendingPackage);
 			It.RemoveCurrent();
 		}
 		else if (PendingPackageStatus == EPackageStoreEntryStatus::Missing)
@@ -6386,7 +6415,7 @@ bool FAsyncLoadingThread2::CreateAsyncPackagesFromQueue(FAsyncLoadingThreadState
 							Package->Desc.InstancingContext = PackageDesc.InstancingContext;
 							InitializeAsyncPackageFromPackageStore(ThreadState, &IoBatch, Package, PackageEntry);
 						}
-						Package->StartLoading(ThreadState, IoBatch);
+						EnqueueOrStartLoading(ThreadState, IoBatch, Package);
 					}
 				}
 				else
@@ -6574,16 +6603,17 @@ void FEventLoadNode2::Fire(FAsyncLoadingThreadState2* ThreadState)
 
 		if (FGCCSyncObject::Get().TryLockAsync(bShouldLock))
 		{
+			FAsyncLoadingThread2* LocalAlt = Package->NotifyParallelTaskStarted();
 			UE::Tasks::Launch(
 				TEXT("ParallelLoadingWork"),
-				[this, ParentState = ThreadState]()
+				[this, ParentState = ThreadState, LocalAlt]()
 				{
 #if WITH_VERSE_VM
 					Verse::FRunningContext::Create([this, ParentState](Verse::FRunningContext Context) { ParallelLoadingWork(ParentState); });
 #else
 					ParallelLoadingWork(ParentState);
 #endif
-
+					FAsyncPackage2::NotifyParallelTaskFinished(LocalAlt);
 					FGCCSyncObject::Get().UnlockAsync(bShouldLock);
 				}
 			);
@@ -7435,7 +7465,7 @@ void FAsyncPackage2::ImportPackagesRecursiveInner(FAsyncLoadingThreadState2& Thr
 					}
 					AsyncLoadingThread.InitializeAsyncPackageFromPackageStore(ThreadState, &IoBatch, ImportedPackage, ImportedPackageEntry);
 				}
-				ImportedPackage->StartLoading(ThreadState, IoBatch);
+				AsyncLoadingThread.EnqueueOrStartLoading(ThreadState, IoBatch, ImportedPackage);
 			}
 		}
 	}
@@ -7629,6 +7659,20 @@ void FAsyncPackage2::StartLoading(FAsyncLoadingThreadState2& ThreadState, FIoBat
 	const uint16 ChunkIndex = 0;
 #endif
 	FIoChunkId ChunkId = CreateIoChunkId(Desc.PackageIdToLoad.Value(), ChunkIndex, EIoChunkType::ExportBundleData);
+	{
+		TIoStatusOr<uint64> SizeStatus = AsyncLoadingThread.IoDispatcher.GetSizeForChunk(ChunkId);
+		const uint64 BudgetSize = FMath::Max<uint64>(SizeStatus.IsOk() ? SizeStatus.ValueOrDie() : 0ull, 4096ull);
+		const uint64 PrevTracked = TrackedIoBudgetBytes.exchange(BudgetSize, std::memory_order_acq_rel);
+		if (PrevTracked == 0)
+		{
+			AsyncLoadingThread.ActiveIoBudgetBytes.fetch_add(BudgetSize, std::memory_order_relaxed);
+			AsyncLoadingThread.ActiveIoBudgetPackages.fetch_add(1, std::memory_order_relaxed);
+		}
+		else if (BudgetSize != PrevTracked)
+		{
+			AsyncLoadingThread.ActiveIoBudgetBytes.fetch_add(BudgetSize - PrevTracked, std::memory_order_relaxed);
+		}
+	}
 	SerializationState.IoRequest = IoBatch.ReadWithCallback(ChunkId,
 		ReadOptions,
 		Desc.Priority,
@@ -7644,6 +7688,7 @@ void FAsyncPackage2::StartLoading(FAsyncLoadingThreadState2& ThreadState, FIoBat
 				UE_ASYNC_PACKAGE_LOG(Warning, Desc, TEXT("StartBundleIoRequests: FailedRead"),
 					TEXT("Failed reading chunk for package: %s"), *Result.Status().ToString());
 				LoadStatus = UE::AsyncPackage2::AsyncLoadingResultFromIoError(Result.Status().GetErrorCode());
+				ReleaseIoBudget();
 			}
 			int32 LocalPendingIoRequestsCounter = AsyncLoadingThread.PendingIoRequestsCounter.fetch_sub(1) - 1;
 			TRACE_COUNTER_SET(AsyncLoadingPendingIoRequests, LocalPendingIoRequestsCounter);
@@ -10690,6 +10735,12 @@ EAsyncPackageState::Type FAsyncLoadingThread2::ProcessAsyncLoadingFromGameThread
 				}
 			}
 
+			if (HasDeferredStartLoading.load(std::memory_order_relaxed) && PumpDeferredStartLoading(ThreadState, false))
+			{
+				bDidSomething = true;
+				break;
+			}
+
 			if (!ThreadState.SyncLoadContextStack.IsEmpty() && ThreadState.SyncLoadContextStack.Top()->ContextId)
 			{
 				if (EventQueue.ExecuteSyncLoadEvents(ThreadState))
@@ -10719,6 +10770,13 @@ EAsyncPackageState::Type FAsyncLoadingThread2::ProcessAsyncLoadingFromGameThread
 			}
 
 			if (ProcessDeferredCleanupPackagesQueue(1))
+			{
+				bDidSomething = true;
+				break;
+			}
+
+			if (HasDeferredStartLoading.load(std::memory_order_relaxed) &&
+				PumpDeferredStartLoading(ThreadState, PendingIoRequestsCounter.load() == 0 && ActiveParallelTasksCount.load(std::memory_order_acquire) == 0))
 			{
 				bDidSomething = true;
 				break;
@@ -11329,7 +11387,106 @@ FAsyncLoadingThread2::~FAsyncLoadingThread2()
 		ShutdownLoading();
 	}
 
+	while (DeferredStartLoadingHead < DeferredStartLoadingQueue.Num())
+	{
+		DeferredStartLoadingQueue[DeferredStartLoadingHead++]->Release();
+	}
+	DeferredStartLoadingQueue.Reset();
+	DeferredStartLoadingHead = 0;
+	HasDeferredStartLoading.store(false, std::memory_order_release);
+
 	LoaderStats.DumpToLog();
+}
+
+void FAsyncPackage2::ReleaseIoBudget()
+{
+	const uint64 BytesToRelease = TrackedIoBudgetBytes.exchange(0, std::memory_order_acq_rel);
+	if (BytesToRelease > 0)
+	{
+		AsyncLoadingThread.ActiveIoBudgetBytes.fetch_sub(BytesToRelease, std::memory_order_relaxed);
+		AsyncLoadingThread.ActiveIoBudgetPackages.fetch_sub(1, std::memory_order_relaxed);
+		if (AsyncLoadingThread.HasDeferredStartLoading.load(std::memory_order_relaxed))
+		{
+			AsyncLoadingThread.AltZenaphore.NotifyOne();
+		}
+	}
+}
+
+FAsyncLoadingThread2* FAsyncPackage2::NotifyParallelTaskStarted()
+{
+	AsyncLoadingThread.ActiveParallelTasksCount.fetch_add(1, std::memory_order_relaxed);
+	return &AsyncLoadingThread;
+}
+
+void FAsyncPackage2::NotifyParallelTaskFinished(FAsyncLoadingThread2* InAlt)
+{
+	if (InAlt->ActiveParallelTasksCount.fetch_sub(1, std::memory_order_acq_rel) == 1 &&
+		InAlt->HasDeferredStartLoading.load(std::memory_order_relaxed))
+	{
+		InAlt->AltZenaphore.NotifyOne();
+	}
+}
+
+void FAsyncLoadingThread2::EnqueueOrStartLoading(FAsyncLoadingThreadState2& ThreadState, FIoBatch& IoBatch, FAsyncPackage2* Package)
+{
+	const uint64 MaxBudgetBytes = (GAsyncLoadingMaxInFlightIoMB > 0) ? (uint64(GAsyncLoadingMaxInFlightIoMB) << 20ull) : 0ull;
+	if (MaxBudgetBytes == 0ull || Package->LinkerLoadState.IsSet())
+	{
+		Package->StartLoading(ThreadState, IoBatch);
+		return;
+	}
+	// Preserve strict topological post-order FIFO so leaf dependencies are always started before parents.
+	if (DeferredStartLoadingHead < DeferredStartLoadingQueue.Num() ||
+		(ActiveIoBudgetBytes.load(std::memory_order_relaxed) >= MaxBudgetBytes && ActiveIoBudgetPackages.load(std::memory_order_relaxed) > 0))
+	{
+		Package->AddRef();
+		DeferredStartLoadingQueue.Add(Package);
+		HasDeferredStartLoading.store(true, std::memory_order_release);
+		return;
+	}
+	Package->StartLoading(ThreadState, IoBatch);
+}
+
+bool FAsyncLoadingThread2::PumpDeferredStartLoading(FAsyncLoadingThreadState2& ThreadState, bool bForceAtLeastOne)
+{
+	if (DeferredStartLoadingHead >= DeferredStartLoadingQueue.Num())
+	{
+		return false;
+	}
+	const uint64 MaxBudgetBytes = (GAsyncLoadingMaxInFlightIoMB > 0) ? (uint64(GAsyncLoadingMaxInFlightIoMB) << 20ull) : 0ull;
+	FIoBatch IoBatch = IoDispatcher.NewBatch();
+	int32 StartedCount = 0;
+	while (DeferredStartLoadingHead < DeferredStartLoadingQueue.Num())
+	{
+		const bool bUnderBudget = (MaxBudgetBytes == 0ull)
+			|| (ActiveIoBudgetBytes.load(std::memory_order_relaxed) < MaxBudgetBytes)
+			|| (ActiveIoBudgetPackages.load(std::memory_order_relaxed) == 0);
+		if (!bUnderBudget && !(bForceAtLeastOne && StartedCount == 0))
+		{
+			break;
+		}
+		FAsyncPackage2* Pkg = DeferredStartLoadingQueue[DeferredStartLoadingHead++];
+		Pkg->StartLoading(ThreadState, IoBatch);
+		Pkg->Release();
+		++StartedCount;
+	}
+	if (DeferredStartLoadingHead >= DeferredStartLoadingQueue.Num())
+	{
+		DeferredStartLoadingQueue.Reset();
+		DeferredStartLoadingHead = 0;
+		HasDeferredStartLoading.store(false, std::memory_order_release);
+	}
+	else if (DeferredStartLoadingHead >= 1024)
+	{
+		DeferredStartLoadingQueue.RemoveAt(0, DeferredStartLoadingHead, EAllowShrinking::No);
+		DeferredStartLoadingHead = 0;
+	}
+	if (StartedCount > 0)
+	{
+		IoBatch.Issue();
+		return true;
+	}
+	return false;
 }
 
 void FAsyncLoadingThread2::ShutdownLoading()
@@ -11521,6 +11678,12 @@ uint32 FAsyncLoadingThread2::Run()
 						}
 					}
 
+					// Refill in-flight I/O up to s.AsyncLoadingMaxInFlightIoMB so storage and serialization stay overlapped
+					if (HasDeferredStartLoading.load(std::memory_order_relaxed))
+					{
+						PumpDeferredStartLoading(ThreadState, false);
+					}
+
 					// do as much event queue processing as we possibly can
 					{
 						bool bDidSomething = false;
@@ -11528,6 +11691,11 @@ uint32 FAsyncLoadingThread2::Run()
 						do
 						{
 							bPopped = false;
+							if (HasDeferredStartLoading.load(std::memory_order_relaxed) && GAsyncLoadingMaxInFlightIoMB > 0 &&
+								(ActiveIoBudgetBytes.load(std::memory_order_relaxed) * 2ull) < (uint64(GAsyncLoadingMaxInFlightIoMB) << 20ull))
+							{
+								PumpDeferredStartLoading(ThreadState, false);
+							}
 							UpdateSyncLoadContext(ThreadState);
 							if (!ThreadState.SyncLoadContextStack.IsEmpty() && ThreadState.SyncLoadContextStack.Top()->ContextId)
 							{
@@ -11579,6 +11747,14 @@ uint32 FAsyncLoadingThread2::Run()
 					{
 						continue;
 					}
+
+					if (HasDeferredStartLoading.load(std::memory_order_relaxed))
+					{
+						if (PumpDeferredStartLoading(ThreadState, false))
+						{
+							continue;
+						}
+					}
 				} // release FGCScopeGuard
 
 				if (PendingIoRequestsCounter.load() > 0)
@@ -11586,6 +11762,19 @@ uint32 FAsyncLoadingThread2::Run()
 					TRACE_CPUPROFILER_EVENT_SCOPE(WaitingForIo);
 					Waiter.Wait();
 					continue;
+				}
+
+				if (HasDeferredStartLoading.load(std::memory_order_relaxed))
+				{
+					if (ActiveParallelTasksCount.load(std::memory_order_acquire) > 0)
+					{
+						Waiter.Wait();
+						continue;
+					}
+					if (PumpDeferredStartLoading(ThreadState, true))
+					{
+						continue;
+					}
 				}
 
 				if (!ExternalReadQueue.IsEmpty())
@@ -12185,6 +12374,7 @@ void FAsyncPackage2::CreatePackageNodes(const FAsyncLoadEventSpec* EventSpecs)
 
 FAsyncPackage2::~FAsyncPackage2()
 {
+	ReleaseIoBudget();
 	TRACE_LOADTIME_DESTROY_ASYNC_PACKAGE(this);
 	UE_ASYNC_PACKAGE_LOG(Verbose, Desc, TEXT("AsyncThread: Deleted"), TEXT("Package deleted."));
 

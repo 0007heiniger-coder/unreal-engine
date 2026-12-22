@@ -163,6 +163,37 @@ void UPoseableMeshComponent::FillComponentSpaceTransforms()
 	bNeedToFlipSpaceBaseBuffers = true;
 }
 
+namespace
+{
+	// Compute a single bone's component-space transform by walking only its ancestor chain (exact match to FA2CSPose::GetComponentSpaceTransform
+	// without allocating or copying the entire skeleton's local pose array on every setter/getter call).
+	static FTransform ComputeBoneComponentSpaceTransform(const FBoneContainer& RequiredBones, const TArray<FTransform>& LocalTransforms, int32 BoneIndex)
+	{
+		TArray<int32, TInlineAllocator<32>> Chain;
+		int32 Cur = BoneIndex;
+		while (Cur >= 0 && Cur < LocalTransforms.Num())
+		{
+			Chain.Add(Cur);
+			const int32 Parent = RequiredBones.GetParentBoneIndex(Cur);
+			if (Parent < 0 || Parent == Cur)
+			{
+				break;
+			}
+			Cur = Parent;
+		}
+		if (Chain.IsEmpty())
+		{
+			return FTransform::Identity;
+		}
+		FTransform Result = LocalTransforms[Chain.Last()];
+		for (int32 Idx = Chain.Num() - 2; Idx >= 0; --Idx)
+		{
+			Result = LocalTransforms[Chain[Idx]] * Result;
+		}
+		return Result;
+	}
+}
+
 void UPoseableMeshComponent::SetBoneTransformByName(FName BoneName, const FTransform& InTransform, EBoneSpaces::Type BoneSpace)
 {
 	if( !GetSkinnedAsset() || !RequiredBones.IsValid() )
@@ -188,10 +219,8 @@ void UPoseableMeshComponent::SetBoneTransformByName(FName BoneName, const FTrans
 			int32 ParentIndex = RequiredBones.GetParentBoneIndex(BoneIndex);
 			if(ParentIndex >=0)
 			{
-				FA2CSPose CSPose;
-				CSPose.AllocateLocalPoses(RequiredBones, BoneSpaceTransforms);
-
-				BoneSpaceTransforms[BoneIndex].SetToRelativeTransform(CSPose.GetComponentSpaceTransform(ParentIndex));
+				const FTransform ParentCSTransform = ComputeBoneComponentSpaceTransform(RequiredBones, BoneSpaceTransforms, ParentIndex);
+				BoneSpaceTransforms[BoneIndex].SetToRelativeTransform(ParentCSTransform);
 			}
 
 			MarkRefreshTransformDirty();
@@ -201,23 +230,104 @@ void UPoseableMeshComponent::SetBoneTransformByName(FName BoneName, const FTrans
 
 void UPoseableMeshComponent::SetBoneLocationByName(FName BoneName, FVector InLocation, EBoneSpaces::Type BoneSpace)
 {
-	FTransform CurrentTransform = GetBoneTransformByName(BoneName, BoneSpace);
-	CurrentTransform.SetLocation(InLocation);
-	SetBoneTransformByName(BoneName, CurrentTransform, BoneSpace);
+	if (!GetSkinnedAsset() || !RequiredBones.IsValid())
+	{
+		return;
+	}
+	check(!LeaderPoseComponent.IsValid());
+	const int32 BoneIndex = GetBoneIndex(BoneName);
+	if (BoneIndex < 0 || BoneIndex >= BoneSpaceTransforms.Num())
+	{
+		return;
+	}
+	const int32 ParentIndex = RequiredBones.GetParentBoneIndex(BoneIndex);
+	const bool bHasParent = (ParentIndex >= 0);
+	const FTransform ParentCSTransform = bHasParent ? ComputeBoneComponentSpaceTransform(RequiredBones, BoneSpaceTransforms, ParentIndex) : FTransform::Identity;
+	FTransform CurrentTransform = bHasParent ? (BoneSpaceTransforms[BoneIndex] * ParentCSTransform) : BoneSpaceTransforms[BoneIndex];
+	if (BoneSpace == EBoneSpaces::WorldSpace)
+	{
+		CurrentTransform = CurrentTransform * GetComponentTransform();
+		CurrentTransform.SetLocation(InLocation);
+		CurrentTransform.SetToRelativeTransform(GetComponentToWorld());
+	}
+	else
+	{
+		CurrentTransform.SetLocation(InLocation);
+	}
+	if (bHasParent)
+	{
+		CurrentTransform.SetToRelativeTransform(ParentCSTransform);
+	}
+	BoneSpaceTransforms[BoneIndex] = CurrentTransform;
+	MarkRefreshTransformDirty();
 }
 
 void UPoseableMeshComponent::SetBoneRotationByName(FName BoneName, FRotator InRotation, EBoneSpaces::Type BoneSpace)
 {
-	FTransform CurrentTransform = GetBoneTransformByName(BoneName, BoneSpace);
-	CurrentTransform.SetRotation(FQuat(InRotation));
-	SetBoneTransformByName(BoneName, CurrentTransform, BoneSpace);
+	if (!GetSkinnedAsset() || !RequiredBones.IsValid())
+	{
+		return;
+	}
+	check(!LeaderPoseComponent.IsValid());
+	const int32 BoneIndex = GetBoneIndex(BoneName);
+	if (BoneIndex < 0 || BoneIndex >= BoneSpaceTransforms.Num())
+	{
+		return;
+	}
+	const int32 ParentIndex = RequiredBones.GetParentBoneIndex(BoneIndex);
+	const bool bHasParent = (ParentIndex >= 0);
+	const FTransform ParentCSTransform = bHasParent ? ComputeBoneComponentSpaceTransform(RequiredBones, BoneSpaceTransforms, ParentIndex) : FTransform::Identity;
+	FTransform CurrentTransform = bHasParent ? (BoneSpaceTransforms[BoneIndex] * ParentCSTransform) : BoneSpaceTransforms[BoneIndex];
+	if (BoneSpace == EBoneSpaces::WorldSpace)
+	{
+		CurrentTransform = CurrentTransform * GetComponentTransform();
+		CurrentTransform.SetRotation(FQuat(InRotation));
+		CurrentTransform.SetToRelativeTransform(GetComponentToWorld());
+	}
+	else
+	{
+		CurrentTransform.SetRotation(FQuat(InRotation));
+	}
+	if (bHasParent)
+	{
+		CurrentTransform.SetToRelativeTransform(ParentCSTransform);
+	}
+	BoneSpaceTransforms[BoneIndex] = CurrentTransform;
+	MarkRefreshTransformDirty();
 }
 
 void UPoseableMeshComponent::SetBoneScaleByName(FName BoneName, FVector InScale3D, EBoneSpaces::Type BoneSpace)
 {
-	FTransform CurrentTransform = GetBoneTransformByName(BoneName, BoneSpace);
-	CurrentTransform.SetScale3D(InScale3D);
-	SetBoneTransformByName(BoneName, CurrentTransform, BoneSpace);
+	if (!GetSkinnedAsset() || !RequiredBones.IsValid())
+	{
+		return;
+	}
+	check(!LeaderPoseComponent.IsValid());
+	const int32 BoneIndex = GetBoneIndex(BoneName);
+	if (BoneIndex < 0 || BoneIndex >= BoneSpaceTransforms.Num())
+	{
+		return;
+	}
+	const int32 ParentIndex = RequiredBones.GetParentBoneIndex(BoneIndex);
+	const bool bHasParent = (ParentIndex >= 0);
+	const FTransform ParentCSTransform = bHasParent ? ComputeBoneComponentSpaceTransform(RequiredBones, BoneSpaceTransforms, ParentIndex) : FTransform::Identity;
+	FTransform CurrentTransform = bHasParent ? (BoneSpaceTransforms[BoneIndex] * ParentCSTransform) : BoneSpaceTransforms[BoneIndex];
+	if (BoneSpace == EBoneSpaces::WorldSpace)
+	{
+		CurrentTransform = CurrentTransform * GetComponentTransform();
+		CurrentTransform.SetScale3D(InScale3D);
+		CurrentTransform.SetToRelativeTransform(GetComponentToWorld());
+	}
+	else
+	{
+		CurrentTransform.SetScale3D(InScale3D);
+	}
+	if (bHasParent)
+	{
+		CurrentTransform.SetToRelativeTransform(ParentCSTransform);
+	}
+	BoneSpaceTransforms[BoneIndex] = CurrentTransform;
+	MarkRefreshTransformDirty();
 }
 
 template<class CompType>
@@ -236,16 +346,15 @@ FTransform GetBoneTransformByNameHelper(FName BoneName, EBoneSpaces::Type BoneSp
 		return Component->BoneSpaceTransforms[i];
 	}*/
 
-	FA2CSPose CSPose;
-	CSPose.AllocateLocalPoses(RequiredBones, Component->GetBoneSpaceTransforms());
+	const FTransform CSTransform = ComputeBoneComponentSpaceTransform(RequiredBones, Component->GetBoneSpaceTransforms(), BoneIndex);
 
 	if (BoneSpace == EBoneSpaces::ComponentSpace)
 	{
-		return CSPose.GetComponentSpaceTransform(BoneIndex);
+		return CSTransform;
 	}
 	else
 	{
-		return CSPose.GetComponentSpaceTransform(BoneIndex) * Component->GetComponentTransform();
+		return CSTransform * Component->GetComponentTransform();
 	}
 }
 

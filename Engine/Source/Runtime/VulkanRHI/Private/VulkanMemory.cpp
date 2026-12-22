@@ -2204,6 +2204,7 @@ namespace VulkanRHI
 			// Use tiered small/large slabs plus a zero-PageSize remainder bucket so bForceSeparateAllocation
 			// and oversized resources never misroute into pooled buffer slabs.
 			PageSizeBuckets.Add({ 1u << 20,  4u << 20,  FVulkanPageSizeBucket::BUCKET_MASK_IMAGE });
+			PageSizeBuckets.Add({ 4u << 20,  FMath::Min<uint32>(8u << 20, (uint32)ANDROID_MAX_HEAP_IMAGE_PAGE_SIZE), FVulkanPageSizeBucket::BUCKET_MASK_IMAGE });
 			PageSizeBuckets.Add({ 8u << 20,  (uint32)ANDROID_MAX_HEAP_IMAGE_PAGE_SIZE, FVulkanPageSizeBucket::BUCKET_MASK_IMAGE });
 			PageSizeBuckets.Add({ 512u << 10, 2u << 20, FVulkanPageSizeBucket::BUCKET_MASK_BUFFER });
 			PageSizeBuckets.Add({ 2u << 20,  (uint32)ANDROID_MAX_HEAP_BUFFER_PAGE_SIZE, FVulkanPageSizeBucket::BUCKET_MASK_BUFFER });
@@ -5269,7 +5270,11 @@ namespace VulkanRHI {
 		}
 
 		// Periodically release idle surplus temp blocks so transient upload bursts do not remain resident indefinitely.
+#if PLATFORM_ANDROID
+		constexpr int32 MaxIdleBlocksToKeep = 0;
+#else
 		constexpr int32 MaxIdleBlocksToKeep = 2;
+#endif
 		constexpr uint32 IdleFrameThreshold = 120;
 		for (int32 Index = AvailableBlocks.Num() - 1; Index >= 0 && AvailableBlocks.Num() > MaxIdleBlocksToKeep; --Index)
 		{

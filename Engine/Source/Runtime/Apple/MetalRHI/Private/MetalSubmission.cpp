@@ -85,10 +85,14 @@ private:
 			// Reset before draining queues so a concurrent Kick() during processing is never lost.
 			Event->Reset();
 
-			// Process the queue until no more progress is made
 			FMetalDynamicRHI::FProcessResult Result;
-			do { Result = (RHI->*QueueFunc)(); }
-			while (EnumHasAllFlags(Result.Status, FMetalDynamicRHI::EQueueStatus::Processed));
+			{
+				MTL_SCOPED_AUTORELEASE_POOL;
+
+				// Process the queue until no more progress is made
+				do { Result = (RHI->*QueueFunc)(); }
+				while (EnumHasAllFlags(Result.Status, FMetalDynamicRHI::EQueueStatus::Processed));
+			}
 
 			if (bExit.load(std::memory_order_acquire))
 			{
@@ -104,7 +108,10 @@ private:
 		}
 
 		// Drain any remaining work in the queue
-		while (EnumHasAllFlags((RHI->*QueueFunc)().Status, FMetalDynamicRHI::EQueueStatus::Pending)) {}
+		{
+			MTL_SCOPED_AUTORELEASE_POOL;
+			while (EnumHasAllFlags((RHI->*QueueFunc)().Status, FMetalDynamicRHI::EQueueStatus::Pending)) {}
+		}
 
 		return 0;
 	}
@@ -520,7 +527,11 @@ void FMetalDynamicRHI::FlushBatchedPayloads(FMetalCommandQueue::FPayloadArray& P
 			check(&Payload->Queue == &Queue);
 
 			const int32 NumCBs = Payload->CommandBuffersToExecute.Num();
+#if PLATFORM_MAC
 			const bool bFuseSignalIntoLastCB = (Index == LastPayload - 1) && Payload->RequiresQueueFenceSignal() && (NumCBs > 0);
+#else
+			const bool bFuseSignalIntoLastCB = false;
+#endif
 			for (int32 CBIdx = 0; CBIdx < NumCBs; ++CBIdx)
 			{
 				FMetalCommandBuffer* CommandBuffer = Payload->CommandBuffersToExecute[CBIdx];
@@ -554,7 +565,11 @@ void FMetalDynamicRHI::FlushBatchedPayloads(FMetalCommandQueue::FPayloadArray& P
 		FMetalCommandQueue& Queue = Payload->Queue;
 
 		// Signal the queue fence (only allocate a standalone signal command buffer if Flush() had no work CB to fuse into).
+#if PLATFORM_MAC
 		if (Payload->RequiresQueueFenceSignal() && Payload->CommandBuffersToExecute.IsEmpty())
+#else
+		if (Payload->RequiresQueueFenceSignal())
+#endif
 		{
 			check(Queue.GetSignalEvent().LastSignaledValue < Payload->CompletionFenceValue);
 

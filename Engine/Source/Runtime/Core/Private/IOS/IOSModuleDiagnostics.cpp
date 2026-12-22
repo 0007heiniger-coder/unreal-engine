@@ -20,7 +20,7 @@ void Modules_Initialize() {}
 
 #include "Apple/PreAppleSystemHeaders.h"
 #include <mach/mach.h>
-#include <mach-o/dyld_images.h>
+#include <mach-o/dyld.h>
 #include <mach-o/loader.h>
 #include "Apple/PostAppleSystemHeaders.h"
 
@@ -41,31 +41,34 @@ void Modules_Initialize()
 		<< ModuleInit.SymbolFormat("psym", SizeOfSymbolFormatString)
 		<< ModuleInit.ModuleBaseShift(uint8(0));
 
-	struct task_dyld_info dyld_info;
-	mach_msg_type_number_t count = TASK_DYLD_INFO_COUNT;
-	if (task_info(mach_task_self(), TASK_DYLD_INFO, (task_info_t)&dyld_info, &count) == KERN_SUCCESS)
+	// Use dyld's thread-safe public image enumeration API rather than walking
+	// dyld_all_image_infos->infoArray directly, which dyld explicitly nulls while
+	// mutating the loaded-image list (e.g. concurrent UIKit/QuickLook dlopen on iOS 27).
 	{
 #if UE_MEMORY_TRACE_ENABLED
 		HeapId ProgramHeapId = MemoryTrace_HeapSpec(EMemoryTraceRootHeap::SystemMemory, TEXT("Program"), EMemoryTraceHeapFlags::NeverFrees);
 		FString ExecutablePath = FPaths::GetPath(FString([[NSBundle mainBundle]executablePath]));
 #endif // UE_MEMORY_TRACE_ENABLED
 
-		const struct dyld_all_image_infos* infos = (const struct dyld_all_image_infos*)dyld_info.all_image_info_addr;
-		TRACE_MODULES_DEBUG_LOG(TEXT("Found %d modules"), infos->infoArrayCount);
+		const uint32 ImageCount = _dyld_image_count();
+		TRACE_MODULES_DEBUG_LOG(TEXT("Found %u modules"), ImageCount);
 
 		// Send Mach-O's uuid as the BuildId. Psym generation seems to have an extra 0 but we will ignore it on the other end.
 		constexpr uint32 BuildIdSize = 16;
-		uint8 BuildId[BuildIdSize] = {0};
 
-		for (int ImageInfoIndex = 0; ImageInfoIndex < infos->infoArrayCount; ImageInfoIndex++)
+		for (uint32 ImageInfoIndex = 0; ImageInfoIndex < ImageCount; ++ImageInfoIndex)
 		{
-			const struct dyld_image_info* Image = &infos->infoArray[ImageInfoIndex];
-			TRACE_MODULES_DEBUG_LOG(TEXT("Found module %s"), ANSI_TO_TCHAR(Image->imageFilePath));
+			const struct mach_header_64* Header = (const struct mach_header_64*)_dyld_get_image_header(ImageInfoIndex);
+			const char* RawImagePath = _dyld_get_image_name(ImageInfoIndex);
+			if (!Header || Header->magic != MH_MAGIC_64 || !RawImagePath)
+			{
+				continue;
+			}
+			uint8 BuildId[BuildIdSize] = {0};
+			TRACE_MODULES_DEBUG_LOG(TEXT("Found module %s"), ANSI_TO_TCHAR(RawImagePath));
 
-			const uint64 ModuleBase = uint64(Image->imageLoadAddress);
+			const uint64 ModuleBase = uint64(Header);
 			TRACE_MODULES_DEBUG_LOG(TEXT("    Base: 0x%llX"), ModuleBase);
-
-			const struct mach_header_64* Header = (const struct mach_header_64*)Image->imageLoadAddress;
 
 			// calc image size by adding header and size of segments
 			uint64 ImageSize = sizeof(*Header) + Header->sizeofcmds;
@@ -98,7 +101,7 @@ void Modules_Initialize()
 
 			TRACE_MODULES_DEBUG_LOG(TEXT("    ImageSize: %llu (end=0x%llX)"), ImageSize, ModuleBase + ImageSize);
 
-			FString ImageName(Image->imageFilePath);
+			FString ImageName(RawImagePath);
 
 #if UE_MEMORY_TRACE_ENABLED
 			bool bInsideExecutablePath = ImageName.StartsWith(ExecutablePath);

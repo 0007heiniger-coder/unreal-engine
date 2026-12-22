@@ -131,15 +131,42 @@ public:
 
 	virtual void InitRHI(FRHICommandListBase& RHICmdList) override
 	{
-		// Enough data for 64k vertices mesh
+		Allocate(RHICmdList, 65535);
+	}
+
+	virtual void ReleaseRHI() override
+	{
+		NumVertices = 0;
+		FVertexBuffer::ReleaseRHI();
+	}
+
+	void EnsureMinVertexCount(FRHICommandListBase& RHICmdList, uint32 RequiredVertices)
+	{
+		if (RequiredVertices <= NumVertices)
+		{
+			return;
+		}
+
+		// Grow lazily on demand so skeletal meshes with > 65,535 vertices never read out of bounds
+		// past the 1.5 MiB default null morph buffer when morph targets are inactive.
+		const uint32 NewCount = FMath::Max<uint32>(65535u, FMath::RoundUpToPowerOfTwo(RequiredVertices));
+		Allocate(RHICmdList, NewCount);
+	}
+
+private:
+	void Allocate(FRHICommandListBase& RHICmdList, uint32 InNumVertices)
+	{
 		const FRHIBufferCreateDesc CreateDesc =
-			FRHIBufferCreateDesc::CreateVertex<FMorphGPUSkinVertex>(TEXT("FNullMorphVertexBuffer"), 65535)
+			FRHIBufferCreateDesc::CreateVertex<FMorphGPUSkinVertex>(TEXT("FNullMorphVertexBuffer"), InNumVertices)
 			.AddUsage(EBufferUsageFlags::Static | EBufferUsageFlags::ShaderResource)
 			.SetInitialState(ERHIAccess::VertexOrIndexBuffer | ERHIAccess::SRVMask)
 			.SetInitActionZeroData();
 
 		VertexBufferRHI = RHICmdList.CreateBuffer(CreateDesc);
+		NumVertices = InNumVertices;
 	}
+
+	uint32 NumVertices = 0;
 };
 
 TGlobalResource<FNullMorphVertexBuffer, FRenderResource::EInitPhase::Pre> GNullMorphVertexBuffer;
@@ -741,6 +768,13 @@ void FGPUBaseSkinVertexFactory::InitRHI(FRHICommandListBase& RHICmdList)
 		}
 	}
 
+	uint32 RequiredNullMorphVerts = BaseVertexIndex + NumVertices;
+	if (Data && Data->PositionComponent.VertexBuffer && Data->PositionComponent.VertexBuffer->VertexBufferRHI && Data->PositionComponent.Stride > 0)
+	{
+		const uint32 PosBufferVerts = Data->PositionComponent.VertexBuffer->VertexBufferRHI->GetSize() / Data->PositionComponent.Stride;
+		RequiredNullMorphVerts = FMath::Max(RequiredNullMorphVerts, PosBufferVerts);
+	}
+	GNullMorphVertexBuffer.EnsureMinVertexCount(RHICmdList, RequiredNullMorphVerts);
 	MorphDeltaBufferSlot = FRHIStreamSourceSlot::Create(GNullMorphVertexBuffer.VertexBufferRHI.GetReference());
 }
 
@@ -799,6 +833,16 @@ void FGPUBaseSkinVertexFactory::UpdateMorphState(FRHICommandListBase& RHICmdList
 	if (bUseMorphTarget)
 	{
 		const FMorphVertexBuffer* MorphVertexBuffer = GetMorphVertexBuffer(false);
+		if (!MorphVertexBuffer)
+		{
+			uint32 RequiredNullMorphVerts = BaseVertexIndex + NumVertices;
+			if (Data && Data->PositionComponent.VertexBuffer && Data->PositionComponent.VertexBuffer->VertexBufferRHI && Data->PositionComponent.Stride > 0)
+			{
+				const uint32 PosBufferVerts = Data->PositionComponent.VertexBuffer->VertexBufferRHI->GetSize() / Data->PositionComponent.Stride;
+				RequiredNullMorphVerts = FMath::Max(RequiredNullMorphVerts, PosBufferVerts);
+			}
+			GNullMorphVertexBuffer.EnsureMinVertexCount(RHICmdList, RequiredNullMorphVerts);
+		}
 		RHICmdList.UpdateStreamSourceSlot(MorphDeltaBufferSlot, MorphVertexBuffer ? MorphVertexBuffer->VertexBufferRHI : GNullMorphVertexBuffer.VertexBufferRHI);
 	}
 }
