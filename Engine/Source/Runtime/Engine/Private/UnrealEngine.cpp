@@ -209,8 +209,10 @@ UnrealEngine.cpp: Implements the UEngine class and helpers.
 #include "IPortalServiceLocator.h"
 #include "Misc/TypeContainer.h"
 
+#if !(defined(UE_MOBILE_LEAN_RUNTIME) && UE_MOBILE_LEAN_RUNTIME) && !(defined(UE_ANDROID_LEAN_RUNTIME) && UE_ANDROID_LEAN_RUNTIME)
 #include "IMovieSceneCapture.h"
 #include "MovieSceneCaptureModule.h"
+#endif
 #include "GameFramework/OnlineSession.h"
 #include "ProfilingDebugging/ABTesting.h"
 #include "Performance/EnginePerformanceTargets.h"
@@ -2917,10 +2919,12 @@ void UEngine::PreExit()
 	FNetTrace::SetTraceVerbosity(0);
 #endif
 
+#if !(defined(UE_MOBILE_LEAN_RUNTIME) && UE_MOBILE_LEAN_RUNTIME) && !(defined(UE_ANDROID_LEAN_RUNTIME) && UE_ANDROID_LEAN_RUNTIME)
 	if (IMovieSceneCaptureModule* Module = FModuleManager::GetModulePtr<IMovieSceneCaptureModule>( "MovieSceneCapture" ))
 	{
 		Module->DestroyAllActiveCaptures();
 	}
+#endif
 
 	UTextRenderComponent::ShutdownMIDCache();
 
@@ -6213,11 +6217,13 @@ bool UEngine::HandleStatCommand( UWorld* World, FCommonViewportClient* ViewportC
 
 bool UEngine::HandleStopMovieCaptureCommand( const TCHAR* Cmd, FOutputDevice& Ar )
 {
+#if !(defined(UE_MOBILE_LEAN_RUNTIME) && UE_MOBILE_LEAN_RUNTIME) && !(defined(UE_ANDROID_LEAN_RUNTIME) && UE_ANDROID_LEAN_RUNTIME)
 	if (IMovieSceneCaptureInterface* CaptureInterface = IMovieSceneCaptureModule::Get().GetFirstActiveMovieSceneCapture())
 	{
 		CaptureInterface->Close();
 		return true;
 	}
+#endif
 	return false;
 }
 

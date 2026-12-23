@@ -41,8 +41,10 @@
 
 #include "Slate/SceneViewport.h"
 
+#if !(defined(UE_MOBILE_LEAN_RUNTIME) && UE_MOBILE_LEAN_RUNTIME) && !(defined(UE_ANDROID_LEAN_RUNTIME) && UE_ANDROID_LEAN_RUNTIME)
 #include "IMovieSceneCapture.h"
 #include "MovieSceneCaptureModule.h"
+#endif
 
 #include "SynthBenchmark.h"
 
@@ -213,7 +215,11 @@ UGameEngine::UGameEngine(const FObjectInitializer& ObjectInitializer)
 
 TSharedRef<SViewport> UGameEngine::CreateGameViewportWidget()
 {
+#if !(defined(UE_MOBILE_LEAN_RUNTIME) && UE_MOBILE_LEAN_RUNTIME) && !(defined(UE_ANDROID_LEAN_RUNTIME) && UE_ANDROID_LEAN_RUNTIME)
 	bool bRenderDirectlyToWindow = (!StartupMovieCaptureHandle.IsValid() || IMovieSceneCaptureModule::Get().IsStereoAllowed()) && GIsDumpingMovie == 0;
+#else
+	bool bRenderDirectlyToWindow = (GIsDumpingMovie == 0);
+#endif
 
 	const bool bStereoAllowed = bRenderDirectlyToWindow;
 
@@ -1274,8 +1280,8 @@ void UGameEngine::Init(IEngineLoop* InEngineLoop)
 //  	// Creates the initial world context. For GameEngine, this should be the only WorldContext that ever gets created.
 //  	FWorldContext& InitialWorldContext = CreateNewWorldContext(EWorldType::Game);
 
-	IMovieSceneCaptureInterface* MovieSceneCaptureImpl = nullptr;
 #if WITH_EDITOR
+	IMovieSceneCaptureInterface* MovieSceneCaptureImpl = nullptr;
 	if (!IsRunningDedicatedServer() && !IsRunningCommandlet())
 	{
 		MovieSceneCaptureImpl = IMovieSceneCaptureModule::Get().InitializeFromCommandLine();

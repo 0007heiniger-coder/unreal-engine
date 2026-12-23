@@ -145,6 +145,12 @@ static TAutoConsoleVariable<int32> CVarAndroidVulkanAllowNullPixelShaderOnES31(
 	TEXT("Opt-in: allow null pixel shaders on depth-only passes for Mobile Vulkan ES3.1 on Adreno 6xx/7xx/8xx (e.g. Meta Quest 3 / XR2 Gen 2) for 2x shadow/depth rasterization rate."),
 	ECVF_ReadOnly);
 
+static TAutoConsoleVariable<int32> CVarAndroidVulkanAllowParallelRenderingTasks(
+	TEXT("r.Vulkan.Android.AllowParallelRenderingTasks"),
+	0,
+	TEXT("Opt-in: allow parallel rendering tasks on >=6-core SM5 Android Vulkan devices (default 0 to avoid big.LITTLE straggler contention)."),
+	ECVF_ReadOnly);
+
 #define CHECK_VK_ENTRYPOINTS(Type,Func) if (VulkanDynamicAPI::Func == NULL) { bFoundAllEntryPoints = false; UE_LOGF(LogRHI, Warning, "Failed to find entry point for %ls", TEXT(#Func)); }
 
 
@@ -998,6 +1004,14 @@ void FVulkanAndroidPlatform::SetupSupportsNullPixelShader(const FVulkanDevice& D
 	{
 		UE_LOGF(LogRHI, Display, "Enabling Vulkan null pixel shader optimization for depth-only passes (%ls, ES31OptIn=%d).", *GPUFamily, bIsES31OptIn ? 1 : 0);
 	}
+}
+
+bool FVulkanAndroidPlatform::SupportParallelRenderingTasks()
+{
+	static const bool bEnable = (CVarAndroidVulkanAllowParallelRenderingTasks.GetValueOnAnyThread() != 0)
+		&& !RequiresMobileRenderer()
+		&& (FPlatformMisc::NumberOfCores() >= 6);
+	return bEnable;
 }
 
 bool FVulkanAndroidPlatform::FramePace(FVulkanDevice& Device, void* WindowHandle, VkSwapchainKHR Swapchain, uint32 PresentID, VkPresentInfoKHR& Info)
@@ -2232,6 +2246,8 @@ void FVulkanAndroidPlatform::PostInitGPU(const FVulkanDevice& InDevice)
 	SetupRequiresDepthStencilFullWriteWorkaround(InDevice);
 	SetupRequiresMergedDepthStencilLayoutWorkaround(InDevice);
 	SetupSupportsNullPixelShader(InDevice);
+	UE_LOGF(LogRHI, Display, "Android Vulkan parallel capabilities: SupportParallelRenderingTasks=%d SupportsParallelRendering=%d Cores=%d",
+		SupportParallelRenderingTasks() ? 1 : 0, InDevice.SupportsParallelRendering() ? 1 : 0, FPlatformMisc::NumberOfCores());
 
 	// Disable faulty combined D24S8/D32S8 AFBC on ARM Mali GPUs (both pre-G710 JM and G710/G715 CSF) when running SM5.
 	bRequiresDisableDepthStencilCompression = false;

@@ -15,7 +15,9 @@
 #include "SystemTextures.h"
 #include "SceneRendering.h"
 #include "SceneView.h"
+#if !(defined(UE_MOBILE_LEAN_RUNTIME) && UE_MOBILE_LEAN_RUNTIME) && !(defined(UE_ANDROID_LEAN_RUNTIME) && UE_ANDROID_LEAN_RUNTIME)
 #include "IEyeTracker.h"
+#endif
 #include "IHeadMountedDisplay.h"
 #include "IXRTrackingSystem.h"
 #include "Engine/Engine.h"

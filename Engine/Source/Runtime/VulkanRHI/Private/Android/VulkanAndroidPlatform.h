@@ -201,8 +201,8 @@ public:
 
 	static bool SupportsCustomCPUAllocator();
 
-	// Assume most devices can't use the extra cores for running parallel tasks
-	static bool SupportParallelRenderingTasks() { return false; }
+	// Allow parallel rendering tasks on multi-core (>=6 core) SM5 Android devices; keep disabled on ES3.1 / low-core phones
+	static bool SupportParallelRenderingTasks();
 
 	//#todo-rco: Detect Mali? Doing a clear on ColorAtt layout on empty cmd buffer causes issues
 	static bool RequiresSwapchainGeneralInitialLayout() { return true; }

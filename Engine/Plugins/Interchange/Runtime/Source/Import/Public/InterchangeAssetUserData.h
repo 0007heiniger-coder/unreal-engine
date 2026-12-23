@@ -17,6 +17,10 @@ class UInterchangeAssetUserData : public UAssetUserData
 public:
 	UPROPERTY(VisibleAnywhere, BlueprintReadWrite, AdvancedDisplay, Category = "Interchange User Data", meta = (ScriptName = "Metadata", DisplayName = "Metadata"))
 	TMap<FString, FString> MetaData;
+
+#if WITH_EDITOR
+	INTERCHANGEIMPORT_API virtual bool NeedsLoadForTargetPlatform(const ITargetPlatform* TargetPlatform) const override;
+#endif
 };
 
 /** Asset user data that can be used with Interchange on Levels. This will reside in the world settings of the ULevel*/
@@ -28,4 +32,8 @@ class UInterchangeLevelAssetUserData : public UAssetUserData
 public:
 	UPROPERTY(VisibleAnywhere, BlueprintReadWrite, AdvancedDisplay, Category = "Interchange User Data", meta = (ScriptName = "SceneImportPaths", DisplayName = "Scene Import Paths"))
 	TArray<FString> SceneImportPaths;
+
+#if WITH_EDITOR
+	INTERCHANGEIMPORT_API virtual bool NeedsLoadForTargetPlatform(const ITargetPlatform* TargetPlatform) const override;
+#endif
 };

@@ -14,7 +14,11 @@
 #include "Groom/InterchangeGroomCacheFactory.h"
 #include "Groom/InterchangeGroomFactory.h"
 #include "InterchangeImportLog.h"
+#include "InterchangeAssetUserData.h"
 #include "InterchangeManager.h"
+#if WITH_EDITOR
+#include "Interfaces/ITargetPlatform.h"
+#endif
 #include "Audio/InterchangeAudioSoundWaveFactory.h"
 #include "Audio/Formats/InterchangeAudioTranslator_AIF.h"
 #include "Audio/Formats/InterchangeAudioTranslator_AIFF.h"
@@ -57,6 +61,31 @@
 #include "Volume/InterchangeSparseVolumeTextureFactory.h"
 
 DEFINE_LOG_CATEGORY(LogInterchangeImport);
+
+#if WITH_EDITOR
+static bool ShouldCookInterchangeUserDataForTargetPlatform(const ITargetPlatform* TargetPlatform)
+{
+	if (TargetPlatform && !TargetPlatform->HasEditorOnlyData())
+	{
+		const FString& IniPlatform = TargetPlatform->IniPlatformName();
+		if (IniPlatform == TEXT("IOS") || IniPlatform == TEXT("Android") || IniPlatform == TEXT("TVOS") || IniPlatform == TEXT("VisionOS"))
+		{
+			return false;
+		}
+	}
+	return true;
+}
+
+bool UInterchangeAssetUserData::NeedsLoadForTargetPlatform(const ITargetPlatform* TargetPlatform) const
+{
+	return ShouldCookInterchangeUserDataForTargetPlatform(TargetPlatform) && Super::NeedsLoadForTargetPlatform(TargetPlatform);
+}
+
+bool UInterchangeLevelAssetUserData::NeedsLoadForTargetPlatform(const ITargetPlatform* TargetPlatform) const
+{
+	return ShouldCookInterchangeUserDataForTargetPlatform(TargetPlatform) && Super::NeedsLoadForTargetPlatform(TargetPlatform);
+}
+#endif
 
 static bool GInterchangeEnableSubstrate = true;
 static FAutoConsoleVariableRef CCvarInterchangeEnableSubstrateSupport(
