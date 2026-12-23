@@ -333,7 +333,8 @@ namespace UnrealBuildTool
 			GlobalCompileEnvironment.RootPaths[CppRootPathFolder.Root] = Unreal.RootDirectory;
 			GlobalLinkEnvironment.RootPaths[CppRootPathFolder.Root] = Unreal.RootDirectory;
 
-			DirectoryReference? thinLtoCache = DirectoryReference.FromString(Target.ThinLTOCacheDirectory);
+			DirectoryReference? thinLtoCache = DirectoryReference.FromString(Target.ThinLTOCacheDirectory)
+				?? DirectoryReference.FromString(GlobalLinkEnvironment.ThinLTOCacheDirectory);
 			if (thinLtoCache != null)
 			{
 				GlobalLinkEnvironment.RootPaths.AddExtraPath(("ThinLTOCache", thinLtoCache.FullName));

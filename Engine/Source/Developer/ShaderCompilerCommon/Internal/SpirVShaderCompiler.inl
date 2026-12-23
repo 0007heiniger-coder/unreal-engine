@@ -981,30 +981,15 @@ static bool BuildShaderOutputFromSpirv(
 	SerializedOutput.Header.SpecializationConstantData = UE::ShaderCompilerCommon::ProcessSpirvSpecializationConstants(InternalState.Input, CompilerContext, Reflection, Bindings, Output);
 
 	// We have to strip out most debug instructions (except OpName) for Vulkan mobile
-	if (InternalState.ShouldStripReflect())
+	const bool bShouldStripReflect = InternalState.ShouldStripReflect();
+	const bool bNeedsAndroidDriverPatch = InternalState.IsMobileES31() || InternalState.IsAndroid();
+	if (bShouldStripReflect && bNeedsAndroidDriverPatch)
 	{
-		// Always run Epic's battle-tested -O first (preserves UE custom RemoveDuplicates(true),
-		// EliminateDeadMembers, CFGCleanup, and preserve_interface=false semantics).
-		const char* OptArgs[] = { "--strip-reflect", "-O" };
-		if (!CompilerContext.OptimizeSpirv(SerializedOutput.Spirv.Data, OptArgs, UE_ARRAY_COUNT(OptArgs)))
-		{
-			Output.AddErrorf(TEXT("Failed to strip debug instructions from SPIR-V module"));
-			return false;
-		}
-		// Layer Angelo's safe intra-block mobile GPU post-passes (LocalImageRedundancy, LateShader,
-		// RegisterPressureScheduling) strictly additively on Android; falls back cleanly to Epic -O
-		// if spirv-val rejects any shader.
-		if (InternalState.IsAndroid() && CrossCompiler::FShaderConductorContext::GetAngeloSpirvOptVersion() != 0)
-		{
-			CompilerContext.OptimizeSpirvAngeloMobile(SerializedOutput.Spirv.Data, /*TargetEnv=*/0, /*Mode=*/2, /*bPreserveInterface=*/false, /*bValidate=*/true);
-		}
-	}
-
-	// For Android run an additional pass to patch spirv to be compatible across drivers
-	// Applied to every mobile ES3.1 target so the same material produces the same shader everywhere
-	if (InternalState.IsMobileES31() || InternalState.IsAndroid())
-	{
+		// Fuse Epic's --strip-reflect -O and Android driver patches into a single SPIRV-Tools
+		// parse/optimize/serialize pass (cutting 3 SPIR-V round-trips down to 2).
 		const char* OptArgs[] = {
+			"--strip-reflect",
+			"-O",
 			"--android-driver-patch",
 			// FORT-733360: Some Adreno drivers have bugs for interpolators, which are arrays,
 			// hence we need to get rid of them.
@@ -1017,8 +1002,54 @@ static bool BuildShaderOutputFromSpirv(
 		};
 		if (!CompilerContext.OptimizeSpirv(SerializedOutput.Spirv.Data, OptArgs, UE_ARRAY_COUNT(OptArgs)))
 		{
-			Output.AddErrorf(TEXT("Failed to apply driver patches for Android"));
+			Output.AddErrorf(TEXT("Failed to optimize and apply driver patches for SPIR-V module"));
 			return false;
+		}
+		// Run Angelo's safe intra-block mobile GPU post-passes LAST on Android so LocalImageRedundancy,
+		// LateShader, InsertExtractElim, VectorDCE, RegisterPressureScheduling, TrimCapabilities, and
+		// CompactIds optimize the final post-driver-patched SPIR-V cleanly (none of Mode 2/3's passes
+		// re-introduce FMA, NMin/NMax, or vec4->vec3 OpVectorShuffle). Use Mode 3 when debug info is
+		// forced so OpName/OpLine instructions are preserved. Falls back cleanly if spirv-val rejects any shader.
+		if (InternalState.IsAndroid() && CrossCompiler::FShaderConductorContext::GetAngeloSpirvOptVersion() != 0)
+		{
+			const int32 AngeloMode = InternalState.Input.Environment.CompilerFlags.Contains(CFLAG_ForceSpirvDebugInfo) ? 3 : 2;
+			CompilerContext.OptimizeSpirvAngeloMobile(SerializedOutput.Spirv.Data, /*TargetEnv=*/0, /*Mode=*/AngeloMode, /*bPreserveInterface=*/false, /*bValidate=*/true);
+		}
+	}
+	else
+	{
+		if (bShouldStripReflect)
+		{
+			// Always run Epic's battle-tested -O first (preserves UE custom RemoveDuplicates(true),
+			// EliminateDeadMembers, CFGCleanup, and preserve_interface=false semantics).
+			const char* OptArgs[] = { "--strip-reflect", "-O" };
+			if (!CompilerContext.OptimizeSpirv(SerializedOutput.Spirv.Data, OptArgs, UE_ARRAY_COUNT(OptArgs)))
+			{
+				Output.AddErrorf(TEXT("Failed to strip debug instructions from SPIR-V module"));
+				return false;
+			}
+		}
+
+		// For Android run an additional pass to patch spirv to be compatible across drivers
+		// Applied to every mobile ES3.1 target so the same material produces the same shader everywhere
+		if (bNeedsAndroidDriverPatch)
+		{
+			const char* OptArgs[] = {
+				"--android-driver-patch",
+				// FORT-733360: Some Adreno drivers have bugs for interpolators, which are arrays,
+				// hence we need to get rid of them.
+				"--adv-interface-variable-scalar-replacement=skip-matrices",
+				// Make sure all declared PS outputs are written, otherwise Adreno hangs the GPU on that shader
+				"--patch-missing-fragment-outputs",
+				// UE-390097 - fix for SPIRV crash on Mali-G68 (Samsung A54)
+				"--simplify-instructions",
+				"--eliminate-dead-code-aggressive"
+			};
+			if (!CompilerContext.OptimizeSpirv(SerializedOutput.Spirv.Data, OptArgs, UE_ARRAY_COUNT(OptArgs)))
+			{
+				Output.AddErrorf(TEXT("Failed to apply driver patches for Android"));
+				return false;
+			}
 		}
 	}
 

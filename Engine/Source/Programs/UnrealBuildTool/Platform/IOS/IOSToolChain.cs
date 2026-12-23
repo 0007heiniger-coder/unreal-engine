@@ -19,6 +19,7 @@ namespace UnrealBuildTool
 		private static readonly List<FileItem> BundleDependencies = new List<FileItem>();
 
 		protected IOSProjectSettings ProjectSettings;
+		private readonly FileReference? AngeloLd64LldPath;
 
 		public IOSToolChain(ReadOnlyTargetRules? Target, IOSProjectSettings InProjectSettings, ClangToolChainOptions ToolchainOptions, ILogger InLogger)
 			: this(Target, InProjectSettings, () => new IOSToolChainSettings(InProjectSettings, InLogger), ToolchainOptions, InLogger)
@@ -29,6 +30,17 @@ namespace UnrealBuildTool
 			: base(Target, InCreateSettings, ToolchainOptions, InLogger)
 		{
 			ProjectSettings = InProjectSettings;
+			AngeloLd64LldPath = CompilerToolchainOverlay.ResolveIOSLldPath(Target);
+		}
+
+		/// <inheritdoc/>
+		public override void GetVersionInfo(List<string> Lines)
+		{
+			base.GetVersionInfo(Lines);
+			if (AngeloLd64LldPath != null)
+			{
+				Lines.Add($"Using Angelo compiler-toolchain iOS Mach-O linker: {AngeloLd64LldPath}");
+			}
 		}
 
 		// ***********************************************************************
@@ -124,6 +136,11 @@ namespace UnrealBuildTool
 
 			Arguments.Add("-fvisibility=hidden");
 			Arguments.Add("-fvisibility-inlines-hidden");
+
+			if (ShouldEnableWholeProgramVTables(CompileEnvironment, bHasHiddenVisibility: true))
+			{
+				AddWholeProgramVTablesCompileArguments(Arguments);
+			}
 		}
 
 		/// <inheritdoc/>
@@ -238,6 +255,15 @@ namespace UnrealBuildTool
 			{
 				Arguments.Add(GetObjCExceptionsFlag(CompileEnvironment));
 			}
+			else
+			{
+				Arguments.RemoveAll(x => x == "-fwhole-program-vtables" || x == "-fvirtual-function-elimination");
+			}
+
+			if (Extension.Equals(".M", StringComparison.Ordinal))
+			{
+				Arguments.RemoveAll(x => x == "-fwhole-program-vtables" || x == "-fvirtual-function-elimination");
+			}
 
 			return TargetFile;
 		}
@@ -332,6 +358,25 @@ namespace UnrealBuildTool
 			// need to tell where to load Framework dylibs
 			Arguments.Add("-rpath @executable_path/Frameworks");
 
+			if (AngeloLd64LldPath != null)
+			{
+				Arguments.Add("-fuse-ld=lld");
+				Arguments.Add($"--ld-path=\"{AngeloLd64LldPath}\"");
+				if (LinkEnvironment.Configuration != CppConfiguration.Debug)
+				{
+					Arguments.Add("-Wl,--deduplicate-strings");
+					if (TargetRules?.bIdenticalCodeFolding == true)
+					{
+						Arguments.Add("-Wl,--icf=safe");
+						Arguments.Add("-Wl,--keep-icf-stabs");
+					}
+				}
+			}
+			else if (TargetRules?.bIdenticalCodeFolding == true && LinkEnvironment.Configuration != CppConfiguration.Debug && !LinkEnvironment.bIsBuildingDLL && !CompilerVersionLessThan(16, 0, 0))
+			{
+				Arguments.Add("-Wl,-deduplicate");
+			}
+
 			Arguments.Add(GetAdditionalLinkerFlags(LinkEnvironment.Configuration));
 
 			// link in the frameworks
@@ -375,8 +420,14 @@ namespace UnrealBuildTool
 			string Arch = UnrealArchitectureConfig.ForPlatform(LinkEnvironment.Platform).ConvertToReadableArchitecture(LinkEnvironment.Architecture);
 			LinkAction.CommandPath = LinkerPath;
 			LinkAction.CommandDescription = $"{(bBuildImportLibraryOnly ? "LinkStub" : "Link")} [{Arch}]";
-			LinkAction.CommandVersion = Info.ClangVersionString;
+			LinkAction.CommandVersion = (AngeloLd64LldPath != null && !LinkEnvironment.bIsBuildingLibrary)
+				? $"{Info.ClangVersionString}+angelo-ld64.lld[{CompilerToolchainOverlay.GetToolFingerprint(AngeloLd64LldPath)}]"
+				: Info.ClangVersionString;
 			LinkAction.bProducesImportLibrary = bBuildImportLibraryOnly || LinkEnvironment.bIsBuildingDLL;
+			if (!LinkEnvironment.bIsBuildingLibrary && LinkEnvironment.bAllowLTCG && Options.HasFlag(ClangToolChainOptions.EnableThinLTO))
+			{
+				LinkAction.Weight = SystemUtils.GetLogicalProcessorCount();
+			}
 			LinkAction.bCanExecuteInUBA = true;
 			LinkAction.CacheBucket = GetCacheBucket(Target, LinkEnvironment);
 			LinkAction.ArtifactMode = ArtifactMode.Enabled;
@@ -398,7 +449,9 @@ namespace UnrealBuildTool
 			if (LinkEnvironment.bIsBuildingDLL)
 			{
 				// @todo roll this put into GetLinkArguments_Global
-				bool bAllowDeduplicate = LinkEnvironment.Configuration == CppConfiguration.Shipping || Target?.Configuration == UnrealTargetConfiguration.Test;
+				bool bAllowDeduplicate = LinkEnvironment.Configuration == CppConfiguration.Shipping
+					|| Target?.Configuration == UnrealTargetConfiguration.Test
+					|| (TargetRules?.bIdenticalCodeFolding == true && LinkEnvironment.Configuration != CppConfiguration.Debug);
 				LinkArguments.Add(bAllowDeduplicate
 					? "-dynamiclib -Xlinker -export_dynamic"
 					: "-dynamiclib -Xlinker -export_dynamic -Xlinker -no_deduplicate");
@@ -484,8 +537,10 @@ namespace UnrealBuildTool
 				LinkAction.PrerequisiteItems.Add(InputFile);
 			}
 
-			// if we are making an LTO build, write the lto file next to build so dsymutil can find it
-			if (LinkEnvironment.bAllowLTCG)
+			// if we are making an LTO build, write the lto file next to build so dsymutil can find it.
+			// Note: ClangToolChain.Link.cs already adds -flto=thin or -flto; do not emit another -flto here
+			// because Clang honors the last -flto* flag and would silently override ThinLTO with Full LTO.
+			if (!LinkEnvironment.bIsBuildingLibrary && LinkEnvironment.bAllowLTCG)
 			{
 				DirectoryReference LtoObjectDir;
 				if (Target!.bShouldCompileAsDLL)
@@ -497,7 +552,7 @@ namespace UnrealBuildTool
 				{
 					LtoObjectDir = DirectoryReference.Combine(OutputFile.Directory.Location, $"{OutputFile.Name}.lto.o");
 				}
-				LinkArguments.Add($"-flto -Xlinker -object_path_lto -Xlinker \"{NormalizeCommandLinePath(LtoObjectDir, LinkEnvironment.RootPaths)}\"");
+				LinkArguments.Add($"-Xlinker -object_path_lto -Xlinker \"{NormalizeCommandLinePath(LtoObjectDir, LinkEnvironment.RootPaths)}\"");
 			}
 
 			// Add the output file to the command-line.
@@ -639,7 +694,7 @@ namespace UnrealBuildTool
 
 			GenDebugAction.WorkingDirectory = GetMacDevSrcRoot();
 			GenDebugAction.CommandPath = BuildHostPlatform.Current.Shell;
-			string DsymutilPath = "/usr/bin/dsymutil";
+			string DsymutilPath = CompilerToolchainOverlay.ResolveAppleDsymutilPath()?.FullName ?? "/usr/bin/dsymutil";
 			if (ProjectSettings.bGeneratedSYMBundle)
 			{
 				GenDebugAction.CommandArguments = String.Format("-c \"rm -rf \\\"{2}\\\"; \\\"{0}\\\" \\\"{1}\\\" -o \\\"{2}\\\"; cd \\\"{2}/..\\\"; zip -r -y -1 {3}.zip {3}\"",

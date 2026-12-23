@@ -59,6 +59,7 @@ namespace UnrealBuildTool
 			AngeloLd64LldPath = CompilerToolchainOverlay.ResolveMacLldPath(Target);
 			bExpectAngeloLd64Lld = !CompilerToolchainOverlay.IsExplicitlyDisabled()
 				&& !CompilerToolchainOverlay.IsTruthy(Environment.GetEnvironmentVariable("UE_MAC_USE_SYSTEM_LD"))
+				&& (Target == null || !Target.bAllowLTCG)
 				&& (Target == null || Target.Configuration != UnrealTargetConfiguration.Shipping || CompilerToolchainOverlay.IsTruthy(Environment.GetEnvironmentVariable("UE_MAC_FORCE_LLD")));
 			if (AngeloLd64LldPath == null && bExpectAngeloLd64Lld)
 			{
@@ -323,7 +324,21 @@ namespace UnrealBuildTool
 
 			if (AngeloLd64LldPath != null)
 			{
+				Arguments.Add("-fuse-ld=lld");
 				Arguments.Add($"--ld-path=\"{AngeloLd64LldPath}\"");
+				if (LinkEnvironment.Configuration != CppConfiguration.Debug)
+				{
+					Arguments.Add("-Wl,--deduplicate-strings");
+					if (TargetRules?.bIdenticalCodeFolding == true)
+					{
+						Arguments.Add("-Wl,--icf=safe");
+						Arguments.Add("-Wl,--keep-icf-stabs");
+					}
+				}
+			}
+			else if (TargetRules?.bIdenticalCodeFolding == true && LinkEnvironment.Configuration != CppConfiguration.Debug && !LinkEnvironment.bIsBuildingDLL && !CompilerVersionLessThan(16, 0, 0))
+			{
+				Arguments.Add("-Wl,-deduplicate");
 			}
 		}
 
@@ -575,6 +590,10 @@ namespace UnrealBuildTool
 				? $"{Info.ClangVersionString}+angelo-ld64.lld[{CompilerToolchainOverlay.GetToolFingerprint(AngeloLd64LldPath)}]"
 				: Info.ClangVersionString;
 			LinkAction.bProducesImportLibrary = bBuildImportLibraryOnly || LinkEnvironment.bIsBuildingDLL;
+			if (!LinkEnvironment.bIsBuildingLibrary && LinkEnvironment.bAllowLTCG && Options.HasFlag(ClangToolChainOptions.EnableThinLTO))
+			{
+				LinkAction.Weight = SystemUtils.GetLogicalProcessorCount();
+			}
 			LinkAction.bCanExecuteInUBA = true;
 			LinkAction.CacheBucket = GetCacheBucket(Target, LinkEnvironment);
 			LinkAction.ArtifactMode = ArtifactMode.Enabled;
@@ -824,6 +843,13 @@ namespace UnrealBuildTool
 				LinkArguments.Add(Filename);
 			}
 
+			// Preserve LTO temporary objects next to the binary so dsymutil can generate full Mac dSYMs under LTO/ThinLTO.
+			if (!LinkEnvironment.bIsBuildingLibrary && !bBuildImportLibraryOnly && LinkEnvironment.bAllowLTCG)
+			{
+				DirectoryReference LtoObjectDir = DirectoryReference.Combine(OutputFile.Directory.Location, $"{OutputFile.Name}.lto.o");
+				LinkArguments.Add($"-Xlinker -object_path_lto -Xlinker \"{NormalizeCommandLinePath(LtoObjectDir, LinkEnvironment.RootPaths)}\"");
+			}
+
 			// Add the output file to the command-line.
 			LinkArguments.Add(String.Format("-o \"{0}\"", NormalizeCommandLinePath(OutputFile, LinkEnvironment.RootPaths)));
 
@@ -899,7 +925,7 @@ namespace UnrealBuildTool
 			// Deletes ay existing file on the building machine. Also, waits 30 seconds, if needed, for the input file to be created in an attempt to work around
 			// a problem where dsymutil would exit with an error saying the input file did not exist.
 			// Note that the source and dest are switched from a copy command
-			string DsymutilPath = "/usr/bin/dsymutil";
+			string DsymutilPath = CompilerToolchainOverlay.ResolveAppleDsymutilPath()?.FullName ?? "/usr/bin/dsymutil";
 			string UniversalDsymutilScriptPath = FileReference.Combine(Unreal.EngineDirectory, "Build/BatchFiles/Mac/GenerateUniversalDSYM.sh").FullName;
 
 			string ArgumentString = "-c \"";
@@ -918,10 +944,11 @@ namespace UnrealBuildTool
 			// use the new script for monolthic (ie large) targets
 			if (LinkEnvironment.LinkType == TargetLinkType.Monolithic)
 			{
-				ArgumentString += String.Format(" \\\"{0}\\\" \\\"{1}\\\" \\\"{2}\\\"; ",
+				ArgumentString += String.Format(" DSYMUTIL_BIN=\\\"{3}\\\" \\\"{0}\\\" \\\"{1}\\\" \\\"{2}\\\"; ",
 					UniversalDsymutilScriptPath,
 					MachOBinary.AbsolutePath,
-					OutputFile.AbsolutePath);
+					OutputFile.AbsolutePath,
+					DsymutilPath);
 			}
 			else
 			{

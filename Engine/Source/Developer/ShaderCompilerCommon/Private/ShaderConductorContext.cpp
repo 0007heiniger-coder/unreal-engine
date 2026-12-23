@@ -814,9 +814,27 @@ namespace CrossCompiler
 				{
 					return;
 				}
+#if PLATFORM_MAC || PLATFORM_LINUX
+				FString LibPath = FPlatformMisc::GetEnvironmentVariable(TEXT("UE_ANGELO_SPIRV_OPT_LIB"));
+				if (!LibPath.IsEmpty())
+				{
+					LibPath = FPaths::ConvertRelativePathToFull(LibPath);
+				}
+				else
+				{
 #if PLATFORM_MAC
-				const FString LibPath = FPaths::ConvertRelativePathToFull(
-					FPaths::Combine(FPaths::EngineDir(), TEXT("Binaries/ThirdParty/ShaderConductor/Mac/libAngeloSpirvOpt.dylib")));
+					LibPath = FPaths::ConvertRelativePathToFull(
+						FPaths::Combine(FPaths::EngineDir(), TEXT("Binaries/ThirdParty/ShaderConductor/Mac/libAngeloSpirvOpt.dylib")));
+#elif PLATFORM_LINUX
+#if PLATFORM_CPU_ARM_FAMILY
+					LibPath = FPaths::ConvertRelativePathToFull(
+						FPaths::Combine(FPaths::EngineDir(), TEXT("Binaries/ThirdParty/ShaderConductor/Linux/aarch64-unknown-linux-gnu/libAngeloSpirvOpt.so")));
+#else
+					LibPath = FPaths::ConvertRelativePathToFull(
+						FPaths::Combine(FPaths::EngineDir(), TEXT("Binaries/ThirdParty/ShaderConductor/Linux/x86_64-unknown-linux-gnu/libAngeloSpirvOpt.so")));
+#endif
+#endif
+				}
 				if (!FPaths::FileExists(LibPath))
 				{
 					return;
@@ -876,7 +894,7 @@ namespace CrossCompiler
 			bPreserveInterface ? 1 : 0,
 			bValidate ? 1 : 0);
 
-		if (Rc == 0 && OutWords != nullptr && OutWordCount >= 5)
+		if (Rc == 0 && OutWords != nullptr && OutWordCount >= 5 && OutWordCount <= static_cast<size_t>(MAX_int32 / sizeof(uint32)))
 		{
 			Spirv.SetNumUninitialized(static_cast<int32>(OutWordCount));
 			FMemory::Memcpy(Spirv.GetData(), OutWords, OutWordCount * sizeof(uint32));

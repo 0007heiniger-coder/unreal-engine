@@ -808,6 +808,19 @@ void FMetalCompilerToolchain::Init()
 	bToolchainAvailable = false;
 	bToolchainBinariesPresent = false;
 	bSkipPCH = true;
+	bUseSharedModuleCache = (FPlatformMisc::GetEnvironmentVariable(TEXT("UE_METAL_DISABLE_SHARED_MODULE_CACHE")) != TEXT("1"));
+
+	// Initialize LocalTempFolder eagerly on the init thread with a unique per-init suffix
+	// so worker threads calling GetLocalTempDir() are completely data-race free and re-init
+	// never points at a deleted directory.
+	LocalTempFolder = FPaths::Combine(
+		FPlatformProcess::UserTempDir(),
+		TEXT("MetalShaderCompilation"),
+		FString::Printf(TEXT("%u_%s"), FPlatformProcess::GetCurrentProcessId(), *FGuid::NewGuid().ToString(EGuidFormats::Digits)));
+	if (!IFileManager::Get().MakeDirectory(*LocalTempFolder, true))
+	{
+		UE_LOGF(LogMetalCompilerSetup, Fatal, "Attempting to create temporary directory at %ls but failed.", *LocalTempFolder);
+	}
 
 #if PLATFORM_MAC
 	EMetalToolchainStatus Result = DoMacNativeSetup();
@@ -918,6 +931,17 @@ FMetalCompilerToolchain::EMetalToolchainStatus FMetalCompilerToolchain::FetchCom
 		}
 	}
 
+	// When Mac and Mobile resolve to the exact same metal binary (true on Xcode 16+ cryptex toolchains),
+	// reuse the parsed version instead of spawning a redundant `metal -v` process.
+	if (!this->MetalFrontendBinaryCommand[AppleSDKMac].IsEmpty()
+		&& this->MetalFrontendBinaryCommand[AppleSDKMac] == this->MetalFrontendBinaryCommand[AppleSDKMobile])
+	{
+		this->MetalCompilerVersionString[AppleSDKMobile] = this->MetalCompilerVersionString[AppleSDKMac];
+		this->MetalCompilerVersion[AppleSDKMobile] = this->MetalCompilerVersion[AppleSDKMac];
+		this->MetalTargetVersion[AppleSDKMobile] = this->MetalTargetVersion[AppleSDKMac];
+		return Result;
+	}
+
 	{
 		int32 ReturnCode = 0;
 		FString StdOut;
@@ -1019,22 +1043,88 @@ FMetalCompilerToolchain::EMetalToolchainStatus FMetalCompilerToolchain::DoMacNat
 		}
 	}
 
-	int32 ReturnCode = 0;
-	FString StdOut, StdErr;
-	bool bSuccess = this->ExecGenericCommand(*XcrunPath, *FString::Printf(TEXT("--sdk %s --find %s"), *this->MetalMacSDK, *this->MetalFrontendBinary), &ReturnCode, &StdOut, &StdErr);
-	bSuccess |= FPaths::FileExists(StdOut);
-	if(!bSuccess || ReturnCode > 0)
+	const bool bUseDirectBinaries = (FPlatformMisc::GetEnvironmentVariable(TEXT("UE_METAL_USE_XCRUN")) != TEXT("1"));
+
+	auto ResolveXcrunTool = [this](const FString& SdkName, const FString& ToolName, FString& OutPath) -> bool
+	{
+		int32 LocalReturnCode = 0;
+		FString LocalStdOut, LocalStdErr;
+		bool bOk = this->ExecGenericCommand(*XcrunPath, *FString::Printf(TEXT("--sdk %s --find %s"), *SdkName, *ToolName), &LocalReturnCode, &LocalStdOut, &LocalStdErr);
+		LocalStdOut.TrimStartAndEndInline();
+		if (bOk && LocalReturnCode == 0 && !LocalStdOut.IsEmpty() && FPaths::FileExists(LocalStdOut))
+		{
+			OutPath = MoveTemp(LocalStdOut);
+			return true;
+		}
+		return false;
+	};
+
+	auto ResolveXcrunSdkPath = [this](const FString& SdkName, FString& OutPath) -> bool
+	{
+		int32 LocalReturnCode = 0;
+		FString LocalStdOut, LocalStdErr;
+		bool bOk = this->ExecGenericCommand(*XcrunPath, *FString::Printf(TEXT("--sdk %s --show-sdk-path"), *SdkName), &LocalReturnCode, &LocalStdOut, &LocalStdErr);
+		LocalStdOut.TrimStartAndEndInline();
+		if (bOk && LocalReturnCode == 0 && !LocalStdOut.IsEmpty() && FPaths::DirectoryExists(LocalStdOut))
+		{
+			OutPath = MoveTemp(LocalStdOut);
+			return true;
+		}
+		return false;
+	};
+
+	FString ResolvedMacMetal, ResolvedMobileMetal;
+	if (!ResolveXcrunTool(this->MetalMacSDK, this->MetalFrontendBinary, ResolvedMacMetal))
 	{
 		UE_LOGF(LogMetalCompilerSetup, Warning, "Missing Mac Metal toolchain (macos SDK not found).");
 		return EMetalToolchainStatus::ToolchainNotFound;
 	}
-	
-	bSuccess = this->ExecGenericCommand(*XcrunPath, *FString::Printf(TEXT("--sdk %s --find %s"), *this->MetalMobileSDK, *this->MetalFrontendBinary), &ReturnCode, &StdOut, &StdErr);
-	bSuccess |= FPaths::FileExists(StdOut);
-	if(!bSuccess || ReturnCode > 0)
+
+	if (!ResolveXcrunTool(this->MetalMobileSDK, this->MetalFrontendBinary, ResolvedMobileMetal))
 	{
 		UE_LOGF(LogMetalCompilerSetup, Warning, "Missing Mobile Metal toolchain (iphoneos SDK not found).");
 		return EMetalToolchainStatus::ToolchainNotFound;
+	}
+
+	if (bUseDirectBinaries)
+	{
+		// Cache resolved tool paths and SDK sysroots once at init to eliminate 2+ /usr/bin/xcrun spawns per shader.
+		// Probe sibling tools next to the resolved `metal` binary first to avoid 8 extra `xcrun --find` spawns on startup.
+		// Produces bit-for-bit identical .air and .metallib output; falls back to xcrun per-tool if any lookup fails.
+		auto ResolveSiblingOrXcrunTool = [&ResolveXcrunTool](const FString& MetalBinaryPath, const FString& SdkName, const FString& ToolName, FString& OutPath) -> bool
+		{
+			if (!MetalBinaryPath.IsEmpty())
+			{
+				const FString SiblingPath = FPaths::Combine(FPaths::GetPath(MetalBinaryPath), ToolName);
+				if (FPaths::FileExists(SiblingPath))
+				{
+					OutPath = SiblingPath;
+					return true;
+				}
+			}
+			return ResolveXcrunTool(SdkName, ToolName, OutPath);
+		};
+
+		FString ResolvedMacSdkRoot, ResolvedMobileSdkRoot;
+		if (ResolveXcrunSdkPath(this->MetalMacSDK, ResolvedMacSdkRoot))
+		{
+			this->MetalFrontendBinaryCommand[AppleSDKMac] = ResolvedMacMetal;
+			this->MetalSDKRootPath[AppleSDKMac] = MoveTemp(ResolvedMacSdkRoot);
+		}
+		if (ResolveXcrunSdkPath(this->MetalMobileSDK, ResolvedMobileSdkRoot))
+		{
+			this->MetalFrontendBinaryCommand[AppleSDKMobile] = ResolvedMobileMetal;
+			this->MetalSDKRootPath[AppleSDKMobile] = MoveTemp(ResolvedMobileSdkRoot);
+		}
+
+		ResolveSiblingOrXcrunTool(ResolvedMacMetal, this->MetalMacSDK, this->MetalLibraryBinary, this->MetalLibBinaryCommand[AppleSDKMac]);
+		ResolveSiblingOrXcrunTool(ResolvedMobileMetal, this->MetalMobileSDK, this->MetalLibraryBinary, this->MetalLibBinaryCommand[AppleSDKMobile]);
+		ResolveSiblingOrXcrunTool(ResolvedMacMetal, this->MetalMacSDK, this->MetalArBinary, this->MetalArBinaryCommand[AppleSDKMac]);
+		ResolveSiblingOrXcrunTool(ResolvedMobileMetal, this->MetalMobileSDK, this->MetalArBinary, this->MetalArBinaryCommand[AppleSDKMobile]);
+		ResolveSiblingOrXcrunTool(ResolvedMacMetal, this->MetalMacSDK, this->MetalPackBinary, this->MetalPackBinaryCommand[AppleSDKMac]);
+		ResolveSiblingOrXcrunTool(ResolvedMobileMetal, this->MetalMobileSDK, this->MetalPackBinary, this->MetalPackBinaryCommand[AppleSDKMobile]);
+		ResolveSiblingOrXcrunTool(ResolvedMacMetal, this->MetalMacSDK, this->MetalStripBinary, this->MetalStripBinaryCommand[AppleSDKMac]);
+		ResolveSiblingOrXcrunTool(ResolvedMobileMetal, this->MetalMobileSDK, this->MetalStripBinary, this->MetalStripBinaryCommand[AppleSDKMobile]);
 	}
 
 	this->bToolchainBinariesPresent = true;
@@ -1162,6 +1252,11 @@ bool FMetalCompilerToolchain::ExecMetalFrontend(EAppleSDKType SDK, const TCHAR* 
 		FString BuiltParams = FString::Printf(TEXT("--sdk %s %s %s"), *SDKToString(SDK), *this->MetalFrontendBinary, Parameters);
 		return ExecGenericCommand(*XcrunPath, *BuiltParams, OutReturnCode, OutStdOut, OutStdErr);
 	}
+	else if (!this->MetalSDKRootPath[SDK].IsEmpty())
+	{
+		FString BuiltParams = FString::Printf(TEXT("-isysroot \"%s\" %s"), *this->MetalSDKRootPath[SDK], Parameters);
+		return ExecGenericCommand(*this->MetalFrontendBinaryCommand[SDK], *BuiltParams, OutReturnCode, OutStdOut, OutStdErr);
+	}
 	else
 #endif
 	return ExecGenericCommand(*this->MetalFrontendBinaryCommand[SDK], Parameters, OutReturnCode, OutStdOut, OutStdErr);
@@ -1204,14 +1299,21 @@ bool FMetalCompilerToolchain::ExecMetalAr(EAppleSDKType SDK, const TCHAR* Script
 	// Unfortunately ar reads its script from stdin (when the -M arg is present) instead of being provided a file
 	// So on windows we'll spawn cmd.exe and pipe the script file into metal-ar.exe -M
 #if PLATFORM_MAC
+	auto ShellQuoteSingle = [](const FString& InStr) -> FString
+	{
+		FString Escaped = InStr;
+		Escaped.ReplaceInline(TEXT("'"), TEXT("'\\''"));
+		return FString::Printf(TEXT("'%s'"), *Escaped);
+	};
+	const FString QuotedScript = ShellQuoteSingle(ScriptFile);
 	FString Command;
 	if (this->MetalArBinaryCommand[SDK].IsEmpty())
 	{
-		Command = FString::Printf(TEXT("-c \"%s -sdk %s '%s' -M < '%s'\""), *XcrunPath, *SDKToString(SDK), *this->MetalArBinary, ScriptFile);
+		Command = FString::Printf(TEXT("-c \"%s -sdk %s %s -M < %s\""), *ShellQuoteSingle(XcrunPath), *SDKToString(SDK), *ShellQuoteSingle(this->MetalArBinary), *QuotedScript);
 	}
 	else
 	{
-		Command = FString::Printf(TEXT("-c \"'%s' -M < '%s'\""), *this->MetalArBinaryCommand[SDK], ScriptFile);
+		Command = FString::Printf(TEXT("-c \"%s -M < %s\""), *ShellQuoteSingle(this->MetalArBinaryCommand[SDK]), *QuotedScript);
 	}
 	bool bSuccess = ExecGenericCommand(TEXT("/bin/sh"), *Command, OutReturnCode, OutStdOut, OutStdErr);
 #else
@@ -1220,8 +1322,8 @@ bool FMetalCompilerToolchain::ExecMetalAr(EAppleSDKType SDK, const TCHAR* Script
 #endif
 	if (!bSuccess)
 	{
-		UE_LOGF(LogMetalShaderCompiler, Error, "Error creating .metalar. %ls.", **OutStdOut);
-		UE_LOGF(LogMetalShaderCompiler, Error, "Error creating .metalar. %ls.", **OutStdErr);
+		UE_LOGF(LogMetalShaderCompiler, Error, "Error creating .metalar. %ls.", OutStdOut ? **OutStdOut : TEXT(""));
+		UE_LOGF(LogMetalShaderCompiler, Error, "Error creating .metalar. %ls.", OutStdErr ? **OutStdErr : TEXT(""));
 	}
 	return bSuccess;
 }
@@ -1292,10 +1394,10 @@ bool FMetalCompilerToolchain::CompileMetalShader(FMetalShaderBytecodeJob& Job, F
 	EAppleSDKType SDK = FMetalCompilerToolchain::MetalFormatToSDK(Job.ShaderFormat);
 	
 	// .metal -> .air
-	FString IncludeArgs = Job.IncludeDir.Len() ? FString::Printf(TEXT("-I %s"), *Job.IncludeDir) : TEXT("");
+	FString IncludeArgs = Job.IncludeDir.Len() ? FString::Printf(TEXT("-I \"%s\""), *Job.IncludeDir) : TEXT("");
 	{
 		// Invoke the metal frontend.
-		FString MetalParams = FString::Printf(TEXT("%s %s %s %s -Wno-null-character -fbracket-depth=1024 %s %s %s %s %s -fmodules-cache-path=%s -o %s"), *Job.MinOSVersion, *Job.PreserveInvariance, *Job.DebugInfo, *Job.MathMode, TEXT("-c"), *Job.Standard, *Job.Defines, *IncludeArgs, *LocalInputMetalFilePath, *Job.ModuleCacheDirectory, *LocalOutputMetalAIRFilePath);
+		FString MetalParams = FString::Printf(TEXT("%s %s %s %s -Wno-null-character -fbracket-depth=1024 %s %s %s %s \"%s\" -fmodules-cache-path=\"%s\" -o \"%s\""), *Job.MinOSVersion, *Job.PreserveInvariance, *Job.DebugInfo, *Job.MathMode, TEXT("-c"), *Job.Standard, *Job.Defines, *IncludeArgs, *LocalInputMetalFilePath, *Job.ModuleCacheDirectory, *LocalOutputMetalAIRFilePath);
 		
 		if (Job.bOptimizeForSize)
 		{
@@ -1307,8 +1409,13 @@ bool FMetalCompilerToolchain::CompileMetalShader(FMetalShaderBytecodeJob& Job, F
 
 		bool bSuccess = this->ExecMetalFrontend(SDK, *MetalParams, &Job.ReturnCode, &Job.Results, &Job.Errors);
 
-		// Delete the cache directory because it takes a approx 5mb per compile
-		IFileManager::Get().DeleteDirectory(*Job.ModuleCacheDirectory, false, true);
+		if (!this->bUseSharedModuleCache)
+		{
+			// Delete the per-shader cache directory when shared module caching is disabled (~5MB per compile).
+			// When shared module caching is enabled, one per-thread-per-SDK cache lives inside LocalTempFolder
+			// and is removed automatically during FMetalCompilerToolchain::Teardown().
+			IFileManager::Get().DeleteDirectory(*Job.ModuleCacheDirectory, false, true);
+		}
 		
 		if (!bSuccess || (Job.ReturnCode != 0))
 		{
@@ -1321,7 +1428,7 @@ bool FMetalCompilerToolchain::CompileMetalShader(FMetalShaderBytecodeJob& Job, F
 		// If we have succeeded, now we can create a metallib out of the AIR.
 		// TODO do we want to do this in every case? Should be able to skip if we are using Shader Libraries at the high level
 
-		FString MetalLibParams = FString::Printf(TEXT("-o %s %s"), *LocalOutputMetalLibFilePath, *LocalOutputMetalAIRFilePath);
+		FString MetalLibParams = FString::Printf(TEXT("-o \"%s\" \"%s\""), *LocalOutputMetalLibFilePath, *LocalOutputMetalAIRFilePath);
 		bool bSuccess = this->ExecMetalLib(SDK, *MetalLibParams, &Job.ReturnCode, &Job.Results, &Job.Errors);
 		if (!bSuccess || (Job.ReturnCode != 0))
 		{

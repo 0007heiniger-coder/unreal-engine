@@ -9,11 +9,35 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <string>
 #include <vector>
 
 namespace
 {
-	constexpr uint32_t kAngeloSpirvOptVersion = 0x414E4703u; // angelo/main SPIRV-Tools 98d7916d (post-O safe Android Mode 2 + IEEE-strict algebraic/size passes)
+	constexpr uint32_t kAngeloSpirvOptVersion = 0x414E4705u; // angelo/main SPIRV-Tools 98d7916d (post-driver-patch Android Mode 2/3, strict symbol export isolation, debug-preserve mode)
+
+	const std::string& GetStatsFilePath()
+	{
+		static const std::string CachedPath = []() -> std::string {
+			const char* Env = std::getenv("ANGELO_SPIRV_OPT_STATS_FILE");
+			return (Env && Env[0]) ? std::string(Env) : std::string();
+		}();
+		return CachedPath;
+	}
+
+	const std::string& GetValLogFilePath()
+	{
+		static const std::string CachedPath = []() -> std::string {
+			const char* Env = std::getenv("ANGELO_SPIRV_OPT_VAL_LOG");
+			return (Env && Env[0]) ? std::string(Env) : std::string();
+		}();
+		return CachedPath;
+	}
+
+	bool IsStatsEnabled()
+	{
+		return !GetStatsFilePath().empty();
+	}
 
 	std::atomic<uint64_t> GOptimizedCount{0};
 	std::atomic<uint64_t> GOptFailCount{0};
@@ -24,8 +48,8 @@ namespace
 
 	void FlushStatsNow()
 	{
-		const char* StatsPath = std::getenv("ANGELO_SPIRV_OPT_STATS_FILE");
-		if (!StatsPath || !StatsPath[0])
+		const std::string& StatsPath = GetStatsFilePath();
+		if (StatsPath.empty())
 		{
 			return;
 		}
@@ -38,7 +62,7 @@ namespace
 		{
 			return;
 		}
-		if (FILE* F = std::fopen(StatsPath, "a"))
+		if (FILE* F = std::fopen(StatsPath.c_str(), "a"))
 		{
 			std::fprintf(F, "optimized=%llu opt_fail=%llu val_fail=%llu in_words=%llu out_words=%llu\n",
 				static_cast<unsigned long long>(Opt),
@@ -52,6 +76,10 @@ namespace
 
 	void MaybeFlushStats()
 	{
+		if (!IsStatsEnabled())
+		{
+			return;
+		}
 		if ((GPendingCalls.fetch_add(1, std::memory_order_relaxed) & 31u) == 31u)
 		{
 			FlushStatsNow();
@@ -125,15 +153,22 @@ extern "C"
 		spvtools::Optimizer Optimizer(Env);
 		Optimizer.SetMessageConsumer([](spv_message_level_t, const char*, const spv_position_t&, const char*) {});
 
-		if (Mode == 2)
+		if (Mode == 2 || Mode == 3)
 		{
 			// Safe intra-block mobile GPU + IEEE-strict size/algebraic passes designed to run AFTER Epic's -O
 			// (preserves Epic's RemoveDuplicates(true), EliminateDeadMembers, CFGCleanup, and avoids
 			// cross-block CFG/loop mutations that can crash mobile drivers like Adreno QGLC).
-			Optimizer.RegisterPass(spvtools::CreateStripDebugInfoPass());
+			// Mode 3 is identical to Mode 2 except debug instructions (OpName/OpLine) are preserved.
+			if (Mode == 2)
+			{
+				Optimizer.RegisterPass(spvtools::CreateStripDebugInfoPass());
+			}
 			Optimizer.RegisterPass(spvtools::CreateStripNonSemanticInfoPass());
 			Optimizer.RegisterPass(spvtools::CreateLocalImageRedundancyEliminationPass());
-			Optimizer.RegisterPassFromFlag("--late-shader");
+			if (!Optimizer.RegisterPassFromFlag("--late-shader"))
+			{
+				return -3;
+			}
 			Optimizer.RegisterPass(spvtools::CreateStrengthReductionPass());
 			Optimizer.RegisterPass(spvtools::CreateCombineAccessChainsPass());
 			Optimizer.RegisterPass(spvtools::CreateInsertExtractElimPass());
@@ -154,7 +189,10 @@ extern "C"
 			Optimizer.RegisterPass(spvtools::CreateLocalImageRedundancyEliminationPass());
 			Optimizer.RegisterPass(spvtools::CreateShaderCleanupPass());
 			Optimizer.RegisterPass(spvtools::CreateLoopRerollPass());
-			Optimizer.RegisterPassFromFlag("--late-shader");
+			if (!Optimizer.RegisterPassFromFlag("--late-shader"))
+			{
+				return -3;
+			}
 			Optimizer.RegisterPass(spvtools::CreateRegisterPressureSchedulePass());
 			Optimizer.RegisterPass(spvtools::CreateRegisterPressureSchedulingPass());
 		}
@@ -173,19 +211,22 @@ extern "C"
 		Output.reserve(InWordCount);
 		if (!Optimizer.Run(InWords, InWordCount, &Output, OptOptions) || Output.size() < 5)
 		{
-			GOptFailCount.fetch_add(1, std::memory_order_relaxed);
-			MaybeFlushStats();
+			if (IsStatsEnabled())
+			{
+				GOptFailCount.fetch_add(1, std::memory_order_relaxed);
+				MaybeFlushStats();
+			}
 			return 1;
 		}
 
 		if (bValidate != 0)
 		{
 			spvtools::SpirvTools Tools(Env);
-			const char* ValLogPath = std::getenv("ANGELO_SPIRV_OPT_VAL_LOG");
-			Tools.SetMessageConsumer([ValLogPath](spv_message_level_t, const char*, const spv_position_t&, const char* Msg) {
-				if (ValLogPath && ValLogPath[0] && Msg)
+			const std::string& ValLogPath = GetValLogFilePath();
+			Tools.SetMessageConsumer([&ValLogPath](spv_message_level_t, const char*, const spv_position_t&, const char* Msg) {
+				if (!ValLogPath.empty() && Msg)
 				{
-					if (FILE* F = std::fopen(ValLogPath, "a"))
+					if (FILE* F = std::fopen(ValLogPath.c_str(), "a"))
 					{
 						std::fprintf(F, "val_err: %s\n", Msg);
 						std::fclose(F);
@@ -198,8 +239,11 @@ extern "C"
 			ValOptions.SetBeforeHlslLegalization(TargetEnv == 3);
 			if (!Tools.Validate(Output.data(), Output.size(), ValOptions))
 			{
-				GValFailCount.fetch_add(1, std::memory_order_relaxed);
-				MaybeFlushStats();
+				if (IsStatsEnabled())
+				{
+					GValFailCount.fetch_add(1, std::memory_order_relaxed);
+					MaybeFlushStats();
+				}
 				return 2;
 			}
 		}
@@ -213,10 +257,13 @@ extern "C"
 		*OutWords = Buf;
 		*OutWordCount = Output.size();
 
-		GOptimizedCount.fetch_add(1, std::memory_order_relaxed);
-		GTotalInWords.fetch_add(InWordCount, std::memory_order_relaxed);
-		GTotalOutWords.fetch_add(Output.size(), std::memory_order_relaxed);
-		MaybeFlushStats();
+		if (IsStatsEnabled())
+		{
+			GOptimizedCount.fetch_add(1, std::memory_order_relaxed);
+			GTotalInWords.fetch_add(InWordCount, std::memory_order_relaxed);
+			GTotalOutWords.fetch_add(Output.size(), std::memory_order_relaxed);
+			MaybeFlushStats();
+		}
 		return 0;
 	}
 

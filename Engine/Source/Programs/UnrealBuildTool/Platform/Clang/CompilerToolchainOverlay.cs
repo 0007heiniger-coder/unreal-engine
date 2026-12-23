@@ -2,8 +2,12 @@
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
 using System;
+using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.IO;
+using System.Linq;
 using System.Text;
+using System.Text.Json;
 using EpicGames.Core;
 
 namespace UnrealBuildTool
@@ -22,6 +26,240 @@ namespace UnrealBuildTool
 			return String.Equals(Value, "1", StringComparison.OrdinalIgnoreCase)
 				|| String.Equals(Value, "true", StringComparison.OrdinalIgnoreCase)
 				|| String.Equals(Value, "yes", StringComparison.OrdinalIgnoreCase);
+		}
+
+		public static bool IsFalsy(string? Value)
+		{
+			return String.Equals(Value, "0", StringComparison.OrdinalIgnoreCase)
+				|| String.Equals(Value, "false", StringComparison.OrdinalIgnoreCase)
+				|| String.Equals(Value, "no", StringComparison.OrdinalIgnoreCase);
+		}
+
+		public static bool IsWholeProgramVTablesEnabled(bool bTargetSetting)
+		{
+			string? Override = Environment.GetEnvironmentVariable("UE_WHOLE_PROGRAM_VTABLES");
+			if (!String.IsNullOrWhiteSpace(Override))
+			{
+				if (IsFalsy(Override))
+				{
+					return false;
+				}
+				if (IsTruthy(Override))
+				{
+					return true;
+				}
+			}
+			return bTargetSetting;
+		}
+
+		public static bool IsSelectiveThinLTOEnabled(bool bTargetSetting)
+		{
+			string? Override = Environment.GetEnvironmentVariable("UE_SELECTIVE_THINLTO");
+			if (!String.IsNullOrWhiteSpace(Override))
+			{
+				if (IsFalsy(Override))
+				{
+					return false;
+				}
+				if (IsTruthy(Override))
+				{
+					return true;
+				}
+			}
+			return bTargetSetting;
+		}
+
+		/// <summary>
+		/// Default Tier-1 hot frame-loop closure when Selective ThinLTO is active without an explicit ThinLTOModules list.
+		/// Non-engine project modules compiled at OptimizationMode.Speed are also automatically included.
+		/// </summary>
+		public static readonly HashSet<string> DefaultSelectiveThinLTOModules = new(StringComparer.OrdinalIgnoreCase)
+		{
+			"Core",
+			"CoreUObject",
+			"Engine",
+			"ApplicationCore",
+			"RenderCore",
+			"RHI",
+			"RHICore",
+			"Renderer",
+			"VulkanRHI",
+			"MetalRHI",
+			"OpenGLDrv",
+			"SlateCore",
+			"AudioMixer",
+			"AudioMixerCore",
+			"SignalProcessing",
+			"AnimGraphRuntime",
+			"AnimationCore",
+			"ACLPlugin",
+			"PhysicsCore",
+			"Chaos",
+			"ChaosCore",
+			"Niagara",
+			"NiagaraCore",
+			"VectorVM",
+			"XRBase",
+			"OpenXR",
+			"OpenXRHMD",
+			"OpenXRMetaQuest",
+		};
+
+		private static bool IsClangTarget(ReadOnlyTargetRules Target)
+		{
+			if (Target.Platform == UnrealTargetPlatform.Win64)
+			{
+				return Target.WindowsPlatform.Compiler.IsClang();
+			}
+			return true;
+		}
+
+		/// <summary>
+		/// Determines whether a specific module should emit ThinLTO bitcode (-flto=thin) or native object code.
+		/// When Selective ThinLTO is enabled (bSelectiveThinLTO / UE_SELECTIVE_THINLTO=1) on Clang toolchains,
+		/// only Tier-1 hot frame-loop modules (or an explicit ThinLTOModules list) and non-engine project modules
+		/// compiled at OptimizationMode.Speed emit ThinLTO bitcode while Tier-2/3 warm/cold modules compile to
+		/// native ELF/Mach-O .o files for faster cold/incremental links, lower peak linker RAM, and higher cache hits.
+		/// </summary>
+		public static bool ShouldModuleUseThinLTO(
+			ReadOnlyTargetRules Target,
+			bool bBaseAllowLTCG,
+			string ModuleName,
+			bool bTreatAsEngineModule,
+			bool bIsPlugin,
+			OptimizationMode ModuleOptLevel,
+			bool? ModuleOverride)
+		{
+			if (!bBaseAllowLTCG)
+			{
+				return false;
+			}
+			if (!Target.bPreferThinLTO || !IsClangTarget(Target))
+			{
+				return true;
+			}
+			if (!IsSelectiveThinLTOEnabled(Target.bSelectiveThinLTO))
+			{
+				return true;
+			}
+			if (ModuleOverride.HasValue)
+			{
+				return ModuleOverride.Value;
+			}
+			if (Target.DisableThinLTOModules != null && Target.DisableThinLTOModules.Contains(ModuleName, StringComparer.OrdinalIgnoreCase))
+			{
+				return false;
+			}
+			if (Target.ThinLTOModules != null && Target.ThinLTOModules.Count > 0)
+			{
+				return Target.ThinLTOModules.Contains(ModuleName, StringComparer.OrdinalIgnoreCase);
+			}
+			if (DefaultSelectiveThinLTOModules.Contains(ModuleName))
+			{
+				return true;
+			}
+			return !bTreatAsEngineModule && !bIsPlugin && ModuleOptLevel == OptimizationMode.Speed;
+		}
+
+		public static bool IsThinLTOCacheDisabled()
+		{
+			return IsTruthy(Environment.GetEnvironmentVariable("UE_DISABLE_THINLTO_CACHE"));
+		}
+
+		public static bool IsZstdDebugDisabled()
+		{
+			return IsTruthy(Environment.GetEnvironmentVariable("UE_DISABLE_ZSTD_DEBUG"));
+		}
+
+		private static readonly ConcurrentDictionary<string, bool> ZstdDebugSupportCache = new(StringComparer.Ordinal);
+
+		private static bool ProbeZstdDebugSupport(FileReference ToolPath)
+		{
+			try
+			{
+				string ResolvedPath = ToolPath.FullName;
+				try
+				{
+					FileSystemInfo? TargetInfo = File.ResolveLinkTarget(ToolPath.FullName, returnFinalTarget: true);
+					if (TargetInfo != null)
+					{
+						ResolvedPath = TargetInfo.FullName;
+					}
+				}
+				catch
+				{
+				}
+
+				DirectoryReference? PrefixDir = new FileReference(ResolvedPath).Directory.ParentDirectory;
+				if (PrefixDir != null)
+				{
+					// 1. Direct LLVM prefix: <prefix>/bin/<tool> -> <prefix>/TOOLCHAIN_INFO.json
+					string InfoPath = Path.Combine(PrefixDir.FullName, "TOOLCHAIN_INFO.json");
+					if (File.Exists(InfoPath))
+					{
+						using JsonDocument Doc = JsonDocument.Parse(File.ReadAllText(InfoPath));
+						if (Doc.RootElement.TryGetProperty("build_options", out JsonElement BuildOpts)
+							&& BuildOpts.TryGetProperty("zstd", out JsonElement ZstdProp)
+							&& ZstdProp.ValueKind == JsonValueKind.True)
+						{
+							return true;
+						}
+					}
+
+					// 2. Android NDK overlay: <ndk>/toolchains/llvm/prebuilt/<host>/bin/<tool> -> <ndk>/TOOLCHAIN_OVERLAY.txt
+					DirectoryReference? Cur = PrefixDir;
+					for (int Depth = 0; Depth < 5 && Cur != null; Depth++)
+					{
+						string OverlayPath = Path.Combine(Cur.FullName, "TOOLCHAIN_OVERLAY.txt");
+						if (File.Exists(OverlayPath))
+						{
+							foreach (string Line in File.ReadLines(OverlayPath))
+							{
+								if (String.Equals(Line.Trim(), "zstd=1", StringComparison.OrdinalIgnoreCase))
+								{
+									return true;
+								}
+							}
+							break;
+						}
+						Cur = Cur.ParentDirectory;
+					}
+				}
+			}
+			catch
+			{
+			}
+
+			return false;
+		}
+
+		/// <summary>
+		/// Returns true when the given Clang/LLD/LLVM tool executable belongs to an Angelo compiler-toolchain
+		/// installation or Android NDK overlay built with static Zstd debug-section compression support.
+		/// Cached per tool path + fingerprint; opt out via UE_DISABLE_ZSTD_DEBUG=1.
+		/// </summary>
+		public static bool SupportsZstdDebug(FileReference? ToolPath)
+		{
+			if (ToolPath == null || IsExplicitlyDisabled() || IsZstdDebugDisabled())
+			{
+				return false;
+			}
+
+			string CacheKey = GetToolFingerprint(ToolPath);
+			return ZstdDebugSupportCache.GetOrAdd(CacheKey, _ => ProbeZstdDebugSupport(ToolPath));
+		}
+
+		/// <summary>
+		/// Resolves Angelo PGO+ThinLTO dsymutil for macOS/iOS dSYM generation unless disabled or opted out via
+		/// UE_APPLE_USE_SYSTEM_DSYMUTIL=1.
+		/// </summary>
+		public static FileReference? ResolveAppleDsymutilPath()
+		{
+			if (IsExplicitlyDisabled() || IsTruthy(Environment.GetEnvironmentVariable("UE_APPLE_USE_SYSTEM_DSYMUTIL")))
+			{
+				return null;
+			}
+			return ResolveTool("dsymutil");
 		}
 
 		public static bool IsExplicitlyDisabled()
@@ -133,6 +371,22 @@ namespace UnrealBuildTool
 				}
 			}
 
+			// Fallback: if an Angelo Android NDK overlay (~/android-ndk-angelo/<ver>) is installed,
+			// reuse its overlaid Angelo LLVM 24 bin directory (contains clang-24, ld64.lld, ld.lld, lib/clang/24).
+			string? AndroidOverlay = ResolveAndroidNdkOverlay();
+			if (!String.IsNullOrWhiteSpace(AndroidOverlay))
+			{
+				string PrebuiltHost = OperatingSystem.IsMacOS() ? "darwin-x86_64" : (OperatingSystem.IsLinux() ? "linux-x86_64" : "");
+				if (!String.IsNullOrEmpty(PrebuiltHost))
+				{
+					string OverlayBin = Path.Combine(AndroidOverlay, "toolchains", "llvm", "prebuilt", PrebuiltHost, "bin");
+					if (File.Exists(Path.Combine(OverlayBin, "ld64.lld")) || File.Exists(Path.Combine(OverlayBin, "clang-24")))
+					{
+						return new DirectoryReference(OverlayBin);
+					}
+				}
+			}
+
 			return null;
 		}
 
@@ -167,12 +421,18 @@ namespace UnrealBuildTool
 		}
 
 		/// <summary>
-		/// Resolves Angelo ld64.lld for macOS linking unless opted out via UE_MAC_USE_SYSTEM_LD=1
+		/// Resolves Angelo ld64.lld for macOS linking unless opted out via UE_MAC_USE_SYSTEM_LD=1,
+		/// building with LTO (Apple Clang bitcode uses Darwin-specific attributes that require Apple ld/libLTO),
 		/// or building a Shipping configuration (unless UE_MAC_FORCE_LLD=1).
 		/// </summary>
 		public static FileReference? ResolveMacLldPath(ReadOnlyTargetRules? Target)
 		{
 			if (IsTruthy(Environment.GetEnvironmentVariable("UE_MAC_USE_SYSTEM_LD")))
+			{
+				return null;
+			}
+
+			if (Target != null && Target.bAllowLTCG)
 			{
 				return null;
 			}
@@ -187,6 +447,163 @@ namespace UnrealBuildTool
 		}
 
 		/// <summary>
+		/// Resolves Angelo ld64.lld for opt-in iOS non-LTO Dev/Test links (set UE_IOS_USE_LLD=1;
+		/// Shipping stays on Apple ld unless UE_IOS_FORCE_LLD=1; LTO always stays on Apple ld for Apple Clang bitcode compatibility).
+		/// </summary>
+		public static FileReference? ResolveIOSLldPath(ReadOnlyTargetRules? Target)
+		{
+			if (IsExplicitlyDisabled())
+			{
+				return null;
+			}
+
+			bool bForce = IsTruthy(Environment.GetEnvironmentVariable("UE_IOS_FORCE_LLD"));
+			bool bOptIn = bForce || IsTruthy(Environment.GetEnvironmentVariable("UE_IOS_USE_LLD"));
+			if (!bOptIn)
+			{
+				return null;
+			}
+
+			if (Target != null && Target.bAllowLTCG)
+			{
+				return null;
+			}
+
+			if (Target != null && Target.Configuration == UnrealTargetConfiguration.Shipping && !bForce)
+			{
+				return null;
+			}
+
+			return ResolveTool("ld64.lld");
+		}
+
+		private static bool IsValidAndroidNdkOverlayDir(string CandidateDir)
+		{
+			if (!Directory.Exists(CandidateDir))
+			{
+				return false;
+			}
+
+			string PrebuiltDir = Path.Combine(CandidateDir, "toolchains", "llvm", "prebuilt");
+			if (!Directory.Exists(PrebuiltDir))
+			{
+				return false;
+			}
+
+			string Suffix = BuildHostPlatform.Current.BinarySuffix;
+			try
+			{
+				foreach (string HostDir in Directory.EnumerateDirectories(PrebuiltDir))
+				{
+					string ClangBin = Path.Combine(HostDir, "bin", $"clang++{Suffix}");
+					if (File.Exists(ClangBin))
+					{
+						return true;
+					}
+				}
+			}
+			catch
+			{
+				return false;
+			}
+
+			return false;
+		}
+
+		private static string? ExpandHomePath(string? RawPath)
+		{
+			if (String.IsNullOrWhiteSpace(RawPath))
+			{
+				return null;
+			}
+
+			string Expanded = RawPath.Trim();
+			if (Expanded == "~" || Expanded.StartsWith("~/", StringComparison.Ordinal) || Expanded.StartsWith("~\\", StringComparison.Ordinal))
+			{
+				string Home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+				if (!String.IsNullOrWhiteSpace(Home))
+				{
+					Expanded = Expanded.Length == 1 ? Home : Path.Combine(Home, Expanded.Substring(2));
+				}
+			}
+			return Expanded;
+		}
+
+		/// <summary>
+		/// Auto-detects an installed Angelo Android NDK overlay (via ANGELO_ANDROID_NDK_ROOT,
+		/// COMPILER_TOOLCHAIN_ANDROID_NDK, or canonical ~/android-ndk-angelo/&lt;ver&gt;) when NDKROOT is not explicitly set.
+		/// </summary>
+		public static string? ResolveAndroidNdkOverlay()
+		{
+			if (IsExplicitlyDisabled())
+			{
+				return null;
+			}
+
+			string?[] ExplicitCandidates =
+			{
+				ExpandHomePath(Environment.GetEnvironmentVariable("ANGELO_ANDROID_NDK_ROOT")),
+				ExpandHomePath(Environment.GetEnvironmentVariable("COMPILER_TOOLCHAIN_ANDROID_NDK")),
+			};
+
+			foreach (string? Candidate in ExplicitCandidates)
+			{
+				if (Candidate != null && IsValidAndroidNdkOverlayDir(Candidate))
+				{
+					return Candidate;
+				}
+			}
+
+			string Home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+			if (!String.IsNullOrWhiteSpace(Home))
+			{
+				string OverlayRoot = Path.Combine(Home, "android-ndk-angelo");
+				if (IsValidAndroidNdkOverlayDir(OverlayRoot))
+				{
+					return OverlayRoot;
+				}
+
+				if (Directory.Exists(OverlayRoot))
+				{
+					try
+					{
+						string? BestCandidate = null;
+						Version? BestVersion = null;
+						foreach (string SubDir in Directory.EnumerateDirectories(OverlayRoot))
+						{
+							if (!IsValidAndroidNdkOverlayDir(SubDir))
+							{
+								continue;
+							}
+							string Leaf = Path.GetFileName(SubDir);
+							if (Version.TryParse(Leaf, out Version? Parsed))
+							{
+								if (BestVersion == null || Parsed > BestVersion)
+								{
+									BestVersion = Parsed;
+									BestCandidate = SubDir;
+								}
+							}
+							else if (BestCandidate == null)
+							{
+								BestCandidate = SubDir;
+							}
+						}
+						if (BestCandidate != null)
+						{
+							return BestCandidate;
+						}
+					}
+					catch
+					{
+					}
+				}
+			}
+
+			return null;
+		}
+
+		/// <summary>
 		/// Returns a stable content/mtime fingerprint for a resolved tool executable so replacing a tool in place
 		/// invalidates UBT makefiles and link action CommandVersions.
 		/// </summary>
@@ -198,7 +615,8 @@ namespace UnrealBuildTool
 			}
 			try
 			{
-				FileInfo Info = new FileInfo(ToolPath.FullName);
+				FileSystemInfo Resolved = File.ResolveLinkTarget(ToolPath.FullName, returnFinalTarget: true) ?? new FileInfo(ToolPath.FullName);
+				FileInfo Info = Resolved as FileInfo ?? new FileInfo(Resolved.FullName);
 				return $"{ToolPath.FullName}|{Info.Length}|{Info.LastWriteTimeUtc.Ticks}";
 			}
 			catch
@@ -217,13 +635,46 @@ namespace UnrealBuildTool
 			Metadata.AppendLine($"CompilerToolchainOverlay.BinDir={BinDir?.FullName ?? "none"}");
 			if (BinDir != null)
 			{
-				Metadata.AppendLine($"CompilerToolchainOverlay.Clang={GetToolFingerprint(ResolveTool("clang++"))}");
+				FileReference? ClangTool = ResolveTool("clang++");
+				Metadata.AppendLine($"CompilerToolchainOverlay.Clang={GetToolFingerprint(ClangTool)}");
 				Metadata.AppendLine($"CompilerToolchainOverlay.Lld={GetToolFingerprint(ResolveTool("ld.lld"))}");
 				Metadata.AppendLine($"CompilerToolchainOverlay.Ld64Lld={GetToolFingerprint(ResolveTool("ld64.lld"))}");
+				Metadata.AppendLine($"CompilerToolchainOverlay.LlvmAr={GetToolFingerprint(ResolveTool("llvm-ar"))}");
+				Metadata.AppendLine($"CompilerToolchainOverlay.LlvmObjcopy={GetToolFingerprint(ResolveTool("llvm-objcopy"))}");
+				Metadata.AppendLine($"CompilerToolchainOverlay.Dsymutil={GetToolFingerprint(ResolveAppleDsymutilPath())}");
+				Metadata.AppendLine($"CompilerToolchainOverlay.ZstdDebug={SupportsZstdDebug(ClangTool)}");
 			}
 			Metadata.AppendLine($"CompilerToolchainOverlay.Disabled={Environment.GetEnvironmentVariable("UE_DISABLE_COMPILER_TOOLCHAIN") ?? ""}");
+			Metadata.AppendLine($"CompilerToolchainOverlay.Required={Environment.GetEnvironmentVariable("UE_REQUIRE_COMPILER_TOOLCHAIN") ?? ""}");
 			Metadata.AppendLine($"CompilerToolchainOverlay.MacUseSystemLd={Environment.GetEnvironmentVariable("UE_MAC_USE_SYSTEM_LD") ?? ""}");
 			Metadata.AppendLine($"CompilerToolchainOverlay.MacForceLld={Environment.GetEnvironmentVariable("UE_MAC_FORCE_LLD") ?? ""}");
+			Metadata.AppendLine($"CompilerToolchainOverlay.IosUseLld={Environment.GetEnvironmentVariable("UE_IOS_USE_LLD") ?? ""}");
+			Metadata.AppendLine($"CompilerToolchainOverlay.IosForceLld={Environment.GetEnvironmentVariable("UE_IOS_FORCE_LLD") ?? ""}");
+			Metadata.AppendLine($"CompilerToolchainOverlay.AppleUseSystemDsymutil={Environment.GetEnvironmentVariable("UE_APPLE_USE_SYSTEM_DSYMUTIL") ?? ""}");
+			Metadata.AppendLine($"CompilerToolchainOverlay.WholeProgramVTables={Environment.GetEnvironmentVariable("UE_WHOLE_PROGRAM_VTABLES") ?? ""}");
+			Metadata.AppendLine($"CompilerToolchainOverlay.SelectiveThinLTO={Environment.GetEnvironmentVariable("UE_SELECTIVE_THINLTO") ?? ""}");
+			Metadata.AppendLine($"CompilerToolchainOverlay.DisableThinLTOCache={Environment.GetEnvironmentVariable("UE_DISABLE_THINLTO_CACHE") ?? ""}");
+			Metadata.AppendLine($"CompilerToolchainOverlay.DisableZstdDebug={Environment.GetEnvironmentVariable("UE_DISABLE_ZSTD_DEBUG") ?? ""}");
+
+			string? ExplicitNdk = Environment.GetEnvironmentVariable("NDKROOT") ?? Environment.GetEnvironmentVariable("ANDROID_NDK_ROOT");
+			string? ActiveNdk = ResolveAndroidNdkOverlay();
+			if (String.IsNullOrWhiteSpace(ActiveNdk) || (!String.IsNullOrWhiteSpace(ExplicitNdk) && String.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("ANGELO_ANDROID_NDK_ROOT")) && String.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable("COMPILER_TOOLCHAIN_ANDROID_NDK"))))
+			{
+				ActiveNdk = !String.IsNullOrWhiteSpace(ExplicitNdk) ? ExplicitNdk.Replace("\"", "", StringComparison.Ordinal) : ActiveNdk;
+			}
+			Metadata.AppendLine($"CompilerToolchainOverlay.NdkRootEnv={Environment.GetEnvironmentVariable("NDKROOT") ?? ""}");
+			Metadata.AppendLine($"CompilerToolchainOverlay.AndroidNdkRootEnv={Environment.GetEnvironmentVariable("ANDROID_NDK_ROOT") ?? ""}");
+			Metadata.AppendLine($"CompilerToolchainOverlay.AndroidNdkOverlay={ResolveAndroidNdkOverlay() ?? "none"}");
+			if (!String.IsNullOrWhiteSpace(ActiveNdk))
+			{
+				string PrebuiltHost = OperatingSystem.IsMacOS() ? "darwin-x86_64" : (OperatingSystem.IsLinux() ? "linux-x86_64" : "windows-x86_64");
+				string Suffix = BuildHostPlatform.Current.BinarySuffix;
+				FileReference NdkClang = new(Path.Combine(ActiveNdk, "toolchains", "llvm", "prebuilt", PrebuiltHost, "bin", $"clang++{Suffix}"));
+				FileReference NdkLld = new(Path.Combine(ActiveNdk, "toolchains", "llvm", "prebuilt", PrebuiltHost, "bin", $"ld.lld{Suffix}"));
+				Metadata.AppendLine($"CompilerToolchainOverlay.AndroidNdkClang={GetToolFingerprint(NdkClang)}");
+				Metadata.AppendLine($"CompilerToolchainOverlay.AndroidNdkLld={GetToolFingerprint(NdkLld)}");
+				Metadata.AppendLine($"CompilerToolchainOverlay.AndroidNdkZstdDebug={SupportsZstdDebug(NdkClang)}");
+			}
 			Metadata.AppendLine($"AgentEditor.UniqueBuild={Environment.GetEnvironmentVariable("UE_AGENT_EDITOR_UNIQUE_BUILD") ?? ""}");
 			Metadata.AppendLine($"AgentEditor.ExtraPlugins={Environment.GetEnvironmentVariable("UE_AGENT_EDITOR_EXTRA_PLUGINS") ?? ""}");
 		}

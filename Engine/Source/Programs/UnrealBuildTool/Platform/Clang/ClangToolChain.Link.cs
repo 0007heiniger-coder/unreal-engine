@@ -82,6 +82,7 @@ namespace UnrealBuildTool
 					DirectoryReference? thinLTOCacheDir = DirectoryReference.FromString(linkEnvironment.ThinLTOCacheDirectory);
 					if (thinLTOCacheDir != null)
 					{
+						DirectoryReference.CreateDirectory(thinLTOCacheDir);
 						arguments.Add($"-Wl,--thinlto-cache-dir=\"{NormalizeCommandLinePath(thinLTOCacheDir, linkEnvironment.RootPaths)}\"");
 						string? thinLTOCachePruningArgs = linkEnvironment.ThinLTOCachePruningArguments;
 						if (thinLTOCachePruningArgs != null)

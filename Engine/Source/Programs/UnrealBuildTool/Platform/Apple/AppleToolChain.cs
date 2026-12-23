@@ -957,12 +957,27 @@ namespace UnrealBuildTool
 
 			if (bLTOEnabled && bThinLTOEnabled)
 			{
-				arguments.Remove("-Wl,--thinlto-jobs=all"); // unsupported
+				arguments.Remove("-Wl,--thinlto-jobs=all"); // unsupported by Apple ld
 
 				if (linkEnvironment.ThinLTOCacheDirectory != null)
 				{
 					arguments.RemoveAll(x => x.StartsWith("-Wl,--thinlto-cache", StringComparison.Ordinal));
+					DirectoryReference? thinLTOCacheDir = DirectoryReference.FromString(linkEnvironment.ThinLTOCacheDirectory);
+					if (thinLTOCacheDir != null)
+					{
+						// Apple ld only performs non-recursive mkdir(), so create the full cache path upfront.
+						DirectoryReference.CreateDirectory(thinLTOCacheDir);
+						arguments.Add($"-Wl,-cache_path_lto,\"{NormalizeCommandLinePath(thinLTOCacheDir, linkEnvironment.RootPaths)}\"");
+						arguments.Add("-Wl,-prune_interval_lto,86400");
+						arguments.Add("-Wl,-prune_after_lto,604800");
+						arguments.Add("-Wl,-max_relative_cache_size_lto,20");
+					}
 				}
+			}
+
+			if (bLTOEnabled)
+			{
+				arguments.Add("-Wl,-mllvm,-enable-ext-tsp-block-placement=1");
 			}
 		}
 

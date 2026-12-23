@@ -462,6 +462,10 @@ namespace UnrealBuildTool
 
 		public bool bPreferThinLTO => Inner.bPreferThinLTO;
 
+		public bool bSelectiveThinLTO => Inner.bSelectiveThinLTO;
+
+		public bool bWholeProgramVTables => Inner.bWholeProgramVTables;
+
 		public bool bThinLTODistributed => Inner.bThinLTODistributed;
 
 		public bool bCompressDebugFile => Inner.bCompressDebugFile;
@@ -655,6 +659,10 @@ namespace UnrealBuildTool
 		public IReadOnlyList<string>? OptimizeForSizeModules => Inner.OptimizeForSizeModules;
 
 		public IReadOnlyList<string>? OptimizeForSizeAndSpeedModules => Inner.OptimizeForSizeAndSpeedModules;
+
+		public IReadOnlyList<string>? ThinLTOModules => Inner.ThinLTOModules;
+
+		public IReadOnlyList<string>? DisableThinLTOModules => Inner.DisableThinLTOModules;
 
 		public IReadOnlyList<UnrealTargetPlatform>? OptedInModulePlatforms => Inner.OptedInModulePlatforms;
 

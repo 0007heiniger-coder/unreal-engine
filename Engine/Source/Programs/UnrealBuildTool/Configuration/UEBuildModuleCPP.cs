@@ -1904,6 +1904,11 @@ namespace UnrealBuildTool
 				return false;
 			}
 
+			if (ModuleCompileEnvironment.bAllowLTCG != CompileEnvironment.bAllowLTCG)
+			{
+				return false;
+			}
+
 			return true;
 		}
 
@@ -2050,6 +2055,11 @@ namespace UnrealBuildTool
 				}
 			}
 
+			if (CompileEnvironment.bAllowLTCG != BaseCompileEnvironment.bAllowLTCG)
+			{
+				Variant += CompileEnvironment.bAllowLTCG ? ".LTCG" : ".NoLTCG";
+			}
+
 			// Always add the cpp standard into the filename to prevent variants when the engine standard is mismatched with a project
 			switch (CompileEnvironment.CppStandard)
 			{
@@ -2098,6 +2108,7 @@ namespace UnrealBuildTool
 			CompileEnvironment.bRequiresPlatformSDK = ModuleCompileEnvironment.bRequiresPlatformSDK;
 			CompileEnvironment.bUseUnity = ModuleCompileEnvironment.bUseUnity; // Used by cache bucket. We want shared pch in same bucket
 			CompileEnvironment.bStaticAnalyzerExtensions = ModuleCompileEnvironment.bStaticAnalyzerExtensions;
+			CompileEnvironment.bAllowLTCG = ModuleCompileEnvironment.bAllowLTCG;
 		}
 
 		/// <summary>
@@ -2761,6 +2772,14 @@ namespace UnrealBuildTool
 			Result.bUseAutoRTFMCompiler = Target.bUseAutoRTFMCompiler;
 			Result.FPassPlugins = Rules.FPassPlugins;
 			Result.OptimizationLevel = Rules.OptimizationLevel;
+			Result.bAllowLTCG = CompilerToolchainOverlay.ShouldModuleUseThinLTO(
+				Target,
+				Result.bAllowLTCG,
+				Name,
+				Rules.bTreatAsEngineModule,
+				Rules.Plugin != null,
+				Result.OptimizationLevel,
+				Rules.bAllowLTCGOverride);
 			Result.FPSemantics = Rules.FPSemantics;
 
 			if (Target.Platform.IsInGroup(UnrealPlatformGroup.Apple))

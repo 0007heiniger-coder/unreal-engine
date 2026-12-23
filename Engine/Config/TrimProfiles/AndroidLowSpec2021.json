@@ -127,6 +127,9 @@
 	"Shipping": {
 		"bUseAdaptiveUnityBuild": false,
 		"bUseGameplayDebugger": false,
+		"bDisableDebugInfoForGeneratedCode": true,
+		"DebugInfoLineTablesOnly": "EnginePlugins",
+		"DebugInfoSimpleTemplateNames": "Full",
 		"GlobalDefinitions": [
 			"UE_WITH_CVAR_HELP_TEXT=0"
 		]

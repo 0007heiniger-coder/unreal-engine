@@ -797,6 +797,12 @@ namespace UnrealBuildTool
 		}
 
 		/// <summary>
+		/// Optional per-module override to include (true) or exclude (false) this module from ThinLTO bitcode
+		/// when <see cref="TargetRules.bSelectiveThinLTO"/> is enabled.
+		/// </summary>
+		public bool? bAllowLTCGOverride { get; set; } = null;
+
+		/// <summary>
 		/// Allows overriding the FP semantics for this module.
 		/// </summary>
 		public FPSemanticsMode FPSemantics

@@ -6756,6 +6756,16 @@ namespace UnrealBuildTool
 		{
 			UEBuildPlatform BuildPlatform = UEBuildPlatform.GetBuildPlatform(Platform);
 
+			string? EffectiveThinLTOCacheDir = Rules.ThinLTOCacheDirectory;
+			string? EffectiveThinLTOCachePruningArgs = Rules.ThinLTOCachePruningArguments;
+			if (ToolChain is ClangToolChain && Rules.bAllowLTCG && Rules.bPreferThinLTO && String.IsNullOrEmpty(EffectiveThinLTOCacheDir) && !CompilerToolchainOverlay.IsThinLTOCacheDisabled())
+			{
+				EffectiveThinLTOCacheDir = DirectoryReference.Combine(ProjectIntermediateDirectory, "ThinLTOCache").FullName;
+				EffectiveThinLTOCachePruningArgs ??= "prune_interval=86400s:prune_after=604800s:cache_size=20%:cache_size_bytes=8g";
+			}
+			GlobalLinkEnvironment.ThinLTOCacheDirectory = EffectiveThinLTOCacheDir;
+			GlobalLinkEnvironment.ThinLTOCachePruningArguments = EffectiveThinLTOCachePruningArgs;
+
 			ToolChain.SetUpGlobalEnvironment(Rules, GlobalCompileEnvironment, GlobalLinkEnvironment);
 
 			// @Hack: This to prevent UHT from listing CoreUObject.init.gen.cpp as its dependency.
@@ -6783,6 +6793,7 @@ namespace UnrealBuildTool
 			GlobalCompileEnvironment.bWithAssembly = Rules.bWithAssembly;
 			GlobalCompileEnvironment.bUseIncrementalLinking = Rules.bUseIncrementalLinking;
 			GlobalCompileEnvironment.bAllowLTCG = Rules.bAllowLTCG;
+			GlobalCompileEnvironment.bWholeProgramVTables = CompilerToolchainOverlay.IsWholeProgramVTablesEnabled(Rules.bWholeProgramVTables);
 			GlobalCompileEnvironment.bPGOOptimize = Rules.bPGOOptimize;
 			GlobalCompileEnvironment.bPGOProfile = Rules.bPGOProfile;
 			GlobalCompileEnvironment.bAllowRemotelyCompiledPCHs = Rules.bAllowRemotelyCompiledPCHs;
@@ -6825,8 +6836,8 @@ namespace UnrealBuildTool
 			GlobalLinkEnvironment.bUsePDBFiles = Rules.bUsePDBFiles;
 			GlobalLinkEnvironment.PackagePath = Rules.PackagePath;
 			GlobalLinkEnvironment.CrashDiagnosticDirectory = Rules.CrashDiagnosticDirectory;
-			GlobalLinkEnvironment.ThinLTOCacheDirectory = Rules.ThinLTOCacheDirectory;
-			GlobalLinkEnvironment.ThinLTOCachePruningArguments = Rules.ThinLTOCachePruningArguments;
+			GlobalLinkEnvironment.ThinLTOCacheDirectory = EffectiveThinLTOCacheDir;
+			GlobalLinkEnvironment.ThinLTOCachePruningArguments = EffectiveThinLTOCachePruningArgs;
 			GlobalLinkEnvironment.BundleDirectory = BuildPlatform.GetBundleDirectory(Rules, Binaries[0].OutputFilePaths);
 			GlobalLinkEnvironment.BundleVersion = Rules.BundleVersion;
 			GlobalLinkEnvironment.bAllowLTCG = Rules.bAllowLTCG;

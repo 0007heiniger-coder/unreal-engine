@@ -99,6 +99,7 @@
 	],
 	"Platforms": {
 		"Android": {
+			"MinArm64CpuTarget": "Armv8_2A",
 			"EnablePlugins": [
 				"AndroidDeviceProfileSelector",
 				"AndroidPermission",
@@ -144,6 +145,9 @@
 	"Shipping": {
 		"bUseAdaptiveUnityBuild": false,
 		"bUseGameplayDebugger": false,
+		"bDisableDebugInfoForGeneratedCode": true,
+		"DebugInfoLineTablesOnly": "EnginePlugins",
+		"DebugInfoSimpleTemplateNames": "Full",
 		"GlobalDefinitions": [
 			"UE_WITH_CVAR_HELP_TEXT=0"
 		]

@@ -195,6 +195,17 @@ namespace UnrealBuildTool
 		/// AWS Graviton4 CPU - ARM Neoverse V2 uArch with ARMv9.0-A ISA + SVE2 + bf16 + rng + crypto extensions
 		/// </summary>
 		Graviton4,
+
+		/// <summary>
+		/// Modern mobile/desktop ARMv8.2-A CPU with LSE atomics, FP16, dotprod, and RCPC extensions (e.g. Snapdragon 845+/7xx+, Tensor, Exynos 9810+, Dimensity, Meta Quest 3).
+		/// Eliminates -moutline-atomics overhead in favor of single-instruction LSE atomics.
+		/// </summary>
+		Armv8_2A,
+
+		/// <summary>
+		/// ARMv9.0-A CPU with LSE, FP16, dotprod, RCPC, I8MM, and BF16 extensions (e.g. Snapdragon XR2 Gen 2 / Meta Quest 3 &amp; 3S, Snapdragon 8 Gen 1+, Tensor G3+, Dimensity 9000+).
+		/// </summary>
+		Armv9A,
 	}
 
 	/// <summary>
@@ -589,6 +600,12 @@ namespace UnrealBuildTool
 		public bool bAllowLTCG;
 
 		/// <summary>
+		/// Enables Clang whole-program vtable optimizations (-fwhole-program-vtables) on monolithic hidden-visibility LTO/ThinLTO builds.
+		/// Third-party headers wrapped in THIRD_PARTY_INCLUDES_START/END are automatically marked lto_visibility_public for soundness with prebuilt static libs.
+		/// </summary>
+		public bool bWholeProgramVTables;
+
+		/// <summary>
 		/// Whether to enable Profile Guided Optimization (PGO) instrumentation in this build.
 		/// </summary>
 		public bool bPGOProfile;
@@ -937,6 +954,7 @@ namespace UnrealBuildTool
 			bSupportEditAndContinue = Other.bSupportEditAndContinue;
 			bUseIncrementalLinking = Other.bUseIncrementalLinking;
 			bAllowLTCG = Other.bAllowLTCG;
+			bWholeProgramVTables = Other.bWholeProgramVTables;
 			bPGOOptimize = Other.bPGOOptimize;
 			bPGOProfile = Other.bPGOProfile;
 			PGOFilenamePrefix = Other.PGOFilenamePrefix;

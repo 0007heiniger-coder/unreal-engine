@@ -2439,6 +2439,28 @@ namespace UnrealBuildTool
 		public bool bPreferThinLTO { get; set; } = true;
 
 		/// <summary>
+		/// Enables 3-tier Selective ThinLTO: emits -flto=thin bitcode only for Tier-1 hot frame-loop modules
+		/// (<see cref="ThinLTOModules"/> or the default UE hot closure + project game modules) while compiling
+		/// Tier-2/3 warm/cold modules as native .o files (no LTO bitcode) to cut cold/incremental link time and peak RAM.
+		/// Automatically disables -fwhole-program-vtables to preserve 100% C++ vtable soundness across native/bitcode boundaries.
+		/// </summary>
+		[RequiresUniqueBuildEnvironment]
+		[CommandLine("-SelectiveThinLTO")]
+		[CommandLine("-NoSelectiveThinLTO", Value = "false")]
+		[XmlConfigFile(Category = "BuildConfiguration")]
+		public bool bSelectiveThinLTO { get; set; } = false;
+
+		/// <summary>
+		/// Enables Clang whole-program vtable devirtualization (-fwhole-program-vtables) on monolithic hidden-visibility LTO/ThinLTO builds.
+		/// Third-party headers inside THIRD_PARTY_INCLUDES_START/END are marked lto_visibility_public to remain safe with prebuilt static libraries.
+		/// </summary>
+		[RequiresUniqueBuildEnvironment]
+		[CommandLine("-WholeProgramVTables")]
+		[CommandLine("-NoWholeProgramVTables", Value = "false")]
+		[XmlConfigFile(Category = "BuildConfiguration")]
+		public bool bWholeProgramVTables { get; set; } = false;
+
+		/// <summary>
 		/// Directory where to put the ThinLTO cache on supported platforms.
 		/// </summary>
 		[CommandLine("-ThinLTOCacheDirectory")]
@@ -3107,6 +3129,21 @@ namespace UnrealBuildTool
 		/// </summary>
 		[XmlConfigFile(Category = "ModuleConfiguration", Name = "OptimizeForSizeAndSpeed")]
 		public string[]? OptimizeForSizeAndSpeedModules = null;
+
+		/// <summary>
+		/// Explicit Tier-1 module closure to compile with -flto=thin when <see cref="bSelectiveThinLTO"/> is enabled.
+		/// If null or empty, UBT uses the built-in UE hot frame-loop closure plus non-engine project modules at Speed.
+		/// </summary>
+		[RequiresUniqueBuildEnvironment]
+		[XmlConfigFile(Category = "ModuleConfiguration", Name = "ThinLTOModules")]
+		public string[]? ThinLTOModules = null;
+
+		/// <summary>
+		/// Modules explicitly excluded from -flto=thin (compiled to native .o) when <see cref="bSelectiveThinLTO"/> is enabled.
+		/// </summary>
+		[RequiresUniqueBuildEnvironment]
+		[XmlConfigFile(Category = "ModuleConfiguration", Name = "DisableThinLTOModules")]
+		public string[]? DisableThinLTOModules = null;
 
 		/// <summary>
 		/// When generating project files, specifies the name of the project file to use when there are multiple targets of the same type.

@@ -3,9 +3,11 @@
 
 #include "MetalShaderCompiler.h"
 
+#include "Async/ParallelFor.h"
 #include "Containers/AnsiString.h"
 #include "Containers/ArrayView.h"
 #include "HAL/PlatformFileManager.h"
+#include "HAL/PlatformTLS.h"
 #include "MetalShaderFormat.h"
 #include "MetalShaderResources.h"
 #include "Misc/ConfigCacheIni.h"
@@ -13,6 +15,8 @@
 #include "Misc/EngineVersion.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
+#include "Misc/ScopeExit.h"
+#include <atomic>
 #include "ShaderCompilerCommon.h"
 #include "ShaderCompilerCommonInternal.h"
 #include "ShaderCompilerDefinitions.h"
@@ -784,12 +788,16 @@ void BuildMetalShaderOutput(
         }
 		else
 		{
-			// Compiler available - more intermediate files will be created. 
-			// TODO How to handle multiple streams on the same machine? Needs more uniqueness in the temp dir
+			// Compiler available - more intermediate files will be created.
+			// Include ShaderInput.Hash in the temp base filename so concurrent jobs with identical MSL
+			// source text but different compile flags (e.g. -ffast-math vs -fno-fast-math, -Os, debug)
+			// never race on the same .metal / .air / .metallib temp files.
 			const FString& CompilerVersionString = FMetalCompilerToolchain::Get()->GetCompilerVersionString(ShaderPlatform);
-			
-			// The base name (which is <temp>/CRCHash_Length)
-			FString BaseFileName = FPaths::Combine(TempDir, HashedName);
+			FString InputHashString;
+			BytesToHex(ShaderInput.Hash.GetBytes(), 8, InputHashString);
+
+			// The base name (which is <temp>/CRCHash_Length_<InputHash>)
+			FString BaseFileName = FPaths::Combine(TempDir, FString::Printf(TEXT("%s_%s"), *HashedName, *InputHashString));
 			// The actual metal shadertext, a .metal file
 			FString MetalFileName = BaseFileName + FMetalCompilerToolchain::MetalExtention;
 			// The compiled shader, as AIR. An .air file.
@@ -845,10 +853,19 @@ void BuildMetalShaderOutput(
 			Job.bCompileAsPCH = false;
 			Job.ReturnCode = 0;
 			
-			// Module cache path to ensure that we don't have clashes across multiple instances.
-			FString InputHashString;
-			BytesToHex(ShaderInput.Hash.GetBytes(), 8, InputHashString);
-			const FString& ModulesCachePath = TempDir / TEXT("ModuleCache") / InputHashString;
+			// Module cache path: reuse one cache per thread + SDK inside the process-scoped TempDir so
+			// `metal -c` compiles the ~5MB metal_stdlib PCM once per worker thread instead of once per shader.
+			// Different -std/-mios-version-min/-ffast-math flags automatically hash to distinct subdirs inside it.
+			FString ModulesCachePath;
+			if (FMetalCompilerToolchain::Get()->ShouldUseSharedModuleCache())
+			{
+				const EAppleSDKType SDK = FMetalCompilerToolchain::MetalFormatToSDK(ShaderInput.ShaderFormat);
+				ModulesCachePath = TempDir / TEXT("ModuleCache") / FString::Printf(TEXT("T%u_%d"), FPlatformTLS::GetCurrentThreadId(), static_cast<int32>(SDK));
+			}
+			else
+			{
+				ModulesCachePath = TempDir / TEXT("ModuleCache") / InputHashString;
+			}
 			Job.ModuleCacheDirectory = ModulesCachePath;
 			
 			bSucceeded = FMetalCompilerToolchain::Get()->CompileMetalShader(Job, Bytecode);
@@ -1474,14 +1491,14 @@ bool FinalizeLibrary_Metal(FName const& Format, FString const& WorkingDir, FStri
         if (bCompiledWithMetalShaderConverter)
         {
             // Merge .metallib into a single .metallib.
-            
-            // Number of air per batch (limited by PlatformProcessLimits::MaxArgvParameters).
-            static constexpr int32 NumArgcPerBatch = 96;
-    
+
+            // Number of air per batch (kept well below PlatformProcessLimits::MaxArgvParameters while minimizing metal-pack spawns).
+            static constexpr int32 NumArgcPerBatch = 200;
+
             TArray<FString> MetalPackArgsBatches;
             FString MetalPackArgs;
-            uint32 CurPackArgsArgc = 0;
-    
+            int32 CurPackArgsArgc = 0;
+
             uint32 Index = 0;
             for (auto Shader : Shaders)
             {
@@ -1494,13 +1511,13 @@ bool FinalizeLibrary_Metal(FName const& Format, FString const& WorkingDir, FStri
 
                 FString SourceFilePath = FString::Printf(TEXT("\"%s/%s\""), *FullyQualifiedWorkingDir, *FileName);
 
-				MetalPackArgs += FString::Printf(TEXT("%s "), *SourceFilePath);
+                MetalPackArgs += FString::Printf(TEXT("%s "), *SourceFilePath);
                 CurPackArgsArgc++;
 
-                if (CurPackArgsArgc > NumArgcPerBatch)
+                if (CurPackArgsArgc >= NumArgcPerBatch)
                 {
-					MetalPackArgsBatches.Add(MetalPackArgs);
-					MetalPackArgs.Empty(); // TODO: Might switch to SetNum(0); as Empty() implicitly reallocs (IIRC)
+                    MetalPackArgsBatches.Add(MoveTemp(MetalPackArgs));
+                    MetalPackArgs.Empty();
                     CurPackArgsArgc = 0;
                 }
             }
@@ -1508,83 +1525,186 @@ bool FinalizeLibrary_Metal(FName const& Format, FString const& WorkingDir, FStri
             // Add pending batch to the list.
             if (MetalPackArgs.Len() > 0)
             {
-				MetalPackArgsBatches.Add(MetalPackArgs);
+                MetalPackArgsBatches.Add(MoveTemp(MetalPackArgs));
             }
             bArchiveFileValid = (Shaders.Num() > 0);
 
             {
                 // handle compile error
                 if (ReturnCode != 0 || !bArchiveFileValid)
-				{
-					UE_LOGF(LogShaders, Error, "Archiving failed: no valid input for metal-pack.");
-					return false;
-				}
-				
-				// MetalPack each batch.
-				FString BatchMergeArgs;
-				for (int32 BatchIdx = 0; BatchIdx < MetalPackArgsBatches.Num(); BatchIdx++)
-				{
-					FString BatchOutputFile = FString::Printf(TEXT("MetalPackBatch_%d_"), BatchIdx);
-					FString BatchOutputPath = FPaths::CreateTempFilename(*FullyQualifiedWorkingDir, *BatchOutputFile);
+                {
+                    UE_LOGF(LogShaders, Error, "Archiving failed: no valid input for metal-pack.");
+                    return false;
+                }
 
-					BatchMergeArgs += FString::Printf(TEXT("\"%s\" "), *BatchOutputPath);
+                const int32 NumBatches = MetalPackArgsBatches.Num();
+                const FString& LocalMetalLibPath = LibraryPath;
+                if (FPaths::FileExists(LocalMetalLibPath))
+                {
+                    UE_LOGF(LogMetalShaderCompiler, Warning, "Archiving warning: target metallib already exists and will be overwritten: %ls", *LocalMetalLibPath);
+                }
 
-                    UE_LOGF(LogMetalShaderCompiler, Display, "[%d/%d] %ls", (BatchIdx + 1), MetalPackArgsBatches.Num(), *BatchOutputPath);
+                // Single-batch fast path: pack directly into the final target metallib without a redundant merge pass.
+                if (NumBatches == 1)
+                {
+                    FString MetalPackParams = FString::Printf(TEXT("-pack-metallibs internal -pack-descriptors internal -pack-reflections internal %s -o \"%s\""), *MetalPackArgsBatches[0], *LocalMetalLibPath);
+                    ReturnCode = 0;
+                    Results.Empty();
+                    Errors.Empty();
 
-					FString MetalPackParams = FString::Printf(TEXT("-pack-metallibs internal -pack-descriptors internal -pack-reflections internal %s -o \"%s\""), *MetalPackArgsBatches[BatchIdx], *BatchOutputPath);
-					ReturnCode = 0;
-					Results.Empty();
-					Errors.Empty();
+                    bool bSuccess = Toolchain->ExecMetalPack(SDK, *MetalPackParams, &ReturnCode, &Results, &Errors);
+                    if (!bSuccess || ReturnCode != 0)
+                    {
+                        UE_LOGF(LogShaders, Error, "Archiving failed: metal-pack failed with code %d: %ls %ls", ReturnCode, *Results, *Errors);
+                        return false;
+                    }
+                    if (bStripLibs && !Toolchain->StripMetalLib(SDK, LocalMetalLibPath, LocalMetalLibPath, false))
+                    {
+                        UE_LOGF(LogShaders, Error, "Archiving failed: metal-strip failed for %ls", *LocalMetalLibPath);
+                        return false;
+                    }
+                    bOK = (IFileManager::Get().FileSize(*LibraryPath) > 0);
+                    if (!bOK)
+                    {
+                        UE_LOGF(LogShaders, Error, "Archiving failed: empty metallib output at %ls", *LibraryPath);
+                    }
+                    return bOK;
+                }
 
-					bool bSuccess = Toolchain->ExecMetalPack(SDK, *MetalPackParams, &ReturnCode, &Results, &Errors);
+                // Multi-batch path: MetalPack each batch in parallel (independent inputs/outputs), preserving deterministic merge order.
+                TArray<FString> TempBatchFilesToClean;
+                ON_SCOPE_EXIT
+                {
+                    for (const FString& TempFile : TempBatchFilesToClean)
+                    {
+                        if (!TempFile.IsEmpty() && FPaths::FileExists(TempFile))
+                        {
+                            IFileManager::Get().Delete(*TempFile, false, true, true);
+                        }
+                    }
+                };
 
-					// handle compile error
-					if (!bSuccess || ReturnCode != 0)
-					{
-						UE_LOGF(LogShaders, Error, "Archiving failed: metal-pack failed with code %d: %ls %ls", ReturnCode, *Results, *Errors);
-					}
-					
-					if (bStripLibs)
-					{
-						bSuccess = Toolchain->StripMetalLib(SDK, BatchOutputPath, BatchOutputPath, false);
-					}
-				}
+                TArray<FString> BatchOutputPaths;
+                BatchOutputPaths.SetNum(NumBatches);
+                for (int32 BatchIdx = 0; BatchIdx < NumBatches; BatchIdx++)
+                {
+                    FString BatchOutputFile = FString::Printf(TEXT("MetalPackBatch_%d_"), BatchIdx);
+                    BatchOutputPaths[BatchIdx] = FPaths::CreateTempFilename(*FullyQualifiedWorkingDir, *BatchOutputFile);
+                    TempBatchFilesToClean.Add(BatchOutputPaths[BatchIdx]);
+                }
 
-				// Final pass: merge all batches into a single lib.
-				UE_LOGF(LogMetalShaderCompiler, Display, "Post-processing archive for shader platform: %ls", *Format.GetPlainNameString());
+                std::atomic<bool> bAllBatchesSucceeded{ true };
+                const bool bSingleThreadedPack = (FPlatformMisc::GetEnvironmentVariable(TEXT("UE_METAL_DISABLE_PARALLEL_PACK")) == TEXT("1"));
+                ParallelFor(NumBatches, [&](int32 BatchIdx)
+                {
+                    const FString& BatchOutputPath = BatchOutputPaths[BatchIdx];
+                    UE_LOGF(LogMetalShaderCompiler, Display, "[%d/%d] %ls", (BatchIdx + 1), NumBatches, *BatchOutputPath);
 
-				FString LocalMetalLibPath = LibraryPath;
+                    FString MetalPackParams = FString::Printf(TEXT("-pack-metallibs internal -pack-descriptors internal -pack-reflections internal %s -o \"%s\""), *MetalPackArgsBatches[BatchIdx], *BatchOutputPath);
+                    int32 BatchReturnCode = 0;
+                    FString BatchResults;
+                    FString BatchErrors;
 
-				if (FPaths::FileExists(LocalMetalLibPath))
-				{
-					UE_LOGF(LogMetalShaderCompiler, Warning, "Archiving warning: target metallib already exists and will be overwritten: %ls", *LocalMetalLibPath);
-				}
+                    bool bSuccess = Toolchain->ExecMetalPack(SDK, *MetalPackParams, &BatchReturnCode, &BatchResults, &BatchErrors);
+                    if (!bSuccess || BatchReturnCode != 0)
+                    {
+                        UE_LOGF(LogShaders, Error, "Archiving failed: metal-pack batch %d/%d failed with code %d: %ls %ls", (BatchIdx + 1), NumBatches, BatchReturnCode, *BatchResults, *BatchErrors);
+                        bAllBatchesSucceeded.store(false, std::memory_order_relaxed);
+                        return;
+                    }
 
-				FString MetalPackParams = FString::Printf(TEXT("-pack-metallibs internal -pack-descriptors internal -pack-reflections internal %s -o \"%s\""), *BatchMergeArgs, *LocalMetalLibPath);
-				ReturnCode = 0;
-				Results.Empty();
-				Errors.Empty();
+                    if (bStripLibs)
+                    {
+                        if (!Toolchain->StripMetalLib(SDK, BatchOutputPath, BatchOutputPath, false))
+                        {
+                            UE_LOGF(LogShaders, Error, "Archiving failed: metal-strip batch %d/%d failed for %ls", (BatchIdx + 1), NumBatches, *BatchOutputPath);
+                            bAllBatchesSucceeded.store(false, std::memory_order_relaxed);
+                        }
+                    }
+                }, bSingleThreadedPack ? EParallelForFlags::ForceSingleThread : EParallelForFlags::None);
 
-				bool bSuccess = Toolchain->ExecMetalPack(SDK, *MetalPackParams, &ReturnCode, &Results, &Errors);
+                if (!bAllBatchesSucceeded.load(std::memory_order_relaxed))
+                {
+                    UE_LOGF(LogShaders, Error, "Archiving failed: one or more metal-pack/strip batches failed; aborting final metallib merge.");
+                    return false;
+                }
 
-				// handle compile error
-				if (bSuccess && ReturnCode == 0)
-				{
-					check(LocalMetalLibPath == LibraryPath);
-					
-					bOK = (IFileManager::Get().FileSize(*LibraryPath) > 0);
-					
-					if (!bOK)
-					{
-						UE_LOGF(LogShaders, Error, "Archiving failed: failed to copy to local destination: %ls", *LibraryPath);
-						return bOK;
-					}
-				}
-				else
-				{
-					UE_LOGF(LogShaders, Error, "Archiving failed: metal-pack failed with code %d: %ls %ls", ReturnCode, *Results, *Errors);
-					return bOK;
-				}
+                // Final pass (hierarchical if batch count exceeds NumArgcPerBatch so argv limits are never exceeded).
+                UE_LOGF(LogMetalShaderCompiler, Display, "Post-processing archive for shader platform: %ls", *Format.GetPlainNameString());
+
+                TArray<FString> CurrentInputs = MoveTemp(BatchOutputPaths);
+                int32 MergeRound = 0;
+                while (CurrentInputs.Num() > NumArgcPerBatch)
+                {
+                    MergeRound++;
+                    TArray<FString> NextInputs;
+                    const int32 NumMergeGroups = (CurrentInputs.Num() + NumArgcPerBatch - 1) / NumArgcPerBatch;
+                    NextInputs.SetNum(NumMergeGroups);
+                    for (int32 GroupIdx = 0; GroupIdx < NumMergeGroups; GroupIdx++)
+                    {
+                        FString GroupFile = FString::Printf(TEXT("MetalPackMerge_%d_%d_"), MergeRound, GroupIdx);
+                        NextInputs[GroupIdx] = FPaths::CreateTempFilename(*FullyQualifiedWorkingDir, *GroupFile);
+                        TempBatchFilesToClean.Add(NextInputs[GroupIdx]);
+                    }
+
+                    std::atomic<bool> bRoundSucceeded{ true };
+                    ParallelFor(NumMergeGroups, [&](int32 GroupIdx)
+                    {
+                        FString GroupArgs;
+                        const int32 StartIdx = GroupIdx * NumArgcPerBatch;
+                        const int32 EndIdx = FMath::Min(StartIdx + NumArgcPerBatch, CurrentInputs.Num());
+                        for (int32 Idx = StartIdx; Idx < EndIdx; Idx++)
+                        {
+                            GroupArgs += FString::Printf(TEXT("\"%s\" "), *CurrentInputs[Idx]);
+                        }
+                        FString GroupParams = FString::Printf(TEXT("-pack-metallibs internal -pack-descriptors internal -pack-reflections internal %s -o \"%s\""), *GroupArgs, *NextInputs[GroupIdx]);
+                        int32 GroupReturnCode = 0;
+                        FString GroupResults, GroupErrors;
+                        if (!Toolchain->ExecMetalPack(SDK, *GroupParams, &GroupReturnCode, &GroupResults, &GroupErrors) || GroupReturnCode != 0)
+                        {
+                            UE_LOGF(LogShaders, Error, "Archiving failed: metal-pack merge round %d group %d failed with code %d: %ls %ls", MergeRound, GroupIdx, GroupReturnCode, *GroupResults, *GroupErrors);
+                            bRoundSucceeded.store(false, std::memory_order_relaxed);
+                        }
+                    }, bSingleThreadedPack ? EParallelForFlags::ForceSingleThread : EParallelForFlags::None);
+
+                    if (!bRoundSucceeded.load(std::memory_order_relaxed))
+                    {
+                        return false;
+                    }
+                    CurrentInputs = MoveTemp(NextInputs);
+                }
+
+                FString BatchMergeArgs;
+                for (const FString& InputPath : CurrentInputs)
+                {
+                    BatchMergeArgs += FString::Printf(TEXT("\"%s\" "), *InputPath);
+                }
+
+                FString MetalPackParams = FString::Printf(TEXT("-pack-metallibs internal -pack-descriptors internal -pack-reflections internal %s -o \"%s\""), *BatchMergeArgs, *LocalMetalLibPath);
+                ReturnCode = 0;
+                Results.Empty();
+                Errors.Empty();
+
+                bool bSuccess = Toolchain->ExecMetalPack(SDK, *MetalPackParams, &ReturnCode, &Results, &Errors);
+
+                // handle compile error
+                if (bSuccess && ReturnCode == 0)
+                {
+                    check(LocalMetalLibPath == LibraryPath);
+
+                    bOK = (IFileManager::Get().FileSize(*LibraryPath) > 0);
+
+                    if (!bOK)
+                    {
+                        UE_LOGF(LogShaders, Error, "Archiving failed: failed to copy to local destination: %ls", *LibraryPath);
+                        return bOK;
+                    }
+                }
+                else
+                {
+                    UE_LOGF(LogShaders, Error, "Archiving failed: metal-pack failed with code %d: %ls %ls", ReturnCode, *Results, *Errors);
+                    return bOK;
+                }
             }
         }
         else

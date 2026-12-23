@@ -20,6 +20,11 @@ public class ShaderConductor : ModuleRules
 			AddDependency(SCBinariesDir, "libdxcompiler.dylib");
 			AddDependency(SCBinariesDir, "libShaderConductor.dylib");
 			AddVersionDependency(SCBinariesDir, "libdxcompiler.dylib");
+			string AngeloOptPath = Path.Combine(SCBinariesDir, "libAngeloSpirvOpt.dylib");
+			if (File.Exists(AngeloOptPath))
+			{
+				RuntimeDependencies.Add(AngeloOptPath);
+			}
 		}
         else if (Target.Platform == UnrealTargetPlatform.Win64)
         {
@@ -38,6 +43,11 @@ public class ShaderConductor : ModuleRules
 			AddDependency(SCBinariesDir, "libdxcompiler.so");
 			AddDependency(SCBinariesDir, "libShaderConductor.so");
 			AddVersionDependency(SCBinariesDir, "libdxcompiler.so");
+			string AngeloOptPath = Path.Combine(SCBinariesDir, "libAngeloSpirvOpt.so");
+			if (File.Exists(AngeloOptPath))
+			{
+				RuntimeDependencies.Add(AngeloOptPath);
+			}
 		}
 		else
 		{

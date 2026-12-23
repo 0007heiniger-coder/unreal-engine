@@ -47,7 +47,7 @@ if [ ${#arches[@]} -gt 1 ]; then
 		arch=${arches[$i]}
 
 		echo "Generating debug symbols (dSYM) for $arch" 
-		dsymutil -o $tempdir/$arch.dSYM $tempdir/$arch &    
+		"${DSYMUTIL_BIN:-dsymutil}" -o $tempdir/$arch.dSYM $tempdir/$arch &    
 	done
 
 	# wait for the dsymutils to finish
@@ -75,5 +75,5 @@ if [ ${#arches[@]} -gt 1 ]; then
 	exit $retVal
 else
   echo "Using standard dsymutil because the binary was not universal..."
-  dsymutil "$1" -o "$2"
+  "${DSYMUTIL_BIN:-dsymutil}" "$1" -o "$2"
 fi

@@ -133,17 +133,47 @@ namespace UnrealBuildTool
 			}
 		}
 
+		private bool HasLinuxSanitizerEnabled()
+		{
+			return Options.HasFlag(ClangToolChainOptions.EnableAddressSanitizer)
+				|| Options.HasFlag(ClangToolChainOptions.EnableThreadSanitizer)
+				|| Options.HasFlag(ClangToolChainOptions.EnableUndefinedBehaviorSanitizer)
+				|| Options.HasFlag(ClangToolChainOptions.EnableMemorySanitizer)
+				|| Options.HasFlag(ClangToolChainOptions.EnableLibFuzzer);
+		}
+
+		private bool ShouldUseZstdDebug()
+		{
+			// Breakpad dump_syms does not link libzstd; only emit -gz=zstd when dump_syms is disabled
+			// and clang, ld.lld (when overridden), and llvm-objcopy all support static zstd debug sections.
+			return Info.ClangVersion.Major >= 24
+				&& Options.HasFlag(ClangToolChainOptions.DisableDumpSyms)
+				&& !Options.HasFlag(ClangToolChainOptions.PreservePSYM)
+				&& CompilerToolchainOverlay.SupportsZstdDebug(Info.Clang)
+				&& (LinuxInfo.CustomLldPath == null || CompilerToolchainOverlay.SupportsZstdDebug(LinuxInfo.CustomLldPath))
+				&& CompilerToolchainOverlay.SupportsZstdDebug(LinuxInfo.Objcopy);
+		}
+
 		protected override ClangToolChainInfo GetToolChainInfo()
 		{
 			DirectoryReference? MultiArchRoot = PlatformSDK.GetSDKLocation();
 			DirectoryReference? BaseLinuxPath = PlatformSDK.GetBaseLinuxPathForArchitecture(Architecture);
 
 			bool bForceUseSystemCompiler = PlatformSDK.ForceUseSystemCompiler();
+			bool bUseAutoRTFM = Options.HasFlag(ClangToolChainOptions.UseAutoRTFMCompiler);
+			bool bHasSanitizer = HasLinuxSanitizerEnabled();
+			bool bHasPGOProfile = TargetRules?.bPGOProfile == true;
+			bool bDisableOverlayClang = bUseAutoRTFM || bHasSanitizer || bHasPGOProfile;
+			bool bKeepStockLinkerForBitcode = bUseAutoRTFM
+				|| ((bHasSanitizer || bHasPGOProfile) && Options.HasFlag(ClangToolChainOptions.EnableLinkTimeOptimization));
 
-			FileReference? OverlayClang = Options.HasFlag(ClangToolChainOptions.UseAutoRTFMCompiler) ? null : CompilerToolchainOverlay.ResolveTool("clang++");
-			FileReference? OverlayLld = CompilerToolchainOverlay.ResolveTool("ld.lld");
-			FileReference? OverlayAr = CompilerToolchainOverlay.ResolveTool("llvm-ar");
-			FileReference? OverlayObjcopy = CompilerToolchainOverlay.ResolveTool("llvm-objcopy");
+			// Do not swap in overlay clang when AutoRTFM, sanitizers, or PGO instrumentation are active
+			// (overlay does not bundle Linux compiler-rt sanitizer/profile runtimes),
+			// and keep linker/binutils matched when AutoRTFM or LTO bitcode requires the stock toolchain.
+			FileReference? OverlayClang = bDisableOverlayClang ? null : CompilerToolchainOverlay.ResolveTool("clang++");
+			FileReference? OverlayLld = bKeepStockLinkerForBitcode ? null : CompilerToolchainOverlay.ResolveTool("ld.lld");
+			FileReference? OverlayAr = bKeepStockLinkerForBitcode ? null : CompilerToolchainOverlay.ResolveTool("llvm-ar");
+			FileReference? OverlayObjcopy = bUseAutoRTFM ? null : CompilerToolchainOverlay.ResolveTool("llvm-objcopy");
 			bool bUsingOverlayClang = OverlayClang != null;
 
 			if (bForceUseSystemCompiler)
@@ -394,10 +424,18 @@ namespace UnrealBuildTool
 					if (CompileEnvironment.OptimizationLevel == OptimizationMode.Size)
 					{
 						Arguments.Add("-Oz");
+						if (CompileEnvironment.Architecture == UnrealArch.Arm64)
+						{
+							Arguments.Add("-moutline");
+						}
 					}
 					else if (CompileEnvironment.OptimizationLevel == OptimizationMode.SizeAndSpeed)
 					{
 						Arguments.Add("-Os");
+						if (CompileEnvironment.Architecture == UnrealArch.Arm64)
+						{
+							Arguments.Add("-moutline");
+						}
 					}
 					else
 					{
@@ -471,6 +509,7 @@ namespace UnrealBuildTool
 
 			if (CompileEnvironment.bHideSymbolsByDefault)
 			{
+				bool bHiddenMonolithic = false;
 				// With merge modules we use version-script to control visibility instead.
 				if (!bMergeModules)
 				{
@@ -484,10 +523,24 @@ namespace UnrealBuildTool
 						// all symbols hidden. This avoids us putting symbols into symbol tables
 						// when the only symbol that matters for monolithic is main!
 						Arguments.Add("-fvisibility=hidden");
+						bHiddenMonolithic = true;
 					}
 				}
 
 				Arguments.Add("-fvisibility-inlines-hidden");
+				if (CompilerVersionGreaterOrEqual(16, 0, 0)
+					&& bHiddenMonolithic
+					&& TargetRules?.LinkType == TargetLinkType.Monolithic
+					&& !CompileEnvironment.bIsBuildingDLL
+					&& !bMergeModules)
+				{
+					Arguments.Add("-fvisibility-inlines-hidden-static-local-var");
+				}
+
+				if (ShouldEnableWholeProgramVTables(CompileEnvironment, bHiddenMonolithic))
+				{
+					AddWholeProgramVTablesCompileArguments(Arguments);
+				}
 			}
 		}
 
@@ -526,7 +579,7 @@ namespace UnrealBuildTool
 
 			if (Options.HasFlag(ClangToolChainOptions.CompressDebugFile))
 			{
-				Arguments.Add("-gz=zlib");
+				Arguments.Add(ShouldUseZstdDebug() ? "-gz=zstd" : "-gz=zlib");
 			}
 
 			if (ShouldUseLibcxx())
@@ -565,6 +618,10 @@ namespace UnrealBuildTool
 			if (CompileEnvironment.bIsBuildingDLL)
 			{
 				Arguments.Add("-fPIC");
+				if (!HasLinuxSanitizerEnabled())
+				{
+					Arguments.Add("-fno-semantic-interposition");
+				}
 				// Use local-dynamic TLS model. This generates less efficient runtime code for __thread variables, but avoids problems of running into
 				// glibc/ld.so limit (DTV_SURPLUS) for number of dlopen()'ed DSOs with static TLS (see e.g. https://www.cygwin.com/ml/libc-help/2013-11/msg00033.html)
 				Arguments.Add("-ftls-model=local-dynamic");
@@ -736,9 +793,21 @@ namespace UnrealBuildTool
 		{
 			base.GetLinkArguments_Optimizations(linkEnvironment, arguments);
 
-			if (Options.HasFlag(ClangToolChainOptions.EnableLinkTimeOptimization) && Options.HasFlag(ClangToolChainOptions.EnableThinLTO))
+			if (Options.HasFlag(ClangToolChainOptions.EnableLinkTimeOptimization))
 			{
+				bool bOptimizeForSpeed = TargetRules == null
+					|| (TargetRules.OptimizationLevel != OptimizationMode.Size && TargetRules.OptimizationLevel != OptimizationMode.SizeAndSpeed);
+				if (bOptimizeForSpeed && !linkEnvironment.bPGOOptimize && !linkEnvironment.bPGOProfile)
+				{
+					arguments.Add("-Wl,--lto-O3");
+					arguments.Add("-Wl,--lto-CGO3");
+				}
 				arguments.Add("-Wl,-mllvm,-enable-ext-tsp-block-placement=1");
+
+				if (linkEnvironment.Architecture == UnrealArch.Arm64 && TargetRules != null)
+				{
+					arguments.AddRange(GetArm64CpuTargetArguments(TargetRules.MinArm64CpuTarget));
+				}
 			}
 		}
 
@@ -794,6 +863,7 @@ namespace UnrealBuildTool
 			Arguments.Add("--driver-mode=g++");
 			if (LinuxInfo.CustomLldPath != null)
 			{
+				Arguments.Add("-fuse-ld=lld");
 				Arguments.Add($"--ld-path=\"{LinuxInfo.CustomLldPath}\"");
 			}
 			else
@@ -803,7 +873,7 @@ namespace UnrealBuildTool
 
 			if (Options.HasFlag(ClangToolChainOptions.CompressDebugFile))
 			{
-				Arguments.Add("-gz=zlib");
+				Arguments.Add(ShouldUseZstdDebug() ? "-gz=zstd" : "-gz=zlib");
 			}
 
 			// debugging symbols
@@ -907,9 +977,9 @@ namespace UnrealBuildTool
 				}
 			}
 
-			if (TargetRules?.bIdenticalCodeFolding == true)
+			if (TargetRules?.bIdenticalCodeFolding == true && LinkEnvironment.Configuration != CppConfiguration.Debug)
 			{
-				Arguments.Add("-Wl,--icf=all");
+				Arguments.Add("-Wl,--icf=safe");
 			}
 
 			if (LinkEnvironment.Configuration == CppConfiguration.Shipping)
@@ -939,7 +1009,10 @@ namespace UnrealBuildTool
 			}
 
 			List<string> GlobalArguments = [];
-			GetCompileArguments_Global(CompileEnvironment, GlobalArguments);
+			if (!CompileEnvironment.bHasSharedResponseFile)
+			{
+				GetCompileArguments_Global(CompileEnvironment, GlobalArguments);
+			}
 
 			//UEBuildPlatform BuildPlatform = UEBuildPlatform.GetBuildPlatform(CompileEnvironment.Platform);
 

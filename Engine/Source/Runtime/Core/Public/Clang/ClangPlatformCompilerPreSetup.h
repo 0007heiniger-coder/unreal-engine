@@ -357,8 +357,37 @@
 		_Pragma(UE_STRINGIZE(message(Error)))
 #endif // EMIT_CUSTOM_ERROR_AT_LINE
 
+// When -fwhole-program-vtables is active on monolithic hidden-visibility LTO/ThinLTO builds,
+// mark classes declared inside THIRD_PARTY_INCLUDES_START/END as lto_visibility_public so
+// prebuilt native static libraries (e.g. libicu.a, libwebrtc.a, libepicrtc.a) with non-LTO
+// subclasses are never falsely devirtualized while UE's own C++ hierarchies get full WPD.
+#if defined(__cplusplus) && defined(UE_WHOLE_PROGRAM_VTABLES) && UE_WHOLE_PROGRAM_VTABLES && defined(__has_attribute)
+	#if __has_attribute(lto_visibility_public)
+		#if defined(__has_warning)
+			#if __has_warning("-Wpragma-clang-attribute")
+				#define PRAGMA_IGNORE_CLANG_ATTRIBUTE_WARNING _Pragma("clang diagnostic ignored \"-Wpragma-clang-attribute\"")
+			#endif
+		#endif
+		#ifndef PRAGMA_IGNORE_CLANG_ATTRIBUTE_WARNING
+			#define PRAGMA_IGNORE_CLANG_ATTRIBUTE_WARNING
+		#endif
+		#define PRAGMA_PUSH_THIRD_PARTY_LTO_VISIBILITY \
+			_Pragma("clang diagnostic push") \
+			PRAGMA_IGNORE_CLANG_ATTRIBUTE_WARNING \
+			_Pragma("clang attribute push(__attribute__((lto_visibility_public)), apply_to = record)")
+		#define PRAGMA_POP_THIRD_PARTY_LTO_VISIBILITY \
+			_Pragma("clang attribute pop") \
+			_Pragma("clang diagnostic pop")
+	#endif
+#endif
+#ifndef PRAGMA_PUSH_THIRD_PARTY_LTO_VISIBILITY
+	#define PRAGMA_PUSH_THIRD_PARTY_LTO_VISIBILITY
+	#define PRAGMA_POP_THIRD_PARTY_LTO_VISIBILITY
+#endif
+
 #ifndef UE_COMPILER_THIRD_PARTY_INCLUDES_START
 	#define UE_COMPILER_THIRD_PARTY_INCLUDES_START \
+		PRAGMA_PUSH_THIRD_PARTY_LTO_VISIBILITY \
 		PRAGMA_DISABLE_REORDER_WARNINGS \
 		PRAGMA_DISABLE_SHADOW_VARIABLE_WARNINGS \
 		PRAGMA_DISABLE_UNDEFINED_IDENTIFIER_WARNINGS \
@@ -384,7 +413,8 @@
 		PRAGMA_ENABLE_MISSING_VIRTUAL_DESTRUCTOR_WARNINGS \
 		PRAGMA_ENABLE_UNDEFINED_IDENTIFIER_WARNINGS \
 		PRAGMA_ENABLE_SHADOW_VARIABLE_WARNINGS \
-		PRAGMA_ENABLE_REORDER_WARNINGS
+		PRAGMA_ENABLE_REORDER_WARNINGS \
+		PRAGMA_POP_THIRD_PARTY_LTO_VISIBILITY
 #endif
 
 #endif // __clang__

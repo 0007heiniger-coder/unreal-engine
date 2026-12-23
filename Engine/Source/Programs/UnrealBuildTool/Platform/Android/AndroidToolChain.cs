@@ -248,6 +248,15 @@ namespace UnrealBuildTool
 				AndroidClangBuild = "unknown";
 			}
 
+			if (String.IsNullOrEmpty(AndroidClangBuild) || AndroidClangBuild == "unknown")
+			{
+				// Custom/Angelo Clang overlays do not print Google's "based on" version tag; fingerprint
+				// both clang++ and ld.lld so UBT invalidates cached actions whenever the overlay updates.
+				FileReference ClangRef = new FileReference(ClangPath);
+				FileReference LldRef = FileReference.Combine(ClangRef.Directory, "ld.lld" + ExeExtension);
+				AndroidClangBuild = $"angelo-{CompilerToolchainOverlay.GetToolFingerprint(ClangRef)}+{CompilerToolchainOverlay.GetToolFingerprint(LldRef)}";
+			}
+
 			// use lld for r21+
 			ArPathArm64 = Utils.CollapseRelativeDirectories(Path.Combine(NDKPath, @"toolchains/llvm", ArchitecturePath, @"bin/llvm-ar" + ExeExtension));
 			ArPathx64 = ArPathArm64;
@@ -287,6 +296,10 @@ namespace UnrealBuildTool
 			{
 				CompilerToolchainOverlay.EnsureAvailableIfRequired("Android NDK Clang 24 + ld.lld overlay");
 				Lines.Add("NOTE: Building Android with stock NDK clang instead of call-me-sensei-app/compiler-toolchain Clang 24 + ld.lld overlay (run scripts/overlay-android-ndk.sh and export NDKROOT — see docs/COMPILER_TOOLCHAIN.md; set UE_DISABLE_COMPILER_TOOLCHAIN=1 to silence).");
+			}
+			if (TargetRules != null && TargetRules.MinArm64CpuTarget > Arm64TargetCpuType.Default)
+			{
+				Lines.Add($"Targeted minimum Android ARM64 CPU architecture: {TargetRules.MinArm64CpuTarget}");
 			}
 		}
 
@@ -543,10 +556,18 @@ namespace UnrealBuildTool
 				if (CompileEnvironment.OptimizationLevel == OptimizationMode.Size)
 				{
 					Arguments.Add("-Oz");
+					if (CompileEnvironment.Architecture == UnrealArch.Arm64)
+					{
+						Arguments.Add("-moutline");
+					}
 				}
 				else if (CompileEnvironment.OptimizationLevel == OptimizationMode.SizeAndSpeed)
 				{
 					Arguments.Add("-Os");
+					if (CompileEnvironment.Architecture == UnrealArch.Arm64)
+					{
+						Arguments.Add("-moutline");
+					}
 				}
 				else
 				{
@@ -563,7 +584,10 @@ namespace UnrealBuildTool
 				}
 			}
 
-			Arguments.Add("-fdebug-types-section");
+			if (CompileEnvironment.bCreateDebugInfo)
+			{
+				Arguments.Add("-fdebug-types-section");
+			}
 		}
 
 		/// <inheritdoc/>
@@ -578,8 +602,14 @@ namespace UnrealBuildTool
 				Arguments.Add(ToolchainParamsArm64);
 				Arguments.Add("-D__arm64__");            // for some reason this isn't defined and needed for PhysX
 				Arguments.Add("-DPLATFORM_ANDROID_ARM64=1");
-				Arguments.Add("-march=armv8-a");
-				Arguments.Add("-moutline-atomics");
+				// When MinArm64CpuTarget is non-Default, base.GetCompileArguments_Architecture already emitted
+				// the target-specific -march/-mcpu/-mtune (e.g. Armv8_2A with inline LSE atomics or Armv9A).
+				if (CompileEnvironment.MinArm64CpuTarget == Arm64TargetCpuType.Default)
+				{
+					Arguments.Add("-march=armv8-a");
+					Arguments.Add("-moutline-atomics");
+					Arguments.Add("-mtune=cortex-a76");
+				}
 			}
 			else if (CompileEnvironment.Architecture == UnrealArch.X64)
 			{
@@ -603,7 +633,7 @@ namespace UnrealBuildTool
 
 				if (CompressDebugSymbols())
 				{
-					Arguments.Add("-gz");
+					Arguments.Add((Info.ClangVersion.Major >= 24 && CompilerToolchainOverlay.SupportsZstdDebug(Info.Clang)) ? "-gz=zstd" : "-gz");
 				}
 
 				if (CompileEnvironment.bDebugLineTablesOnly)
@@ -691,12 +721,23 @@ namespace UnrealBuildTool
 
 			Log.TraceInformationOnce("Compiling Native 64-bit code with NDK API '{0}'", NDKApiLevel64Bit);
 
-			if (BuildWithHiddenSymbolVisibility())
+			bool bHiddenVisibility = BuildWithHiddenSymbolVisibility();
+			if (bHiddenVisibility)
 			{
 				Arguments.Add("-fvisibility=hidden");
 				Arguments.Add("-fvisibility-inlines-hidden");
-				//TODO: add when Android's clang will support this
-				//Arguments.Add("-fvisibility-inlines-hidden-static-local-var");
+				if (CompilerVersionGreaterOrEqual(16, 0, 0)
+					&& TargetRules?.LinkType == TargetLinkType.Monolithic
+					&& !CompileEnvironment.bIsBuildingDLL
+					&& !bMergeModules)
+				{
+					Arguments.Add("-fvisibility-inlines-hidden-static-local-var");
+				}
+			}
+
+			if (ShouldEnableWholeProgramVTables(CompileEnvironment, bHiddenVisibility))
+			{
+				AddWholeProgramVTablesCompileArguments(Arguments);
 			}
 
 			Arguments.Add(GetRTTIFlag(CompileEnvironment));
@@ -718,6 +759,10 @@ namespace UnrealBuildTool
 				Arguments.Add("-funwind-tables");           // Just generates any needed static data, affects no code
 			}
 			Arguments.Add("-fPIC");                     // Generates position-independent code (PIC) suitable for use in a shared library
+			if (BuildWithSanitizer() == ClangSanitizer.None)
+			{
+				Arguments.Add("-fno-semantic-interposition"); // Avoid unnecessary PLT/GOT indirection for intra-DSO calls (libUnreal.so links with -Wl,-Bsymbolic)
+			}
 			Arguments.Add("-fno-strict-aliasing");      // Prevents unwanted or invalid optimizations that could produce incorrect code
 			Arguments.Add("-fno-short-enums");          // Do not allocate to an enum type only as many bytes as it needs for the declared range of possible values
 			Arguments.Add("-fforce-emit-vtables");      // Helps with devirtualization
@@ -740,6 +785,7 @@ namespace UnrealBuildTool
 				}
 				// remove any PCH includes - mostly for the force-added .c files in Launch as those will attempt to have the PCH used that was made with .cpp language
 				Arguments.RemoveAll(x => x.StartsWith("-include-pch", StringComparison.Ordinal));
+				Arguments.RemoveAll(x => x == "-fwhole-program-vtables" || x == "-fvirtual-function-elimination");
 			}
 
 			return TargetFile;
@@ -775,7 +821,7 @@ namespace UnrealBuildTool
 			}
 			else if (CompressDebugSymbols())
 			{
-				Result += " -gz";
+				Result += (Info.ClangVersion.Major >= 24 && CompilerToolchainOverlay.SupportsZstdDebug(Info.Clang)) ? " -gz=zstd" : " -gz";
 			}
 
 			if (Architecture == UnrealArch.X64)
@@ -786,17 +832,38 @@ namespace UnrealBuildTool
 			else // if (Architecture == UnrealArch.Arm64)
 			{
 				Result += ToolchainLinkParamsArm64;
-				Result += " -march=armv8-a -moutline-atomics";
+				Arm64TargetCpuType Arm64CpuTarget = TargetRules?.MinArm64CpuTarget ?? Arm64TargetCpuType.Default;
+				string[] Arm64Flags = GetArm64CpuTargetArguments(Arm64CpuTarget);
+				if (Arm64Flags.Length > 0)
+				{
+					Result += " " + String.Join(' ', Arm64Flags);
+				}
+				else
+				{
+					Result += " -march=armv8-a -moutline-atomics -mtune=cortex-a76";
+				}
 			}
 
-			if (TargetRules?.bIdenticalCodeFolding == true)
+			if (TargetRules?.bIdenticalCodeFolding == true && LinkEnvironment.Configuration != CppConfiguration.Debug)
 			{
-				Result += " -Wl,--icf=all";
+				Result += " -Wl,--icf=safe";
 			}
 
 			if (LinkEnvironment.Configuration == CppConfiguration.Shipping)
 			{
 				Result += " -Wl,-O3";
+			}
+
+			if (LinkEnvironment.bAllowLTCG)
+			{
+				// LLD defaults to --lto-O2 and --lto-CGO2 even when compiling with -O3; upgrade LTO codegen to O3 when optimizing for speed.
+				bool bOptimizeForSpeed = TargetRules == null
+					|| (TargetRules.OptimizationLevel != OptimizationMode.Size && TargetRules.OptimizationLevel != OptimizationMode.SizeAndSpeed);
+				if (bOptimizeForSpeed && !LinkEnvironment.bPGOOptimize && !LinkEnvironment.bPGOProfile)
+				{
+					Result += " -Wl,--lto-O3 -Wl,--lto-CGO3";
+				}
+				Result += " -Wl,-mllvm,-enable-ext-tsp-block-placement=1";
 			}
 
 			Result += " -Wl,-no-pie";
@@ -827,7 +894,12 @@ namespace UnrealBuildTool
 			if (EnableAdvancedBinaryCompression())
 			{
 				int MinSDKVersion = GetMinSdkVersion();
-				if (MinSDKVersion >= 28)
+				if (MinSDKVersion >= 30)
+				{
+					// Android 11+ (API 30+) bionic supports standard ELF DT_RELR tags natively.
+					Result += " -Wl,--pack-dyn-relocs=android+relr";
+				}
+				else if (MinSDKVersion >= 28)
 				{
 					//Pack relocations in RELR format and Android APS2 packed format for RELA relocations if they can't be expressed in RELR
 					Result += " -Wl,--pack-dyn-relocs=android+relr,--use-android-relr-tags";
@@ -1238,7 +1310,7 @@ namespace UnrealBuildTool
 				LinkAction.CommandArguments += String.Format(" -o \"{0}\"", OutputFile.AbsolutePath);
 			}
 
-			if (LinkEnvironment.bAllowLTCG && Options.HasFlag(ClangToolChainOptions.EnableThinLTO))
+			if (!LinkEnvironment.bIsBuildingLibrary && LinkEnvironment.bAllowLTCG && Options.HasFlag(ClangToolChainOptions.EnableThinLTO))
 			{
 				// Set the weight to number of logical cores as lld can max out the available cores
 				LinkAction.Weight = SystemUtils.GetLogicalProcessorCount();

@@ -89,6 +89,13 @@ public:
 		return this->bToolchainAvailable;
 	}
 
+	// Reuse a per-thread-per-SDK clang module cache inside LocalTempFolder to avoid rebuilding
+	// metal_stdlib PCM (~550ms) on every shader invocation. Disable with UE_METAL_DISABLE_SHARED_MODULE_CACHE=1.
+	bool ShouldUseSharedModuleCache() const
+	{
+		return this->bUseSharedModuleCache;
+	}
+
 	// The version of the compiler, given by metal -v
 	PackedVersion GetCompilerVersion(EShaderPlatform Platform) const;
 
@@ -99,26 +106,11 @@ public:
 	const FString& GetCompilerVersionString(EShaderPlatform Platform) const;
 
 	// Fully qualified path to a process-specific temporary directory on the local machine.
-	// This directory will be destroyed when the toolchain is destroyed
+	// Initialized eagerly during Init() (race-free for concurrent shader worker threads)
+	// and destroyed when Teardown() runs.
 	const FString& GetLocalTempDir() const
 	{
-		// nothing like dispatch_once on windows?
-		// this should always happen on the same thread anyway
-		static bool bLocalTempDirCreated = false;
-		if (!bLocalTempDirCreated)
-		{
-			LocalTempFolder = FPaths::Combine(FPlatformProcess::UserTempDir(), TEXT("MetalShaderCompilation"), FString::Printf(TEXT("%u"), FPlatformProcess::GetCurrentProcessId()));
-			if (!FPaths::DirectoryExists(LocalTempFolder))
-			{
-				bool bSuccess = IFileManager::Get().MakeDirectory(*LocalTempFolder, true);
-				if (!bSuccess)
-				{
-					UE_LOGF(LogMetalCompilerSetup, Fatal, "Attempting to create temporary directory at %ls but failed.", *LocalTempFolder);
-				}
-			}
-			bLocalTempDirCreated = true;
-		}
-
+		check(!LocalTempFolder.IsEmpty());
 		return LocalTempFolder;
 	}
 
@@ -227,9 +219,12 @@ private:
 	// In this implementation we will also skip PCH generation but this is left in case we'd like to turn it on in the future.
 	// Probably needs serious testing as to whether it actually works and actually gains us anything.
 	bool bSkipPCH					: 1;
+	bool bUseSharedModuleCache		: 1;
 	
 	// The path to metal_stdlib
 	FString	MetalStandardLibraryPath[AppleSDKCount];
+	// Cached SDK sysroot paths (from `xcrun --sdk <sdk> --show-sdk-path`) for direct `metal` invocation without per-shader xcrun overhead
+	FString	MetalSDKRootPath[AppleSDKCount];
 
 	// These are the strings to pass to Exec to invoke various utilities.
 	// On Mac we'll just use xcrun and the name of the utility
@@ -256,8 +251,8 @@ private:
 
 	// Names of temporary directories, generated when the toolchain is initialized
 
-	// mutable :(
-	mutable FString LocalTempFolder;
+	// Process-unique temporary directory initialized eagerly in Init().
+	FString LocalTempFolder;
 
 	// Statics
 	// The one and only toolchain

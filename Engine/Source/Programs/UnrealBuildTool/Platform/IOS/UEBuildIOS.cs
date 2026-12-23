@@ -1329,6 +1329,10 @@ namespace UnrealBuildTool
 		public override UEToolChain CreateToolChain(ReadOnlyTargetRules Target)
 		{
 			ClangToolChainOptions Options = GetToolChainOptionsForSanitizers(Target);
+			if (Target.bAllowLTCG && Target.bPreferThinLTO)
+			{
+				Options |= ClangToolChainOptions.EnableThinLTO;
+			}
 			IOSProjectSettings ProjectSettings = ReadProjectSettings(Target.ProjectFile);
 			return new IOSToolChain(Target, ProjectSettings, Options, Logger);
 		}

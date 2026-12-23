@@ -282,13 +282,26 @@ namespace UnrealBuildTool
 
 			if (Options.HasFlag(ClangToolChainOptions.EnableLinkTimeOptimization))
 			{
-				if (Options.HasFlag(ClangToolChainOptions.EnableThinLTO))
+				bool bSelectiveThinLTO = Options.HasFlag(ClangToolChainOptions.EnableThinLTO)
+					&& CompilerToolchainOverlay.IsSelectiveThinLTOEnabled(TargetRules?.bSelectiveThinLTO ?? false);
+				if (bSelectiveThinLTO)
+				{
+					Logger.LogInformation("Using Selective ThinLTO (3-tier: hot modules -flto=thin, warm/cold modules native .o)");
+				}
+				else if (Options.HasFlag(ClangToolChainOptions.EnableThinLTO))
 				{
 					Logger.LogInformation("Using ThinLTO (link-time optimization)");
 				}
 				else
 				{
 					Logger.LogInformation("Using LTO (link-time optimization)");
+				}
+
+				if (!bSelectiveThinLTO && TargetRules != null && TargetRules.LinkType == TargetLinkType.Monolithic
+					&& !TargetRules.bShouldCompileAsDLL && !bMergeModules
+					&& CompilerToolchainOverlay.IsWholeProgramVTablesEnabled(TargetRules.bWholeProgramVTables))
+				{
+					Lines.Add("Using WholeProgramVTables (-fwhole-program-vtables)");
 				}
 			}
 
@@ -820,7 +833,7 @@ namespace UnrealBuildTool
 		/// <param name="Arguments"></param>
 		protected virtual void GetCompileArguments_Optimizations(CppCompileEnvironment CompileEnvironment, List<string> Arguments)
 		{
-			bool bLTOEnabled = Options.HasFlag(ClangToolChainOptions.EnableLinkTimeOptimization);
+			bool bLTOEnabled = Options.HasFlag(ClangToolChainOptions.EnableLinkTimeOptimization) && CompileEnvironment.bAllowLTCG;
 			bool bSPGOEnabled = Options.HasFlag(ClangToolChainOptions.SampleBasedPGO);
 
 			// Link Time Optimization (LTO)
@@ -904,6 +917,56 @@ namespace UnrealBuildTool
 
 			// We have 'this' vs nullptr comparisons that get optimized away for newer versions of Clang, which is undesirable until we refactor these checks.
 			Arguments.Add("-fno-delete-null-pointer-checks");
+		}
+
+		/// <summary>
+		/// Returns true when -fwhole-program-vtables is enabled and sound for the current compile environment
+		/// (monolithic non-DLL, non-library LTO/ThinLTO target with hidden symbol visibility; third-party headers
+		/// inside THIRD_PARTY_INCLUDES_START/END receive lto_visibility_public via UE_WHOLE_PROGRAM_VTABLES=1).
+		/// Disabled when Selective ThinLTO is active because non-bitcode native TUs break the closed-world assumption.
+		/// </summary>
+		protected bool ShouldEnableWholeProgramVTables(CppCompileEnvironment CompileEnvironment, bool bHasHiddenVisibility)
+		{
+			bool bSelectiveThinLTOActive = Options.HasFlag(ClangToolChainOptions.EnableThinLTO)
+				&& CompilerToolchainOverlay.IsSelectiveThinLTOEnabled(TargetRules?.bSelectiveThinLTO ?? false);
+			return CompileEnvironment.bWholeProgramVTables
+				&& CompileEnvironment.bAllowLTCG
+				&& bHasHiddenVisibility
+				&& !CompileEnvironment.bIsBuildingLibrary
+				&& !CompileEnvironment.bIsBuildingDLL
+				&& TargetRules?.bShouldCompileAsDLL != true
+				&& Options.HasFlag(ClangToolChainOptions.EnableLinkTimeOptimization)
+				&& !bSelectiveThinLTOActive
+				&& TargetRules?.LinkType == TargetLinkType.Monolithic
+				&& !bMergeModules;
+		}
+
+		/// <summary>
+		/// Appends -fwhole-program-vtables and defines UE_WHOLE_PROGRAM_VTABLES=1.
+		/// Note: -fvirtual-function-elimination is intentionally NOT added automatically because prebuilt
+		/// native static archives may call virtual methods across non-LTO boundaries.
+		/// </summary>
+		protected void AddWholeProgramVTablesCompileArguments(List<string> Arguments)
+		{
+			Arguments.Add("-fwhole-program-vtables");
+			Arguments.Add("-DUE_WHOLE_PROGRAM_VTABLES=1");
+		}
+
+		/// <summary>
+		/// Returns the compiler/linker architecture flags for a non-Default <see cref="Arm64TargetCpuType"/>, or empty for Default.
+		/// </summary>
+		protected static string[] GetArm64CpuTargetArguments(Arm64TargetCpuType CpuTarget)
+		{
+			return CpuTarget switch
+			{
+				Arm64TargetCpuType.Graviton2 => ["-march=armv8.2-a+fp16+rcpc+dotprod+crypto", "-mtune=neoverse-n1"],
+				Arm64TargetCpuType.GravitonSVE => ["-mcpu=neoverse-512tvb+crypto"],
+				Arm64TargetCpuType.Graviton3 => ["-mcpu=neoverse-512tvb+bf16+rng+crypto", "-mtune=neoverse-v1"],
+				Arm64TargetCpuType.Graviton4 => ["-mcpu=neoverse-v2+crypto"],
+				Arm64TargetCpuType.Armv8_2A => ["-march=armv8.2-a+fp16+dotprod+rcpc", "-mtune=cortex-a78"],
+				Arm64TargetCpuType.Armv9A => ["-march=armv9-a+nosve+nosve2+fp16+dotprod+rcpc+i8mm+bf16", "-mtune=cortex-x3"],
+				_ => [],
+			};
 		}
 
 		/// <summary>
@@ -992,28 +1055,11 @@ namespace UnrealBuildTool
 			{
 				Arguments.Add("-fsigned-char");
 
-				// For the Graviton targets, desired optional features are enabled by default,
-				// with the exception of crypto, which may be disabled by default due to export
-				// restrictions.
-				switch (CompileEnvironment.MinArm64CpuTarget)
+				// For explicit non-Apple ARM64 CPU targets (Graviton, Armv8_2A, Armv9A), emit the matching ISA + tuning flags.
+				// Never apply Linux/Android ARM64 CPU flags to Apple platforms, which select Apple Silicon / A-series targets via -target.
+				if (!CompileEnvironment.Platform.IsInGroup(UnrealPlatformGroup.Apple))
 				{
-					case Arm64TargetCpuType.Graviton2:
-						Arguments.Add("-march=armv8.2-a+fp16+rcpc+dotprod+crypto");
-						Arguments.Add("-mtune=neoverse-n1");
-						break;
-
-					case Arm64TargetCpuType.GravitonSVE:
-						Arguments.Add("-mcpu=neoverse-512tvb+crypto");
-						break;
-
-					case Arm64TargetCpuType.Graviton3:
-						Arguments.Add("-mcpu=neoverse-512tvb+bf16+rng+crypto");
-						Arguments.Add("-mtune=neoverse-v1");
-						break;
-
-					case Arm64TargetCpuType.Graviton4:
-						Arguments.Add("-mcpu=neoverse-v2+crypto");
-						break;
+					Arguments.AddRange(GetArm64CpuTargetArguments(CompileEnvironment.MinArm64CpuTarget));
 				}
 			}
 		}
@@ -1269,6 +1315,7 @@ namespace UnrealBuildTool
 			{
 				// Compile the file as C code.
 				GetCompileArguments_C(CompileEnvironment, Arguments);
+				Arguments.RemoveAll(x => x == "-fwhole-program-vtables" || x == "-fvirtual-function-elimination");
 			}
 			else if (Extension == ".MM")
 			{
@@ -1279,6 +1326,7 @@ namespace UnrealBuildTool
 			{
 				// Compile the file as Objective-C code.
 				GetCompileArguments_M(CompileEnvironment, Arguments);
+				Arguments.RemoveAll(x => x == "-fwhole-program-vtables" || x == "-fvirtual-function-elimination");
 			}
 			else if (Extension == ".H")
 			{

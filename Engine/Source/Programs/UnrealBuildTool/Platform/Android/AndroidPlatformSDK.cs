@@ -120,23 +120,54 @@ namespace UnrealBuildTool
 
 		public static string? GetNDKRoot(ILogger Logger)
 		{
-			string? NDKPath = Environment.GetEnvironmentVariable("NDKROOT");
-
-			// don't register if we don't have an NDKROOT specified
-			if (!String.IsNullOrEmpty(NDKPath))
-			{
-				return NDKPath.Replace("\"", "", StringComparison.Ordinal);
-			}
-
-			// set environment variables (don't check config)
+			// Always populate ANDROID_HOME / JAVA_HOME / etc. from local environment & defaults first
+			// so choosing an NDK overlay never leaves SDK/JDK variables unset.
 			CheckEnvironmentVariables(false, Logger);
 
-			// try NDKROOT again
-			NDKPath = Environment.GetEnvironmentVariable("NDKROOT");
+			// Honor explicit Angelo NDK overlay override vars first (unless overlay is disabled)
+			if (!CompilerToolchainOverlay.IsExplicitlyDisabled())
+			{
+				string? ExplicitAngeloNdk = Environment.GetEnvironmentVariable("ANGELO_ANDROID_NDK_ROOT")
+					?? Environment.GetEnvironmentVariable("COMPILER_TOOLCHAIN_ANDROID_NDK");
+				if (!String.IsNullOrEmpty(ExplicitAngeloNdk))
+				{
+					string? ResolvedExplicitOverlay = CompilerToolchainOverlay.ResolveAndroidNdkOverlay();
+					if (!String.IsNullOrEmpty(ResolvedExplicitOverlay))
+					{
+						Environment.SetEnvironmentVariable("NDKROOT", ResolvedExplicitOverlay);
+						Environment.SetEnvironmentVariable("ANDROID_NDK_ROOT", ResolvedExplicitOverlay);
+						return ResolvedExplicitOverlay;
+					}
+				}
+			}
+
+			string? NDKPath = Environment.GetEnvironmentVariable("NDKROOT");
+
+			// Honor explicit NDKROOT if set
 			if (!String.IsNullOrEmpty(NDKPath))
 			{
 				return NDKPath.Replace("\"", "", StringComparison.Ordinal);
 			}
+
+			// Honor explicit ANDROID_NDK_ROOT if set
+			string? AndroidNdkRoot = Environment.GetEnvironmentVariable("ANDROID_NDK_ROOT");
+			if (!String.IsNullOrEmpty(AndroidNdkRoot))
+			{
+				string CleanRoot = AndroidNdkRoot.Replace("\"", "", StringComparison.Ordinal);
+				Environment.SetEnvironmentVariable("NDKROOT", CleanRoot);
+				return CleanRoot;
+			}
+
+			// Auto-detect installed Angelo Android NDK overlay (~/android-ndk-angelo/<ver>)
+			// unless disabled via UE_DISABLE_COMPILER_TOOLCHAIN=1, so Android builds use Clang 24 + ld.lld automatically.
+			string? OverlayNdk = CompilerToolchainOverlay.ResolveAndroidNdkOverlay();
+			if (!String.IsNullOrEmpty(OverlayNdk))
+			{
+				Environment.SetEnvironmentVariable("NDKROOT", OverlayNdk);
+				Environment.SetEnvironmentVariable("ANDROID_NDK_ROOT", OverlayNdk);
+				return OverlayNdk;
+			}
+
 			return null;
 		}
 
@@ -261,7 +292,10 @@ namespace UnrealBuildTool
 				try
 				{
 					string StudioSdkDir = GetStudioSdkDir();
-					string NdkDir = Directory.EnumerateDirectories(Path.Combine(StudioSdkDir, "ndk")).First(Directory => GetNdkNameFromDirectory(Directory) == SelectedSDKVersion);
+					string? OverlayNdk = CompilerToolchainOverlay.ResolveAndroidNdkOverlay();
+					string NdkDir = (!String.IsNullOrEmpty(OverlayNdk) && GetNdkNameFromDirectory(OverlayNdk) == SelectedSDKVersion)
+						? OverlayNdk
+						: Directory.EnumerateDirectories(Path.Combine(StudioSdkDir, "ndk")).First(Directory => GetNdkNameFromDirectory(Directory) == SelectedSDKVersion);
 
 					EnvVarValues = new()
 					{
