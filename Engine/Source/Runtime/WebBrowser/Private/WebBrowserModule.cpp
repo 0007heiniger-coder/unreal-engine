@@ -6,7 +6,10 @@
 #include "WebBrowserSingleton.h"
 #include "CoreGlobals.h"
 #include "Misc/App.h"
+#include "Misc/CommandLine.h"
 #include "Misc/EngineVersion.h"
+#include "Misc/LowSpecEditor.h"
+#include "Misc/Parse.h"
 #include "Misc/Paths.h"
 #if WITH_CEF3
 #	include "CEF3Utils.h"
@@ -51,8 +54,11 @@ public:
 
 private:
 #if WITH_CEF3
+	void EnsureCEF3Loaded();
 	bool bLoadedCEFModule = false;
 	bool bMatchingCEFVersion = false;
+	bool bAttemptedCEF3Load = false;
+	bool bDeferredCEF3Load = false;
 #if PLATFORM_MAC
 	// Dynamically load the CEF framework library.
 	CefScopedLibraryLoader *CEFLibraryLoader = nullptr;
@@ -62,9 +68,16 @@ private:
 
 IMPLEMENT_MODULE( FWebBrowserModule, WebBrowser );
 
-void FWebBrowserModule::StartupModule()
-{
 #if WITH_CEF3
+void FWebBrowserModule::EnsureCEF3Loaded()
+{
+	if (bAttemptedCEF3Load)
+	{
+		return;
+	}
+	bAttemptedCEF3Load = true;
+	bDeferredCEF3Load = false;
+
 	if (!IsRunningCommandlet())
 	{
 		CEF3Utils::BackupCEF3Logfile(FPaths::ProjectLogDir());
@@ -98,6 +111,25 @@ void FWebBrowserModule::StartupModule()
 	{
 		bMatchingCEFVersion = true;
 	}
+}
+#endif
+
+void FWebBrowserModule::StartupModule()
+{
+#if WITH_CEF3
+	// In LowSpecEditor sessions, defer loading CEF3 DLLs/frameworks until a browser widget/singleton
+	// is actually requested, saving ~200-400 MB RAM and ~0.5-1.0s startup when Fab/Bridge/WebBrowser are unused.
+	const bool bShouldDeferCEF3 =
+		UE::LowSpecEditor::IsEnabled() &&
+		!(FCommandLine::IsInitialized() && FParse::Param(FCommandLine::Get(), TEXT("NoLazyCEF")));
+	if (bShouldDeferCEF3)
+	{
+		bDeferredCEF3Load = true;
+		UE_LOGF(LogWebBrowser, Display, "LowSpecEditor: deferring CEF3 Chromium library load until first web browser use (override with -NoLazyCEF).");
+		return;
+	}
+
+	EnsureCEF3Loaded();
 #endif
 }
 
@@ -110,9 +142,14 @@ void FWebBrowserModule::ShutdownModule()
 	}
 
 #if WITH_CEF3
-	CEF3Utils::UnloadCEF3Modules();
+	if (bAttemptedCEF3Load)
+	{
+		CEF3Utils::UnloadCEF3Modules();
+	}
 	bLoadedCEFModule = false;
 	bMatchingCEFVersion = false;
+	bAttemptedCEF3Load = false;
+	bDeferredCEF3Load = false;
 #if PLATFORM_MAC
 	delete CEFLibraryLoader;
 	CEFLibraryLoader = nullptr;
@@ -124,6 +161,9 @@ bool FWebBrowserModule::CustomInitialize(const FWebBrowserInitSettings& WebBrows
 {
 	if (WebBrowserSingleton == nullptr)
 	{
+#if WITH_CEF3
+		EnsureCEF3Loaded();
+#endif
 		WebBrowserSingleton = new FWebBrowserSingleton(WebBrowserInitSettings);
 		return true;
 	}
@@ -134,6 +174,9 @@ IWebBrowserSingleton* FWebBrowserModule::GetSingleton()
 {
 	if (WebBrowserSingleton == nullptr)
 	{
+#if WITH_CEF3
+		EnsureCEF3Loaded();
+#endif
 		WebBrowserSingleton = new FWebBrowserSingleton(FWebBrowserInitSettings());
 	}
 	return WebBrowserSingleton;
@@ -143,6 +186,10 @@ IWebBrowserSingleton* FWebBrowserModule::GetSingleton()
 bool FWebBrowserModule::IsWebModuleAvailable() const
 {
 #if WITH_CEF3
+	if (bDeferredCEF3Load && !bAttemptedCEF3Load)
+	{
+		return true;
+	}
 	return bLoadedCEFModule && bMatchingCEFVersion;
 #else
 	return true;

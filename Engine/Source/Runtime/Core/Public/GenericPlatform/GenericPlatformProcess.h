@@ -1008,6 +1008,12 @@ struct FGenericPlatformProcess
 	static bool TryGetMemoryUsage(FProcHandle& ProcessHandle, FPlatformProcessMemoryStats& OutStats) { return false; }
 
 	/**
+	 * Applies optional OS resource hints (e.g., low page-list memory priority and/or power-efficiency QoS)
+	 * to a launched background worker process. Returns true if supported and applied.
+	 */
+	static bool SetProcResourceHints(FProcHandle& InProcHandle, bool bLowMemoryPriority, bool bEnableEcoQoS) { return false; }
+
+	/**
 	 * specifies the thread to use for UObject reference collection
 	 */
 	static CORE_API ENamedThreads::Type GetDesiredThreadForUObjectReferenceCollector();

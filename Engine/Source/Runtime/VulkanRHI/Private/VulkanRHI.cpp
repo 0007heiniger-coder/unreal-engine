@@ -15,6 +15,7 @@
 #include "VulkanBarriers.h"
 #include "Misc/CommandLine.h"
 #include "Misc/CoreDelegates.h"
+#include "Misc/LowSpecEditor.h"
 #include "GenericPlatform/GenericPlatformDriver.h"
 #include "Modules/ModuleManager.h"
 #include "VulkanPipelineState.h"
@@ -1197,7 +1198,32 @@ void FVulkanDynamicRHI::InitInstance()
 
 #if PLATFORM_WINDOWS || PLATFORM_UNIX
 		GRHIDeviceIsIntegrated = (Device->GetDeviceProperties().deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
-		UE_LOGF(LogVulkanRHI, Log, "Integrated GPU (iGPU): %s", GRHIDeviceIsIntegrated ? "true" : "false");
+		if (GRHIGlobals.GpuInfo.DedicatedVideoMemory == 0 && !GRHIDeviceIsIntegrated)
+		{
+			// Sum DEVICE_LOCAL heaps (excluding <= 256 MB host-visible BAR/staging heaps when a larger heap exists)
+			// so low-VRAM discrete GPUs (<= 6 GB) are detected accurately on Vulkan/Linux/Windows.
+			const VkPhysicalDeviceMemoryProperties& MemProps = Device->GetDeviceMemoryProperties();
+			uint64 TotalDeviceLocalBytes = 0;
+			uint64 LargeDeviceLocalBytes = 0;
+			constexpr uint64 BarHeapThresholdBytes = 256ull * 1024ull * 1024ull;
+			for (uint32 HeapIdx = 0; HeapIdx < MemProps.memoryHeapCount; ++HeapIdx)
+			{
+				const VkMemoryHeap& Heap = MemProps.memoryHeaps[HeapIdx];
+				if ((Heap.flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) != 0)
+				{
+					TotalDeviceLocalBytes += static_cast<uint64>(Heap.size);
+					if (Heap.size > BarHeapThresholdBytes)
+					{
+						LargeDeviceLocalBytes += static_cast<uint64>(Heap.size);
+					}
+				}
+			}
+			GRHIGlobals.GpuInfo.DedicatedVideoMemory = (LargeDeviceLocalBytes > 0) ? LargeDeviceLocalBytes : TotalDeviceLocalBytes;
+		}
+		UE::LowSpecEditor::NotifyRHIInitialized(GRHIDeviceIsIntegrated, GRHIGlobals.GpuInfo.DedicatedVideoMemory);
+		UE_LOGF(LogVulkanRHI, Log, "Integrated GPU (iGPU): %s (DedicatedVRAM: %llu MB)",
+			GRHIDeviceIsIntegrated ? "true" : "false",
+			GRHIGlobals.GpuInfo.DedicatedVideoMemory / (1024ull * 1024ull));
 #endif
 
 		InitializeSubmissionPipe();

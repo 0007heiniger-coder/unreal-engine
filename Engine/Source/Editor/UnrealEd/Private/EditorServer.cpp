@@ -4,7 +4,9 @@
 
 #include "CoreMinimal.h"
 #include "AgentEditor/AgentEditorHost.h"
+#include "LowSpecEditor/LowSpecEditorHost.h"
 #include "Misc/AgentMode.h"
+#include "Misc/LowSpecEditor.h"
 #include "EngineDefines.h"
 #include "Misc/MessageDialog.h"
 #include "HAL/FileManager.h"
@@ -1250,6 +1252,12 @@ void UEditorEngine::CreateStartupAnalyticsAttributes( TArray<FAnalyticsEventAttr
 	}
 }
 
+static TAutoConsoleVariable<int32> CVarLowSpecUndoBufferMB(
+	TEXT("Editor.LowSpec.UndoBufferMB"),
+	0,
+	TEXT("Override Undo transaction buffer cap (MB) in LowSpecEditor (0 = auto: 64 MB on <=8 GB RAM, 128 MB on <=16 GB RAM; <0 disables cap)."),
+	ECVF_Default);
+
 UTransactor* UEditorEngine::CreateTrans()
 {
 	CurrentUndoRedoContext = MakePimpl<FEditorTransactionDeltaContext>();
@@ -1259,6 +1267,23 @@ UTransactor* UEditorEngine::CreateTrans()
 	if (!GConfig->GetInt(TEXT("Undo"), TEXT("UndoBufferSize"), UndoBufferSize, GEditorPerProjectIni))
 	{
 		UndoBufferSize = 256;
+	}
+
+	if (UE::LowSpecEditor::IsLowRAM() && !UE::AgentMode::IsAgentEditorEnabled())
+	{
+		const int32 ConfiguredUndoMB = CVarLowSpecUndoBufferMB.GetValueOnGameThread();
+		const bool bUserExplicitUndo = UE::LowSpecEditor::FLowSpecEditorHost::HasUserSavedConfigKey(
+			GEditorPerProjectIni, TEXT("Undo"), FName(TEXT("UndoBufferSize")));
+		if (ConfiguredUndoMB >= 0 && !bUserExplicitUndo && UndoBufferSize >= 256)
+		{
+			const int32 TargetUndoMB = (ConfiguredUndoMB > 0)
+				? FMath::Clamp(ConfiguredUndoMB, 16, 1024)
+				: (UE::LowSpecEditor::IsVeryLowRAM() ? 64 : 128);
+			if (TargetUndoMB < UndoBufferSize)
+			{
+				UndoBufferSize = TargetUndoMB;
+			}
+		}
 	}
 
 	UE_LOGF(LogInit, Log, "Undo buffer set to %d MB", UndoBufferSize);

@@ -959,6 +959,41 @@ FProcHandle FWindowsPlatformProcess::CreateProcInternal(const TCHAR* URL, const 
 
 	return FProcHandle{ProcessInformation.hProcess};
 }
+
+bool FWindowsPlatformProcess::SetProcResourceHints(FProcHandle& InProcHandle, bool bLowMemoryPriority, bool bEnableEcoQoS)
+{
+	if (!InProcHandle.IsValid())
+	{
+		return false;
+	}
+
+	bool bAnyApplied = false;
+#if defined(MEMORY_PRIORITY_LOW)
+	if (bLowMemoryPriority)
+	{
+		// Lower page-list priority so Windows trims background worker pages before foreground Editor memory,
+		// with zero CPU clock or core-placement penalty.
+		MEMORY_PRIORITY_INFORMATION MemPriority;
+		FMemory::Memzero(&MemPriority, sizeof(MemPriority));
+		MemPriority.MemoryPriority = MEMORY_PRIORITY_LOW;
+		bAnyApplied |= (::SetProcessInformation(InProcHandle.Get(), ProcessMemoryPriority, &MemPriority, sizeof(MemPriority)) != 0);
+	}
+#endif
+
+#if defined(PROCESS_POWER_THROTTLING_CURRENT_VERSION) && defined(PROCESS_POWER_THROTTLING_EXECUTION_SPEED)
+	if (bEnableEcoQoS)
+	{
+		// Opt-in Windows 11 Thread Director EcoQoS (used only on battery or during non-blocking PIE/background compiles).
+		PROCESS_POWER_THROTTLING_STATE PowerThrottling;
+		FMemory::Memzero(&PowerThrottling, sizeof(PowerThrottling));
+		PowerThrottling.Version = PROCESS_POWER_THROTTLING_CURRENT_VERSION;
+		PowerThrottling.ControlMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+		PowerThrottling.StateMask = PROCESS_POWER_THROTTLING_EXECUTION_SPEED;
+		bAnyApplied |= (::SetProcessInformation(InProcHandle.Get(), ProcessPowerThrottling, &PowerThrottling, sizeof(PowerThrottling)) != 0);
+	}
+#endif
+	return bAnyApplied;
+}
 #include "Windows/HideWindowsPlatformTypes.h"
 
 bool FWindowsPlatformProcess::SetProcPriority(FProcHandle& InProcHandle, int32 PriorityModifier)

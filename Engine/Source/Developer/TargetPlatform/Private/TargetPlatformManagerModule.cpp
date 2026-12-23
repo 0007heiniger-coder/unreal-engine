@@ -4,6 +4,7 @@
 #include "CoreMinimal.h"
 #include "HAL/FileManager.h"
 #include "Misc/AgentMode.h"
+#include "Misc/LowSpecEditor.h"
 #include "Misc/App.h"
 #include "Misc/ConfigCacheIni.h"
 #include "Misc/CommandLine.h"
@@ -238,9 +239,22 @@ static bool IsAgentEditorTargetPlatformRestricted()
 #endif
 }
 
+static bool IsLiteEditorTargetPlatformRestricted()
+{
+#if WITH_EDITOR
+	return UE::LowSpecEditor::IsLiteMode() &&
+		UE::LowSpecEditor::ShouldTrimTargetPlatforms() &&
+		!IsRunningCommandlet() &&
+		!IsRunningGame();
+#else
+	return false;
+#endif
+}
+
 static bool NeedsToRunSetupPlatformsUBT()
 {
-	if (IsAgentEditorTargetPlatformRestricted())
+	if (IsAgentEditorTargetPlatformRestricted() ||
+		(UE::LowSpecEditor::ShouldTrimTargetPlatforms() && !IsAutoSDKsEnabled()))
 	{
 		return false;
 	}
@@ -390,7 +404,8 @@ static bool NeedsToRunSetupPlatformsUBT()
 
 void LaunchUBTValidatePlatformsProc(FName PlatformName = NAME_None)
 {
-	if (IsAgentEditorTargetPlatformRestricted())
+	if (IsAgentEditorTargetPlatformRestricted() ||
+		(PlatformName == NAME_None && !IsAutoSDKsEnabled() && UE::LowSpecEditor::ShouldTrimTargetPlatforms()))
 	{
 		return;
 	}
@@ -1229,9 +1244,11 @@ protected:
 
 #if WITH_EDITOR
 		const bool bRestrictAgentEditorPlatforms = IsAgentEditorTargetPlatformRestricted();
+		const bool bRestrictLiteEditorPlatforms = !bRestrictAgentEditorPlatforms && IsLiteEditorTargetPlatformRestricted();
+		const bool bRestrictEditorPlatforms = bRestrictAgentEditorPlatforms || bRestrictLiteEditorPlatforms;
 		// Get the platform we are previewing if GMaxRHIShaderPlatform is a preview SP
 		FName PlatformNamePreview = NAME_None;
-		if (IsRunningGame() || bRestrictAgentEditorPlatforms)
+		if (IsRunningGame() || bRestrictEditorPlatforms)
 		{
 			if (FDataDrivenShaderPlatformInfo::GetIsPreviewPlatform(GMaxRHIShaderPlatform))
 			{
@@ -1239,29 +1256,66 @@ protected:
 			}
 		}
 
-		// In -AgentEditor mode, allow host platform + configured preview shader platforms (so iOS/Android
-		// mobile preview works out of the box) + any explicitly requested -AgentEditorTargetPlatforms=A,B,
-		// unless -AgentEditorHostTargetPlatformOnly restricts strictly to the running host platform.
-		TSet<FName> AgentEditorAllowedPlatforms;
-		if (bRestrictAgentEditorPlatforms)
+		// In -AgentEditor or -LiteEditor mode, allow host platform + configured preview shader platforms (so iOS/Android
+		// mobile preview works out of the box) + any explicitly requested -AgentEditorTargetPlatforms= / -LiteEditorTargetPlatforms=,
+		// unless HostTargetPlatformOnly restricts strictly to the running host platform.
+		TSet<FName> RestrictedEditorAllowedPlatforms;
+		if (bRestrictEditorPlatforms)
 		{
-			AgentEditorAllowedPlatforms.Add(FPlatformProperties::IniPlatformName());
+			RestrictedEditorAllowedPlatforms.Add(FPlatformProperties::IniPlatformName());
 			if (PlatformNamePreview != NAME_None)
 			{
-				AgentEditorAllowedPlatforms.Add(PlatformNamePreview);
+				RestrictedEditorAllowedPlatforms.Add(PlatformNamePreview);
 			}
-			if (!FParse::Param(FCommandLine::Get(), TEXT("AgentEditorHostTargetPlatformOnly")))
+			const bool bHostOnly = bRestrictAgentEditorPlatforms
+				? FParse::Param(FCommandLine::Get(), TEXT("AgentEditorHostTargetPlatformOnly"))
+				: !FParse::Param(FCommandLine::Get(), TEXT("LiteEditorAllPreviewPlatforms"));
+			if (!bHostOnly)
 			{
 				for (const FPreviewPlatformMenuItem& MenuItem : FDataDrivenPlatformInfoRegistry::GetAllPreviewPlatformMenuItems())
 				{
 					if (MenuItem.PlatformName != NAME_None)
 					{
-						AgentEditorAllowedPlatforms.Add(MenuItem.PlatformName);
+						RestrictedEditorAllowedPlatforms.Add(MenuItem.PlatformName);
+					}
+				}
+			}
+			// If -LiteEditorPreset=mobile (or android) is active via CLI or [LiteEditor.Plugins] EnablePresets, include mobile target platforms automatically.
+			if (bRestrictLiteEditorPlatforms)
+			{
+				auto AddMobilePresetsFromCsv = [&RestrictedEditorAllowedPlatforms](const FString& Csv)
+				{
+					TArray<FString> PresetList;
+					Csv.ParseIntoArray(PresetList, TEXT(","), true);
+					for (const FString& Preset : PresetList)
+					{
+						const FString Lower = Preset.TrimStartAndEnd().ToLower();
+						if (Lower == TEXT("mobile") || Lower == TEXT("android"))
+						{
+							RestrictedEditorAllowedPlatforms.Add(FName(TEXT("Android")));
+							RestrictedEditorAllowedPlatforms.Add(FName(TEXT("IOS")));
+						}
+					}
+				};
+
+				FString LitePresetsCsv;
+				if (FParse::Value(FCommandLine::Get(), TEXT("LiteEditorPreset="), LitePresetsCsv, /*bShouldStopOnSeparator=*/false))
+				{
+					AddMobilePresetsFromCsv(LitePresetsCsv);
+				}
+				if (GConfig)
+				{
+					TArray<FString> IniPresets;
+					GConfig->GetArray(TEXT("LiteEditor.Plugins"), TEXT("EnablePresets"), IniPresets, GEngineIni);
+					for (const FString& Entry : IniPresets)
+					{
+						AddMobilePresetsFromCsv(Entry);
 					}
 				}
 			}
 			FString ExtraPlatformsCsv;
-			if (FParse::Value(FCommandLine::Get(), TEXT("AgentEditorTargetPlatforms="), ExtraPlatformsCsv, /*bShouldStopOnSeparator=*/false))
+			const TCHAR* TargetPlatformsArg = bRestrictAgentEditorPlatforms ? TEXT("AgentEditorTargetPlatforms=") : TEXT("LiteEditorTargetPlatforms=");
+			if (FParse::Value(FCommandLine::Get(), TargetPlatformsArg, ExtraPlatformsCsv, /*bShouldStopOnSeparator=*/false))
 			{
 				TArray<FString> ExtraPlatformList;
 				ExtraPlatformsCsv.ParseIntoArray(ExtraPlatformList, TEXT(","), true);
@@ -1270,7 +1324,7 @@ protected:
 					Name.TrimStartAndEndInline();
 					if (!Name.IsEmpty())
 					{
-						AgentEditorAllowedPlatforms.Add(FName(*Name));
+						RestrictedEditorAllowedPlatforms.Add(FName(*Name));
 					}
 				}
 			}
@@ -1300,7 +1354,7 @@ protected:
 					continue;
 				}
 			}
-			else if (bRestrictAgentEditorPlatforms && !AgentEditorAllowedPlatforms.Contains(PlatformName))
+			else if (bRestrictEditorPlatforms && !RestrictedEditorAllowedPlatforms.Contains(PlatformName))
 			{
 				continue;
 			}

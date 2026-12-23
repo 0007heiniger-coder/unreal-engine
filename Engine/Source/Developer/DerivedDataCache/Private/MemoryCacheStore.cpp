@@ -12,6 +12,7 @@
 #include "DerivedDataPrivate.h"
 #include "DerivedDataValue.h"
 #include "Logging/StructuredLog.h"
+#include "Misc/LowSpecEditor.h"
 #include "Misc/Parse.h"
 #include "Misc/ScopeExit.h"
 #include "Misc/ScopeRWLock.h"
@@ -134,10 +135,22 @@ FMemoryCacheStore::FMemoryCacheStore(
 	// Make sure MaxCacheSize does not exceed 2 GB
 	int64 SignedMaxCacheSize = -1; // in MB
 	FParse::Value(InConfig, TEXT("MaxCacheSize="), SignedMaxCacheSize);
+	if (UE::LowSpecEditor::IsLowRAM())
+	{
+		// Cap unbounded or oversized DDC memory caches on low-RAM editors (64 MB <= 8 GB, 128 MB <= 16 GB).
+		const int64 LowSpecMaxCacheSizeMB = UE::LowSpecEditor::IsVeryLowRAM() ? 64 : 128;
+		if (SignedMaxCacheSize <= 0 || SignedMaxCacheSize > LowSpecMaxCacheSizeMB)
+		{
+			SignedMaxCacheSize = LowSpecMaxCacheSizeMB;
+		}
+	}
 	const int64 MaxSupportedCacheSize = 2048; // 2 GB
-	MaxCacheSize = FMath::Min(SignedMaxCacheSize, MaxSupportedCacheSize);
+	if (SignedMaxCacheSize > MaxSupportedCacheSize)
+	{
+		SignedMaxCacheSize = MaxSupportedCacheSize;
+	}
 	UE_CLOG(SignedMaxCacheSize >= 0, LogDerivedDataCache, Display, TEXT("%s: Max Cache Size: %" INT64_FMT " MB"), *Name, SignedMaxCacheSize);
-	MaxCacheSize = SignedMaxCacheSize < 0 ? 0 : SignedMaxCacheSize * 1024 * 1024;
+	MaxCacheSize = SignedMaxCacheSize < 0 ? 0 : static_cast<uint64>(SignedMaxCacheSize) * 1024 * 1024;
 
 	ECacheStoreFlags Flags = ECacheStoreFlags::Local | ECacheStoreFlags::Query;
 	if (FParse::Param(InConfig, TEXT("LocalOrRemote")))

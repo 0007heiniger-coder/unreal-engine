@@ -12,6 +12,7 @@
 #include "Misc/MessageDialog.h"
 #include "HAL/FileManager.h"
 #include "Misc/AgentMode.h"
+#include "Misc/LowSpecEditor.h"
 #include "Misc/CommandLine.h"
 #include "Misc/ScopedSlowTask.h"
 #include "Misc/AutomationTest.h"
@@ -2175,8 +2176,8 @@ void FUnrealEdMisc::RestartEditor(bool bWarn, const TOptional<FString>& NewComma
 
 void FUnrealEdMisc::BeginPerformanceSurvey()
 {
-	// Don't attempt to run the survey if analytics isn't available or in AgentEditor mode
-	if (!FEngineAnalytics::IsAvailable() || UE::AgentMode::IsAgentEditorEnabled())
+	// Don't attempt to run the survey if analytics isn't available, in AgentEditor mode, or when LowSpec telemetry culling is active
+	if (!FEngineAnalytics::IsAvailable() || UE::AgentMode::IsAgentEditorEnabled() || UE::LowSpecEditor::ShouldCullTelemetryPlugins())
 	{
 		return;
 	}
@@ -2193,6 +2194,12 @@ void FUnrealEdMisc::BeginPerformanceSurvey()
 
 void FUnrealEdMisc::TickPerformanceAnalytics()
 {
+	// Skip per-frame performance analytics ticks in AgentEditor or when LowSpec telemetry culling is active.
+	if (UE::AgentMode::IsAgentEditorEnabled() || UE::LowSpecEditor::ShouldCullTelemetryPlugins())
+	{
+		return;
+	}
+
 	// Don't run if we've not yet loaded a project
 	if( !FApp::HasProjectName() )
 	{

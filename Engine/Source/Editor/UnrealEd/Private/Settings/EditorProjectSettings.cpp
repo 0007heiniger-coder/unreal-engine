@@ -6,6 +6,7 @@
 #include "Toolkits/ToolkitManager.h"
 #include "BlueprintEditor.h"
 #include "Editor/EditorPerformanceSettings.h"
+#include "LowSpecEditor/LowSpecEditorHost.h"
 #include "EditorViewportClient.h"
 #include "Editor.h"
 #include "Engine/GameViewportClient.h"
@@ -349,6 +350,19 @@ void UEditorPerformanceProjectSettings::ExportResolutionValuesToConsoleVariables
 		if (EditorUserSettings->bOverrideMaxViewportRenderingResolution)
 		{
 			CVarEditorViewportDefaultMaxRenderingResolution->Set(EditorUserSettings->MaxViewportRenderingResolution, ECVF_SetByProjectSetting);
+		}
+		else
+		{
+			const int32 GuardMaxRes = UE::LowSpecEditor::FLowSpecEditorHost::GetViewportMaxResolutionGuard();
+			if (GuardMaxRes > 0)
+			{
+				const EConsoleVariableFlags SetBy = static_cast<EConsoleVariableFlags>(CVarEditorViewportDefaultMaxRenderingResolution->GetFlags() & ECVF_SetByMask);
+				const int32 CurrentMaxRes = CVarEditorViewportDefaultMaxRenderingResolution.GetValueOnAnyThread();
+				if (SetBy <= ECVF_SetByProjectSetting && (CurrentMaxRes <= 0 || CurrentMaxRes > GuardMaxRes))
+				{
+					CVarEditorViewportDefaultMaxRenderingResolution->Set(GuardMaxRes, ECVF_SetByProjectSetting);
+				}
+			}
 		}
 	}
 

@@ -10,9 +10,11 @@ D3D12Adapter.cpp:D3D12 Adapter implementation.
 #include "D3D12AmdExtensions.h"
 #include "D3D12IntelExtensions.h"
 
+#include "CoreGlobals.h"
 #include "HAL/FileManager.h"
 #include "Misc/CommandLine.h"
 #include "Misc/EngineVersion.h"
+#include "Misc/LowSpecEditor.h"
 #include "Misc/OutputDeviceRedirector.h"
 #include "RenderingThread.h"
 #include "ShaderDiagnostics.h"
@@ -1919,6 +1921,45 @@ void FD3D12Adapter::ReleaseTransientUniformBufferAllocator(FTransientUniformBuff
 	verify(TransientUniformBufferAllocators.Remove(InAllocator) == 1);
 }
 
+#if PLATFORM_WINDOWS && ENABLE_RESIDENCY_MANAGEMENT
+#include "Windows/AllowWindowsPlatformTypes.h"
+namespace UE::D3D12RHI::Private
+{
+	struct FMinimizedCheckState
+	{
+		bool bHasVisibleWindow = false;
+		bool bAllVisibleMinimized = true;
+	};
+
+	static BOOL CALLBACK CheckMinimizedWindowProc(HWND Hwnd, LPARAM Param)
+	{
+		if (::IsWindowVisible(Hwnd) && ::GetWindow(Hwnd, GW_OWNER) == nullptr)
+		{
+			FMinimizedCheckState* State = reinterpret_cast<FMinimizedCheckState*>(Param);
+			State->bHasVisibleWindow = true;
+			if (!::IsIconic(Hwnd))
+			{
+				State->bAllVisibleMinimized = false;
+				return FALSE;
+			}
+		}
+		return TRUE;
+	}
+
+	static bool AreAllEditorWindowsMinimized()
+	{
+		if (GGameThreadId == 0)
+		{
+			return false;
+		}
+		FMinimizedCheckState State;
+		::EnumThreadWindows(static_cast<DWORD>(GGameThreadId), &CheckMinimizedWindowProc, reinterpret_cast<LPARAM>(&State));
+		return State.bHasVisibleWindow && State.bAllVisibleMinimized;
+	}
+}
+#include "Windows/HideWindowsPlatformTypes.h"
+#endif
+
 const FRHIMemoryStats& FD3D12Adapter::CollectMemoryStats()
 {
 #if PLATFORM_WINDOWS
@@ -1945,7 +1986,22 @@ const FRHIMemoryStats& FD3D12Adapter::CollectMemoryStats()
 	// This causes VidMm to automatically page out allocations out of VRAM based on its own heuristics, which can cause significant 
 	// performance degradation when paged-out resources are used for rendering before VidMm pages them back in (which can take a long time).
 	// By overriding the budget to 0 and stopping rendering at the high-level, we can immediately free VRAM and avoid VidMm paging.
-	const bool bEvictResidentResources = GEnableResidencyManagement && GD3D12EvictAllResidentResourcesInBackground && !FApp::HasFocus();
+	// In LowSpecEditor mode, only auto-evict when all top-level Editor windows are actually minimized (never during
+	// unfocused active renders such as MRQ, PIE on a second monitor, commandlets, or unfocused realtime viewports).
+	static IConsoleVariable* const EvictBgCVar = IConsoleManager::Get().FindConsoleVariable(TEXT("D3D12.EvictAllResidentResourcesInBackground"));
+	const bool bAutoEvictWhenMinimized =
+		GIsEditor &&
+		!IsRunningCommandlet() &&
+		!GIsPlayInEditorWorld &&
+		!FApp::IsBenchmarking() &&
+		!FApp::IsUnattended() &&
+		!FApp::UseFixedTimeStep() &&
+		UE::LowSpecEditor::IsEnabled() &&
+		(!EvictBgCVar || (EvictBgCVar->GetFlags() & ECVF_SetByMask) == ECVF_SetByConstructor) &&
+		!FApp::HasFocus() &&
+		UE::D3D12RHI::Private::AreAllEditorWindowsMinimized();
+	const bool bEvictResidentResources = GEnableResidencyManagement &&
+		((GD3D12EvictAllResidentResourcesInBackground && !FApp::HasFocus()) || bAutoEvictWhenMinimized);
 	uint64 LocalMemoryBudgetLimit = bEvictResidentResources ? 0 : MemoryStats.BudgetLocal;
 
 	// Debug override: force a specific budget to stress-test residency management.

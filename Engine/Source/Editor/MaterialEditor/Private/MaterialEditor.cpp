@@ -8,6 +8,10 @@
 #include "Components/MeshComponent.h"
 #include "Engine/Engine.h"
 #include "EngineModule.h"
+#include "CoreGlobals.h"
+#include "HAL/IConsoleManager.h"
+#include "HAL/PlatformTime.h"
+#include "Misc/LowSpecEditor.h"
 #include "Misc/MessageDialog.h"
 #include "Misc/UObjectToken.h"
 #include "Misc/TransactionObjectEvent.h"
@@ -1054,9 +1058,18 @@ FMaterialEditor::FMaterialEditor()
 	DocumentManager = MakeShareable(new FDocumentTracker);
 }
 
+static TAutoConsoleVariable<int32> CVarLowSpecMaterialPreviewDebounceMs(
+	TEXT("Editor.LowSpec.MaterialPreviewDebounceMs"),
+	350,
+	TEXT("Debounce delay (ms) before recompiling the Material Editor live preview after graph edits when LowSpecEditor is active on low-RAM hosts (0 disables debounce)."),
+	ECVF_Default);
+
+static TMap<const FMaterialEditor*, double> GLowSpecPendingMaterialPreviewDeadlines;
+
 FMaterialEditor::~FMaterialEditor()
 {
 	bDestructing = true;
+	GLowSpecPendingMaterialPreviewDeadlines.Remove(this);
 
 	// Unsubscribe from referenced parameter collections' change delegates.
 	for (const TPair<TWeakObjectPtr<UMaterialParameterCollection>, FReferencedParameterCollection>& Pair : ReferencedParameterCollections)
@@ -2041,6 +2054,20 @@ FLinearColor FMaterialEditor::GetWorldCentricTabColorScale() const
 
 void FMaterialEditor::Tick( float InDeltaTime )
 {
+	if (const double* PendingDeadline = GLowSpecPendingMaterialPreviewDeadlines.Find(this))
+	{
+		if (FPlatformTime::Seconds() >= *PendingDeadline)
+		{
+			GLowSpecPendingMaterialPreviewDeadlines.Remove(this);
+			if (!bDestructing && Material)
+			{
+				UpdatePreviewMaterial();
+				RegenerateCodeView();
+				RefreshExpressionPreviews();
+			}
+		}
+	}
+
 	if (bPendingInsightRefresh)
 	{
 		bPendingInsightRefresh = false;
@@ -2358,6 +2385,7 @@ void FMaterialEditor::GetSaveableObjects(TArray<UObject*>& OutObjects) const
 
 void FMaterialEditor::SaveAsset_Execute()
 {
+	GLowSpecPendingMaterialPreviewDeadlines.Remove(this);
 	UE_LOGF(LogMaterialEditor, Log, "Saving and Compiling material %ls", *GetEditingObjects()[0]->GetName());
 
 	// When Substrate is enabled, warns user about backward compatibility issue when a material is auto-converted 
@@ -2393,6 +2421,7 @@ void FMaterialEditor::SaveAsset_Execute()
 
 void FMaterialEditor::SaveAssetAs_Execute()
 {
+	GLowSpecPendingMaterialPreviewDeadlines.Remove(this);
 	UE_LOGF(LogMaterialEditor, Log, "Saving and Compiling material %ls", *GetEditingObjects()[0]->GetName());
 
 	const bool bUpdateSucceeded = (bMaterialDirty ? UpdateOriginalMaterial() : true);
@@ -2754,6 +2783,10 @@ void FMaterialEditor::RegenerateCodeView(bool bForce)
 
 void FMaterialEditor::UpdatePreviewMaterial( bool bForce )
 {
+	if (bForce)
+	{
+		GLowSpecPendingMaterialPreviewDeadlines.Remove(this);
+	}
 	if (!bLivePreview && !bForce)
 	{
 		//Don't update the preview material
@@ -3696,6 +3729,7 @@ void FMaterialEditor::BindCommands()
 
 void FMaterialEditor::OnApply()
 {
+	GLowSpecPendingMaterialPreviewDeadlines.Remove(this);
 	UE_LOGF(LogMaterialEditor, Log, "Applying material %ls", *GetEditingObjects()[0]->GetName());
 
 	UpdateOriginalMaterial();
@@ -7173,14 +7207,27 @@ void FMaterialEditor::UpdateMaterialAfterGraphChange()
 	InvalidateSubstrateConversionVersion(Material);
 	Material->MaterialGraph->LinkMaterialExpressionsFromGraph();
 
-	// Update the current preview material.
-	UpdatePreviewMaterial();
-
-	Material->MarkPackageDirty();
-	RegenerateCodeView();
-	RefreshExpressionPreviews();
-	SetMaterialDirty();
-	UpdateGenerator();
+	// Update the current preview material (debounced in LowSpecEditor on low-RAM hosts to avoid SCW compile storms while wiring nodes).
+	const int32 DebounceMs = (bLivePreview && UE::LowSpecEditor::IsLowRAM() && !GIsAutomationTesting)
+		? CVarLowSpecMaterialPreviewDebounceMs.GetValueOnGameThread()
+		: 0;
+	if (DebounceMs > 0)
+	{
+		GLowSpecPendingMaterialPreviewDeadlines.Add(this, FPlatformTime::Seconds() + static_cast<double>(DebounceMs) * 0.001);
+		Material->MarkPackageDirty();
+		SetMaterialDirty();
+		UpdateGenerator();
+	}
+	else
+	{
+		GLowSpecPendingMaterialPreviewDeadlines.Remove(this);
+		UpdatePreviewMaterial();
+		Material->MarkPackageDirty();
+		RegenerateCodeView();
+		RefreshExpressionPreviews();
+		SetMaterialDirty();
+		UpdateGenerator();
+	}
 
 	if (NodeFeatureLevel != ERHIFeatureLevel::Num || NodeQualityLevel != EMaterialQualityLevel::Num || bPreviewStaticSwitches)
 	{

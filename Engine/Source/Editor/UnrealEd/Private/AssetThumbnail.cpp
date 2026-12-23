@@ -55,6 +55,8 @@
 #include "Widgets/Layout/SSeparator.h"
 #include "Widgets/Text/SRichTextBlock.h"
 #include "ContentBrowserUtils.h"
+#include "Misc/CoreDelegates.h"
+#include "Misc/LowSpecEditor.h"
 #include "Widgets/Colors/SColorBlock.h"
 
 #include "Misc/ObjectThumbnail.inl"
@@ -1947,14 +1949,65 @@ void FAssetThumbnail::SetRealTime(bool bRealTime)
 	}
 }
 
+namespace AssetThumbnailPool
+{
+	static TMap<FAssetThumbnailPool*, FDelegateHandle> GMemoryTrimHandles;
+}
+
 FAssetThumbnailPool::FAssetThumbnailPool( uint32 InNumInPool, double InMaxFrameTimeAllowance, uint32 InMaxRealTimeThumbnailsPerFrame )
 	: NumInPool( InNumInPool )
 	, MaxRealTimeThumbnailsPerFrame( InMaxRealTimeThumbnailsPerFrame )
 	, MaxFrameTimeAllowance( InMaxFrameTimeAllowance )
 {
+	if (UE::LowSpecEditor::IsEnabled() && MaxRealTimeThumbnailsPerFrame > 1)
+	{
+		MaxRealTimeThumbnailsPerFrame = 1;
+	}
+
 	FCoreUObjectDelegates::OnAssetLoaded.AddRaw(this, &FAssetThumbnailPool::OnAssetLoaded);
 
 	UThumbnailManager::Get().GetOnThumbnailDirtied().AddRaw(this, &FAssetThumbnailPool::OnThumbnailDirtied);
+
+	// Evict idle cached thumbnails and unused pooled RTs when engine memory trim fires (e.g. LowSpecEditor TrimMemory).
+	const FDelegateHandle TrimHandle = FCoreDelegates::GetMemoryTrimDelegate().AddLambda([this]()
+	{
+		if (!IsInGameThread())
+		{
+			return;
+		}
+
+		// 1. Release unused recycled render targets / textures from FreeThumbnails.
+		for (int32 Idx = FreeThumbnails.Num() - 1; Idx >= 0; --Idx)
+		{
+			if (FreeThumbnails[Idx].IsUnique())
+			{
+				FreeThumbnails.RemoveAtSwap(Idx);
+			}
+		}
+
+		// 2. Evict idle off-screen thumbnails with zero live widget referencers not accessed for >=30s.
+		const double NowSec = FPlatformTime::Seconds();
+		for (auto It = ThumbnailToTextureMap.CreateIterator(); It; ++It)
+		{
+			const TSharedRef<FThumbnailInfo>& Info = It.Value();
+			if (Info.IsUnique() && !RefCountMap.Contains(It.Key()) && (NowSec - Info->LastAccessTime) >= 30.0)
+			{
+				It.RemoveCurrent();
+			}
+		}
+
+		// 3. Compress uncompressed CPU thumbnail pixel buffers in LocalObjectThumbnailsCache.
+		for (auto It = LocalObjectThumbnailsCache.CreateIterator(); It; ++It)
+		{
+			FObjectThumbnail& ObjThumb = It.Value();
+			if (ObjThumb.GetCompressedDataSize() == 0 && !ObjThumb.IsEmpty())
+			{
+				ObjThumb.CompressImageData();
+			}
+			ObjThumb.EmptyUncompressedImageData();
+		}
+	});
+	AssetThumbnailPool::GMemoryTrimHandles.Add(this, TrimHandle);
 
 	// Add the custom thumbnail tag to the list of tags that the asset registry can parse
 	TSet<FName>& MetaDataTagsForAssetRegistry = UObject::GetMetaDataTagsForAssetRegistry();
@@ -1963,6 +2016,11 @@ FAssetThumbnailPool::FAssetThumbnailPool( uint32 InNumInPool, double InMaxFrameT
 
 FAssetThumbnailPool::~FAssetThumbnailPool()
 {
+	if (FDelegateHandle TrimHandle; AssetThumbnailPool::GMemoryTrimHandles.RemoveAndCopyValue(this, TrimHandle))
+	{
+		FCoreDelegates::GetMemoryTrimDelegate().Remove(TrimHandle);
+	}
+
 	UThumbnailManager* ThumbnailManager = UThumbnailManager::TryGet();
 	if ( IsValid( ThumbnailManager ) &&
 		!ThumbnailManager->HasAnyFlags( RF_BeginDestroyed | RF_FinishDestroyed ) )

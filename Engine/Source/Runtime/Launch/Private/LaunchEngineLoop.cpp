@@ -31,6 +31,7 @@
 #include "Misc/Paths.h"
 #include "Misc/PathViews.h"
 #include "Misc/AgentMode.h"
+#include "Misc/LowSpecEditor.h"
 #include "Misc/RunResult.h"
 #include "Misc/ConfigCacheIni.h"
 #include "Misc/CoreMisc.h"
@@ -3199,6 +3200,20 @@ int32 FEngineLoop::PreInitPreStartupScreen(const TCHAR* CmdLine)
 		// Initialize the RHI.
 		RHIInit(bHasEditorToken);
 	}
+
+#if WITH_EDITOR
+	if (bHasEditorToken)
+	{
+		// Fallback RHI notification for platforms whose RHI does not set GRHIDeviceIsIntegrated directly (e.g. Apple Silicon UMA).
+#if PLATFORM_MAC && PLATFORM_CPU_ARM_FAMILY
+		const bool bIsIntegratedGPU = true;
+#else
+		const bool bIsIntegratedGPU = GRHIDeviceIsIntegrated;
+#endif
+		UE::LowSpecEditor::NotifyRHIInitialized(bIsIntegratedGPU, GRHIGlobals.GpuInfo.DedicatedVideoMemory);
+		UE::LowSpecEditor::ApplyRuntimeCVars();
+	}
+#endif
 
 	{
 		SCOPED_BOOT_TIMING("PipelineStateCacheInit");

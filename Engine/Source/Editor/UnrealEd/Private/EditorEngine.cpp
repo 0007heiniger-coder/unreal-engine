@@ -4,7 +4,9 @@
 #include "Editor/EditorEngine.h"
 
 #include "AgentEditor/AgentEditorHost.h"
+#include "LowSpecEditor/LowSpecEditorHost.h"
 #include "Misc/AgentMode.h"
+#include "Misc/LowSpecEditor.h"
 #include "Tasks/TickingPipe.h"
 #include "Misc/MessageDialog.h"
 #include "HAL/FileManager.h"
@@ -1885,6 +1887,12 @@ void UEditorEngine::Tick( float DeltaSeconds, bool bIdleMode )
 				ViewportClient->AddRealtimeOverride(false /*bShouldBeRealtime*/, SystemDisplayName);
 			}
 		}
+
+		if (!UE::AgentMode::IsAgentEditorEnabled() && UE::LowSpecEditor::IsEnabled())
+		{
+			UE::LowSpecEditor::FLowSpecEditorHost::Get().UpdateViewportRealtimeOverrides(AllViewportClients);
+			UE::LowSpecEditor::FLowSpecEditorHost::Get().Tick(DeltaSeconds);
+		}
 	}
 
 	//@todo Multiple Worlds: Do we need to consider what world we are in here?
@@ -2613,34 +2621,46 @@ float UEditorEngine::GetMaxTickRate( float DeltaTime, bool bAllowFrameRateSmooth
 		const float SuperMaxTickRate = Super::GetMaxTickRate( DeltaTime, bAllowFrameRateSmoothing );
 		if( SuperMaxTickRate != 0.0f )
 		{
-			return SuperMaxTickRate;
+			MaxTickRate = SuperMaxTickRate;
 		}
-
-		// Clamp editor frame rate, even if smoothing is disabled
-		if( !bSmoothFrameRate && GIsEditor && !GIsPlayInEditorWorld )
+		else
 		{
-			MaxTickRate = 1.0f / DeltaTime;
-			if (SmoothedFrameRateRange.HasLowerBound())
+			// Clamp editor frame rate, even if smoothing is disabled
+			if( !bSmoothFrameRate && GIsEditor && !GIsPlayInEditorWorld )
 			{
-				MaxTickRate = FMath::Max(MaxTickRate, SmoothedFrameRateRange.GetLowerBoundValue());
+				MaxTickRate = 1.0f / DeltaTime;
+				if (SmoothedFrameRateRange.HasLowerBound())
+				{
+					MaxTickRate = FMath::Max(MaxTickRate, SmoothedFrameRateRange.GetLowerBoundValue());
+				}
+				if (SmoothedFrameRateRange.HasUpperBound())
+				{
+					MaxTickRate = FMath::Min(MaxTickRate, SmoothedFrameRateRange.GetUpperBoundValue());
+				}
 			}
-			if (SmoothedFrameRateRange.HasUpperBound())
-			{
-				MaxTickRate = FMath::Min(MaxTickRate, SmoothedFrameRateRange.GetUpperBoundValue());
-			}
-		}
 
-		// Laptops should throttle to 60 hz in editor to reduce battery drain
-		static const auto CVarDontLimitOnBattery = IConsoleManager::Get().FindTConsoleVariableDataInt(TEXT("r.DontLimitOnBattery"));
-		const bool bLimitOnBattery = (FPlatformMisc::IsRunningOnBattery() && CVarDontLimitOnBattery->GetValueOnGameThread() == 0);
-		if( bLimitOnBattery )
-		{
-			MaxTickRate = 60.0f;
+			// Laptops should throttle to 60 hz in editor to reduce battery drain
+			static const auto CVarDontLimitOnBattery = IConsoleManager::Get().FindTConsoleVariableDataInt(TEXT("r.DontLimitOnBattery"));
+			const bool bLimitOnBattery = (FPlatformMisc::IsRunningOnBattery() && CVarDontLimitOnBattery->GetValueOnGameThread() == 0);
+			if( bLimitOnBattery )
+			{
+				MaxTickRate = 60.0f;
+			}
 		}
 	}
 	else
 	{
 		MaxTickRate = 3.0f;
+	}
+
+	// Only clamp downwards so background 3 Hz throttling (ShouldThrottleCPUUsage) and lower user t.MaxFPS caps are preserved.
+	if (!UE::AgentMode::IsAgentEditorEnabled() && UE::LowSpecEditor::IsEnabled())
+	{
+		const float LowSpecRate = UE::LowSpecEditor::FLowSpecEditorHost::Get().GetDesiredMaxTickRate();
+		if (LowSpecRate > 0.0f)
+		{
+			MaxTickRate = (MaxTickRate > 0.0f) ? FMath::Min(MaxTickRate, LowSpecRate) : LowSpecRate;
+		}
 	}
 
 	return MaxTickRate;

@@ -3,6 +3,7 @@
 
 #include "Misc/CommandLine.h"
 #include "Misc/AgentMode.h" // UE 5.9
+#include "Misc/LowSpecEditor.h"
 #include "Misc/RunResult.h" // UE 5.9
 #include "Misc/MessageDialog.h"
 #include "Logging/LogMacros.h"
@@ -101,6 +102,10 @@ bool FCommandLine::Set(const TCHAR* NewCommandLine)
 	if (UE::AgentMode::Private::ApplyToCommandLine(CmdLine, UE_ARRAY_COUNT(CmdLine)))
 	{
 		UE::AgentMode::Private::ApplyToCommandLine(LoggingCmdLine, UE_ARRAY_COUNT(LoggingCmdLine));
+	}
+	if (UE::LowSpecEditor::Private::ApplyToCommandLine(CmdLine, UE_ARRAY_COUNT(CmdLine)))
+	{
+		UE::LowSpecEditor::Private::ApplyToCommandLine(LoggingCmdLine, UE_ARRAY_COUNT(LoggingCmdLine));
 	}
 	UE::RunResult::Private::Initialize(CmdLine);
 

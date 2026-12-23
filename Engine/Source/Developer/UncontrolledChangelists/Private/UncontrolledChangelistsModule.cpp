@@ -17,6 +17,8 @@
 #include "ISourceControlModule.h"
 #include "ISourceControlProvider.h"
 #include "Misc/AgentMode.h"
+#include "Misc/CommandLine.h"
+#include "Misc/LowSpecEditor.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
 #include "Misc/ScopedSlowTask.h"
@@ -87,6 +89,17 @@ void FUncontrolledChangelistsDiscoverAssetsTask::DoWork()
 	UE_LOGF(LogSourceControl, Log, "Uncontrolled asset discovery finished in %ls seconds (Found %d uncontrolled assets)", *FString::SanitizeFloat(FPlatformTime::Seconds() - StartTime), AddedAssetsCache.Num());;
 }
 
+namespace UE::UncontrolledChangelists::Private
+{
+	static TAutoConsoleVariable<int32> CVarLowSpecEnableUncontrolledChangelists(
+		TEXT("Editor.LowSpec.EnableUncontrolledChangelists"),
+		0,
+		TEXT("In -LiteEditor mode, set to 1 to opt in to Uncontrolled Changelists scanning at runtime (also enabled via -EnableUncontrolledChangelists)."),
+		ECVF_Default);
+
+	static bool bEnableUncontrolledChangelistsCmdLine = false;
+}
+
 FUncontrolledChangelistsModule::FUncontrolledChangelistsModule() = default;
 FUncontrolledChangelistsModule::~FUncontrolledChangelistsModule() = default;
 
@@ -99,7 +112,15 @@ void FUncontrolledChangelistsModule::StartupModule()
 		return;
 	}
 
-	bIsEnabled = USourceControlPreferences::AreUncontrolledChangelistsEnabled();
+	UE::UncontrolledChangelists::Private::bEnableUncontrolledChangelistsCmdLine =
+		FParse::Param(FCommandLine::Get(), TEXT("EnableUncontrolledChangelists"));
+
+	const bool bDeferredInLiteEditor =
+		UE::LowSpecEditor::IsLiteMode() &&
+		!UE::UncontrolledChangelists::Private::bEnableUncontrolledChangelistsCmdLine &&
+		UE::UncontrolledChangelists::Private::CVarLowSpecEnableUncontrolledChangelists.GetValueOnGameThread() == 0;
+
+	bIsEnabled = !bDeferredInLiteEditor && USourceControlPreferences::AreUncontrolledChangelistsEnabled();
 
 	const bool bIsEnabledThisFrame = IsEnabled();
 	bWasEnabledLastFrame = bIsEnabledThisFrame;
@@ -109,6 +130,7 @@ void FUncontrolledChangelistsModule::StartupModule()
 		OnEnabled();
 	}
 
+	// Keep OnEndFrame registered in -LiteEditor so opting in later (via Editor.LowSpec.EnableUncontrolledChangelists=1) activates cleanly.
 	OnEndFrameDelegateHandle = FCoreDelegates::OnEndFrame.AddRaw(this, &FUncontrolledChangelistsModule::OnEndFrame);
 }
 
@@ -896,6 +918,15 @@ void FUncontrolledChangelistsModule::OnEndFrame()
 
 	if (!IsEngineExitRequested())
 	{
+		if (UE::LowSpecEditor::IsLiteMode() &&
+			!UE::UncontrolledChangelists::Private::bEnableUncontrolledChangelistsCmdLine)
+		{
+			const bool bWantEnabled =
+				UE::UncontrolledChangelists::Private::CVarLowSpecEnableUncontrolledChangelists.GetValueOnGameThread() != 0 &&
+				USourceControlPreferences::AreUncontrolledChangelistsEnabled();
+			bIsEnabled = bWantEnabled;
+		}
+
 		if (const bool bIsEnabledThisFrame = IsEnabled();
 			bIsEnabledThisFrame != bWasEnabledLastFrame)
 		{

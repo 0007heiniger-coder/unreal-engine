@@ -5,7 +5,9 @@
 
 #include "Editor.h"
 #include "HAL/FileManager.h"
+#include "Misc/AgentMode.h"
 #include "Misc/FileHelper.h"
+#include "Misc/LowSpecEditor.h"
 #include "Misc/Paths.h"
 #include "ObjectTools.h"
 #include "UObject/ConstructorHelpers.h"
@@ -81,8 +83,18 @@ void UThumbnailManager::Initialize(void)
 	{
 		InitializeRenderTypeArray(RenderableThumbnailTypes);
 
-		// The size of the pool is a bit large to allow the asset views to use it (each asset view used 1024 by default)
-		SharedThumbnailPool = MakeShared<FAssetThumbnailPool>(4096);
+		// The size of the pool is a bit large to allow the asset views to use it (each asset view used 1024 by default).
+		// In LowSpecEditor / -LiteEditor, scale down the thumbnail pool and real-time thumbnail cadence to save VRAM/RAM and reduce browsing hitches.
+		uint32 ThumbnailPoolSize = 4096;
+		double MaxFrameTimeAllowance = 0.005;
+		uint32 MaxRealTimeThumbnailsPerFrame = 3;
+		if (UE::LowSpecEditor::IsEnabled() && !UE::AgentMode::IsAgentEditorEnabled())
+		{
+			ThumbnailPoolSize = UE::LowSpecEditor::IsVeryLowRAM() ? 512u : 1024u;
+			MaxFrameTimeAllowance = 0.003;
+			MaxRealTimeThumbnailsPerFrame = 1u;
+		}
+		SharedThumbnailPool = MakeShared<FAssetThumbnailPool>(ThumbnailPoolSize, MaxFrameTimeAllowance, MaxRealTimeThumbnailsPerFrame);
 
 		FCoreUObjectDelegates::OnObjectPropertyChanged.AddUObject(this, &UThumbnailManager::OnObjectPropertyChanged);
 

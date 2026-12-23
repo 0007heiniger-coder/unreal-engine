@@ -2,6 +2,9 @@
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
 #include "Editor/EditorPerformanceSettings.h"
+#include "LowSpecEditor/LowSpecEditorHost.h"
+#include "Misc/ConfigCacheIni.h"
+#include "Misc/LowSpecEditor.h"
 #include "Settings/EditorProjectSettings.h"
 
 #include UE_INLINE_GENERATED_CPP_BY_NAME(EditorPerformanceSettings)
@@ -45,7 +48,21 @@ void UEditorPerformanceSettings::PostInitProperties()
 {
 	Super::PostInitProperties();
 
-	CVarEditorViewportHighDPI->Set(bDisplayHighDPIViewports != 0, ECVF_SetByProjectSetting);
+	// In LowSpecEditor / -LiteEditor, default High-DPI 3D viewports off via CVar only unless the user
+	// explicitly saved bDisplayHighDPIViewports in their SavedLayer EditorSettings.ini.
+	// IMPORTANT: Never mutate CDO config properties (bDisplayHighDPIViewports / bEnableEditorPeformanceTool / bEnableTelemetry)
+	// here, because any subsequent SaveConfig() on UEditorPerformanceSettings would permanently poison EditorSettings.ini.
+	bool bEffectiveHighDPI = (bDisplayHighDPIViewports != 0);
+	if (UE::LowSpecEditor::FLowSpecEditorHost::ShouldGuardHighDPIViewport() &&
+		!UE::LowSpecEditor::FLowSpecEditorHost::HasUserSavedConfigKey(
+			GEditorSettingsIni,
+			TEXT("/Script/UnrealEd.EditorPerformanceSettings"),
+			FName(TEXT("bDisplayHighDPIViewports"))))
+	{
+		bEffectiveHighDPI = false;
+	}
+
+	CVarEditorViewportHighDPI->Set(bEffectiveHighDPI ? 1 : 0, ECVF_SetByProjectSetting);
 	CVarEditorViewportOverrideGameScreenPercentage->Set(bOverridePIEScreenPercentage != 0, ECVF_SetByProjectSetting);
 
 	if (FProperty* EnableVSyncProperty = GetClass()->FindPropertyByName(GET_MEMBER_NAME_CHECKED(UEditorPerformanceSettings, bEnableVSync)))
@@ -70,6 +87,11 @@ void UEditorPerformanceSettings::PostEditChangeProperty(FPropertyChangedEvent& P
 		return;
 	}
 		
+	if (PropertyChangedEvent.Property->GetFName() == GET_MEMBER_NAME_CHECKED(UEditorPerformanceSettings, bDisplayHighDPIViewports))
+	{
+		CVarEditorViewportHighDPI->Set(bDisplayHighDPIViewports != 0, ECVF_SetByProjectSetting);
+	}
+
 	if (PropertyChangedEvent.Property->GetFName() == GET_MEMBER_NAME_CHECKED(UEditorPerformanceSettings, bDisplayHighDPIViewports) ||
 		PropertyChangedEvent.Property->GetFName() == GET_MEMBER_NAME_CHECKED(UEditorPerformanceSettings, RealtimeScreenPercentageMode) ||
 		PropertyChangedEvent.Property->GetFName() == GET_MEMBER_NAME_CHECKED(UEditorPerformanceSettings, MobileScreenPercentageMode) ||

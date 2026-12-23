@@ -8,6 +8,7 @@
 #include "HAL/FileManager.h"
 #include "Misc/CommandLine.h"
 #include "Misc/EngineVersion.h"
+#include "Misc/LowSpecEditor.h"
 #include "Windows/WindowsPlatformCrashContext.h"
 #include "HardwareInfo.h"
 #include "IHeadMountedDisplayModule.h"
@@ -779,6 +780,7 @@ void FD3D11DynamicRHIModule::FindAdapter()
 	GRHIGlobals.GpuInfo.DedicatedVideoMemory = ChosenAdapter.DXGIAdapterDesc.DedicatedVideoMemory;
 	GRHIDeviceIsIntegrated = ChosenAdapter.bUMA;
 	GRHIDeviceIsUMASeparateVA = ChosenAdapter.bUMA;
+	UE::LowSpecEditor::NotifyRHIInitialized(ChosenAdapter.bUMA, ChosenAdapter.DXGIAdapterDesc.DedicatedVideoMemory);
 
 	UE_LOGF(LogD3D11RHI, Log, "Integrated GPU (iGPU): %ls", GRHIDeviceIsIntegrated ? TEXT("true") : TEXT("false"));
 }

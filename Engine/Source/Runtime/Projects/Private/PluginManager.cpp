@@ -17,6 +17,8 @@
 #include "Misc/ScopedSlowTask.h"
 #include "Misc/CoreDelegates.h"
 #include "Misc/AgentMode.h"
+#include "Misc/LowSpecEditor.h"
+#include <initializer_list>
 #include "Misc/App.h"
 #include "Misc/EngineVersion.h"
 #include "Misc/FileHelper.h"
@@ -2088,6 +2090,318 @@ bool FPluginManager::FindTargetPlugins(FPluginDiscoveryContext& Context)
 					"AgentEditor plugin culling active: enabled %d allowlist engine plugins (%d explicitly disabled; use -AgentEditorPreset=, -AgentEditorPlugins=, -AgentEditorDisablePlugins=, or -AgentEditorAllPlugins).",
 					EnabledAllowlistCount, DisabledCount);
 			}
+			else if (!IsRunningCommandlet() && !IsRunningGame() &&
+				(UE::LowSpecEditor::ShouldCullTelemetryPlugins() || UE::LowSpecEditor::ShouldCullLitePlugins()))
+			{
+				// Full-UI LowSpecEditor / -LiteEditor plugin culling:
+				// - Auto low-spec (<= 16 GB RAM or -LowSpecEditor): disables pure telemetry, Insights, diagnostic, test,
+				//   and wrong-OS plugins while keeping 100% of authoring/gameplay/content plugins intact.
+				// - Explicit -LiteEditor: additionally disables storefronts/CEF3 (Fab, Bridge), experimental AI/toolsets,
+				//   enterprise/film importers, and heavy optional suites unless listed in .uproject or re-enabled via
+				//   -LiteEditorPreset= / -LiteEditorPlugins= / [LiteEditor.Plugins].
+				const bool bLiteMode = UE::LowSpecEditor::ShouldCullLitePlugins();
+				TSet<FString> LowSpecDenylist;
+
+				if (UE::LowSpecEditor::ShouldCullTelemetryPlugins())
+				{
+					static const TCHAR* AutoTelemetryDeny[] =
+					{
+						TEXT("EditorTelemetry"), TEXT("RuntimeTelemetry"), TEXT("EditorPerformance"),
+						TEXT("AudioInsights"), TEXT("AudioInsightsRuntime"), TEXT("AudioModulationInsights"),
+						TEXT("ChaosInsights"), TEXT("HttpInsights"), TEXT("IoStoreInsights"), TEXT("MassInsights"),
+						TEXT("NiagaraInsights"), TEXT("RenderGraphInsights"), TEXT("RenderTraceInsights"),
+						TEXT("LowLevelNetTrace"), TEXT("TraceUtilities"), TEXT("WorldMetrics"), TEXT("InputDebugging"),
+						TEXT("DumpGPUServices"), TEXT("ChaosVD"), TEXT("EditorDebugTools"),
+						TEXT("AutomatedPerfTestTools"), TEXT("AutomationUtils"), TEXT("InterchangeTests"), TEXT("UObjectPlugin"),
+#if PLATFORM_WINDOWS
+						TEXT("AppleImageUtils"), TEXT("AppleMoviePlayer"), TEXT("AvfMedia"),
+						TEXT("MacGraphicsSwitching"), TEXT("XCodeSourceCodeAccess"), TEXT("LinuxDeviceProfileSelector"),
+#elif PLATFORM_MAC
+						TEXT("WindowsMoviePlayer"), TEXT("WmfMedia"), TEXT("XInputDevice"),
+						TEXT("PixWinPlugin"), TEXT("LinuxDeviceProfileSelector"), TEXT("WindowsDeviceProfileSelector"),
+						TEXT("VisualStudioSourceCodeAccess"), TEXT("XGEController"),
+#elif PLATFORM_LINUX
+						TEXT("AppleImageUtils"), TEXT("AppleMoviePlayer"), TEXT("AvfMedia"),
+						TEXT("MacGraphicsSwitching"), TEXT("XCodeSourceCodeAccess"),
+						TEXT("WindowsMoviePlayer"), TEXT("WmfMedia"), TEXT("XInputDevice"),
+						TEXT("PixWinPlugin"), TEXT("WindowsDeviceProfileSelector"),
+						TEXT("VisualStudioSourceCodeAccess"), TEXT("XGEController"),
+#endif
+					};
+					for (const TCHAR* Name : AutoTelemetryDeny)
+					{
+						LowSpecDenylist.Add(Name);
+					}
+				}
+
+				if (bLiteMode)
+				{
+					static const TCHAR* LiteExtraDeny[] =
+					{
+						// Storefronts / Web / CEF3 Chromium subprocesses (~300-600 MB RAM)
+						TEXT("Fab"), TEXT("Bridge"),
+						// Experimental AI / Toolsets / Misc
+						TEXT("AIAssistant"), TEXT("AllToolsets"), TEXT("SlateDebugger"),
+						TEXT("ModelContextProtocol"), TEXT("BackChannel"), TEXT("GlobalConfigurationData"),
+						// Enterprise / Film / Broadcast / Offline Denoisers / Image-sequence media (preset: enterprise)
+						TEXT("DatasmithContent"), TEXT("AlembicImporter"), TEXT("SpeedTreeImporter"),
+						TEXT("MediaPlate"), TEXT("MediaCompositing"), TEXT("ConsoleVariables"),
+						TEXT("NFORDenoise"), TEXT("NNEDenoiser"), TEXT("InterchangeAxfAssets"), TEXT("ImgMedia"),
+						// Heavy optional suites (opt-in via -LiteEditorPreset= or .uproject)
+						TEXT("MetaHumanSDK"), TEXT("PCG"), TEXT("ChaosCloth"), TEXT("ChaosNiagara"),
+						TEXT("GLTFExporter"), TEXT("ArchVisCharacter"), TEXT("FacialAnimation"),
+						// Chaos Destruction / UV / Legacy Brush Mode (presets: chaos, modeling)
+						TEXT("ChaosEditor"), TEXT("ChaosSolverPlugin"), TEXT("ChaosUserDataPT"),
+						TEXT("UVEditor"), TEXT("GeometryMode"),
+						// Legacy particles & Virtual Production Takes pullers (presets: cascade, takes)
+						TEXT("Cascade"), TEXT("NiagaraSimCaching"), TEXT("AudioCapture"),
+						// 2D & niche gameplay / editor tools (presets: 2d, online)
+						TEXT("Paper2D"),
+						TEXT("SequenceNavigator"), TEXT("LevelSequenceNavigatorBridge"),
+						TEXT("ObjectMixer"), TEXT("LightMixer"), TEXT("ColorGrading"),
+						TEXT("AdvancedRenamer"), TEXT("EditorTRSGizmo"), TEXT("MaterialAnalyzer"), TEXT("BlueprintHeaderView"),
+						TEXT("AnimationSharing"), TEXT("EnvironmentQueryEditor"), TEXT("CharacterAI"), TEXT("AISupport"),
+						TEXT("SkeletalReduction"), TEXT("Synthesis"), TEXT("GPUReshapeEditor"),
+						TEXT("OnlineSubsystem"), TEXT("OnlineSubsystemUtils"), TEXT("OnlineSubsystemNull"), TEXT("OnlineSubsystemIOS"), TEXT("OnlineBase"),
+						TEXT("PlatformCrypto"), TEXT("CryptoKeys"), TEXT("OodleNetwork"), TEXT("CmdLinkServer"),
+						// Messaging / Distributed build / Network extras
+						TEXT("TcpMessaging"), TEXT("UdpMessaging"), TEXT("UbaController"), TEXT("DerivedDataBuildController"), TEXT("MsQuic"), TEXT("XGEController"),
+						// Mobile/storefront runtime plugins & non-host device profile selectors (preset: mobile)
+						TEXT("AndroidFileServer"), TEXT("AndroidMedia"), TEXT("AndroidMoviePlayer"), TEXT("AndroidPermission"),
+						TEXT("AndroidDeviceProfileSelector"), TEXT("IOSDeviceProfileSelector"), TEXT("WasmDeviceProfileSelector"), TEXT("ExampleDeviceProfileSelector"),
+						TEXT("GooglePAD"), TEXT("GoogleCloudMessaging"), TEXT("OnlineSubsystemGooglePlay"),
+						TEXT("LocationServicesBPLibrary"), TEXT("MobilePatchingUtils"), TEXT("MobileLauncherProfileWizard"),
+						TEXT("ChunkDownloader"), TEXT("LauncherChunkInstaller"),
+						// Niche VCS / IDE / Audio / Sequence / GPU capture extras
+						TEXT("SubversionSourceControl"), TEXT("PlasticSourceControl"), TEXT("LoreSourceControl"), TEXT("ChangelistReview"),
+						TEXT("CLionSourceCodeAccess"), TEXT("CodeLiteSourceCodeAccess"), TEXT("N10XSourceCodeAccess"), TEXT("KDevelopSourceCodeAccess"),
+						TEXT("WebMMoviePlayer"), TEXT("ResonanceAudio"), TEXT("SoundFields"),
+						TEXT("PortableObjectFileDataSource"), TEXT("CameraShakePreviewer"), TEXT("ActorSequence"), TEXT("SequenceValidator"),
+						TEXT("RenderDocPlugin"), TEXT("PixWinPlugin"),
+					};
+					for (const TCHAR* Name : LiteExtraDeny)
+					{
+						LowSpecDenylist.Add(Name);
+					}
+				}
+
+				auto ApplyLiteEditorPreset = [&LowSpecDenylist](const FString& PresetRaw)
+				{
+					const FString Preset = PresetRaw.TrimStartAndEnd().ToLower();
+					if (Preset.IsEmpty())
+					{
+						return;
+					}
+					else if (Preset == TEXT("fab") || Preset == TEXT("bridge"))
+					{
+						LowSpecDenylist.Remove(TEXT("Fab"));
+						LowSpecDenylist.Remove(TEXT("Bridge"));
+					}
+					else if (Preset == TEXT("mobile") || Preset == TEXT("android"))
+					{
+						const TCHAR* MobilePlugins[] = {
+							TEXT("AndroidFileServer"), TEXT("AndroidMedia"), TEXT("AndroidMoviePlayer"), TEXT("AndroidPermission"),
+							TEXT("AndroidDeviceProfileSelector"), TEXT("IOSDeviceProfileSelector"),
+							TEXT("GooglePAD"), TEXT("GoogleCloudMessaging"), TEXT("OnlineSubsystemGooglePlay"), TEXT("OnlineSubsystemIOS"),
+							TEXT("LocationServicesBPLibrary"), TEXT("MobilePatchingUtils"), TEXT("MobileLauncherProfileWizard"),
+							TEXT("TcpMessaging"),
+						};
+						for (const TCHAR* P : MobilePlugins) { LowSpecDenylist.Remove(P); }
+					}
+					else if (Preset == TEXT("pcg"))
+					{
+						LowSpecDenylist.Remove(TEXT("PCG"));
+					}
+					else if (Preset == TEXT("cloth"))
+					{
+						LowSpecDenylist.Remove(TEXT("ChaosCloth"));
+						LowSpecDenylist.Remove(TEXT("ChaosNiagara"));
+					}
+					else if (Preset == TEXT("chaos"))
+					{
+						const TCHAR* ChaosPlugins[] = {
+							TEXT("ChaosEditor"), TEXT("ChaosSolverPlugin"), TEXT("ChaosUserDataPT"),
+							TEXT("ChaosCloth"), TEXT("ChaosNiagara"), TEXT("NiagaraSimCaching"),
+						};
+						for (const TCHAR* P : ChaosPlugins) { LowSpecDenylist.Remove(P); }
+					}
+					else if (Preset == TEXT("modeling"))
+					{
+						LowSpecDenylist.Remove(TEXT("UVEditor"));
+						LowSpecDenylist.Remove(TEXT("GeometryMode"));
+					}
+					else if (Preset == TEXT("takes") || Preset == TEXT("cascade"))
+					{
+						LowSpecDenylist.Remove(TEXT("Cascade"));
+						LowSpecDenylist.Remove(TEXT("NiagaraSimCaching"));
+						LowSpecDenylist.Remove(TEXT("AudioCapture"));
+					}
+					else if (Preset == TEXT("2d"))
+					{
+						LowSpecDenylist.Remove(TEXT("Paper2D"));
+					}
+					else if (Preset == TEXT("online"))
+					{
+						const TCHAR* OnlinePlugins[] = {
+							TEXT("OnlineSubsystem"), TEXT("OnlineSubsystemUtils"), TEXT("OnlineSubsystemNull"),
+							TEXT("OnlineSubsystemIOS"), TEXT("OnlineBase"), TEXT("OodleNetwork"),
+							TEXT("PlatformCrypto"), TEXT("CryptoKeys"),
+						};
+						for (const TCHAR* P : OnlinePlugins) { LowSpecDenylist.Remove(P); }
+					}
+					else if (Preset == TEXT("metahuman"))
+					{
+						LowSpecDenylist.Remove(TEXT("MetaHumanSDK"));
+						LowSpecDenylist.Remove(TEXT("FacialAnimation"));
+					}
+					else if (Preset == TEXT("enterprise") || Preset == TEXT("film"))
+					{
+						const TCHAR* EntPlugins[] = {
+							TEXT("DatasmithContent"), TEXT("AlembicImporter"), TEXT("SpeedTreeImporter"),
+							TEXT("GLTFExporter"), TEXT("MediaPlate"), TEXT("MediaCompositing"),
+							TEXT("NFORDenoise"), TEXT("NNEDenoiser"), TEXT("InterchangeAxfAssets"), TEXT("ImgMedia"),
+						};
+						for (const TCHAR* P : EntPlugins) { LowSpecDenylist.Remove(P); }
+					}
+					else if (Preset == TEXT("mcp"))
+					{
+						LowSpecDenylist.Remove(TEXT("ModelContextProtocol"));
+						LowSpecDenylist.Remove(TEXT("AllToolsets"));
+						LowSpecDenylist.Remove(TEXT("SlateDebugger"));
+					}
+					else if (Preset == TEXT("ai"))
+					{
+						LowSpecDenylist.Remove(TEXT("AIAssistant"));
+					}
+					else if (Preset == TEXT("insights") || Preset == TEXT("profiling"))
+					{
+						const TCHAR* ProfPlugins[] = {
+							TEXT("EditorPerformance"), TEXT("AudioInsights"), TEXT("AudioInsightsRuntime"),
+							TEXT("AudioModulationInsights"), TEXT("ChaosInsights"), TEXT("HttpInsights"),
+							TEXT("IoStoreInsights"), TEXT("MassInsights"), TEXT("NiagaraInsights"),
+							TEXT("RenderGraphInsights"), TEXT("RenderTraceInsights"), TEXT("LowLevelNetTrace"),
+							TEXT("TraceUtilities"), TEXT("WorldMetrics"), TEXT("SlateDebugger"), TEXT("DumpGPUServices"),
+							TEXT("ChaosVD"), TEXT("RenderDocPlugin"), TEXT("PixWinPlugin"), TEXT("UdpMessaging"),
+						};
+						for (const TCHAR* P : ProfPlugins) { LowSpecDenylist.Remove(P); }
+					}
+					else
+					{
+						UE_LOGF(LogPluginManager, Warning,
+							"LiteEditor: unknown preset '%ls'. Valid presets: fab, mobile, pcg, cloth, chaos, modeling, takes, cascade, 2d, online, metahuman, enterprise, mcp, ai, insights.",
+							*PresetRaw);
+					}
+				};
+
+				// Auto-keep MCP when MCP server flags are explicitly passed.
+				uint32 McpPort = 0;
+				if (FParse::Param(FCommandLine::Get(), TEXT("ModelContextProtocolStartServer")) ||
+					FParse::Param(FCommandLine::Get(), TEXT("StartModelContextProtocolServer")) ||
+					(FParse::Value(FCommandLine::Get(), TEXT("ModelContextProtocolPort="), McpPort) && McpPort >= 1 && McpPort <= 65535))
+				{
+					ApplyLiteEditorPreset(TEXT("mcp"));
+				}
+
+				auto ApplyCsvTokens = [](const FString& Csv, auto&& Callback)
+				{
+					TArray<FString> Tokens;
+					Csv.ParseIntoArray(Tokens, TEXT(","), true);
+					for (FString& Token : Tokens)
+					{
+						Token.TrimStartAndEndInline();
+						if (!Token.IsEmpty())
+						{
+							Callback(Token);
+						}
+					}
+				};
+
+				FString LitePresetsStr;
+				if (FParse::Value(FCommandLine::Get(), TEXT("LiteEditorPreset="), LitePresetsStr, /*bShouldStopOnSeparator=*/false) && !LitePresetsStr.IsEmpty())
+				{
+					ApplyCsvTokens(LitePresetsStr, ApplyLiteEditorPreset);
+				}
+				if (GConfig)
+				{
+					TArray<FString> IniPresets;
+					GConfig->GetArray(TEXT("LiteEditor.Plugins"), TEXT("EnablePresets"), IniPresets, GEngineIni);
+					for (const FString& PresetEntry : IniPresets)
+					{
+						ApplyCsvTokens(PresetEntry, ApplyLiteEditorPreset);
+					}
+				}
+
+				FString KeepLitePluginsStr;
+				if (FParse::Value(FCommandLine::Get(), TEXT("LiteEditorPlugins="), KeepLitePluginsStr, /*bShouldStopOnSeparator=*/false) && !KeepLitePluginsStr.IsEmpty())
+				{
+					ApplyCsvTokens(KeepLitePluginsStr, [&LowSpecDenylist](const FString& KeepName)
+					{
+						LowSpecDenylist.Remove(KeepName);
+					});
+				}
+				if (GConfig)
+				{
+					TArray<FString> IniKeeps;
+					GConfig->GetArray(TEXT("LiteEditor.Plugins"), TEXT("EnablePlugins"), IniKeeps, GEngineIni);
+					for (const FString& KeepEntry : IniKeeps)
+					{
+						ApplyCsvTokens(KeepEntry, [&LowSpecDenylist](const FString& KeepName)
+						{
+							LowSpecDenylist.Remove(KeepName);
+						});
+					}
+				}
+
+				FString ExtraDisableStr;
+				if (FParse::Value(FCommandLine::Get(), TEXT("LiteEditorDisablePlugins="), ExtraDisableStr, /*bShouldStopOnSeparator=*/false) && !ExtraDisableStr.IsEmpty())
+				{
+					ApplyCsvTokens(ExtraDisableStr, [&LowSpecDenylist](const FString& DisableName)
+					{
+						LowSpecDenylist.Add(DisableName);
+					});
+				}
+				if (GConfig)
+				{
+					TArray<FString> IniDisables;
+					GConfig->GetArray(TEXT("LiteEditor.Plugins"), TEXT("DisablePlugins"), IniDisables, GEngineIni);
+					for (const FString& DisableEntry : IniDisables)
+					{
+						ApplyCsvTokens(DisableEntry, [&LowSpecDenylist](const FString& DisableName)
+						{
+							LowSpecDenylist.Add(DisableName);
+						});
+					}
+				}
+
+				// Disable denylisted Engine plugins ONLY if the project / command-line did not already explicitly configure them.
+				int32 LowSpecDisabledCount = 0;
+				for (const FString& DeniedName : LowSpecDenylist)
+				{
+					if (!Context.ConfiguredPluginNames.Contains(DeniedName))
+					{
+						if (const TSharedRef<FPlugin>* PluginRef = DiscoveredPluginMapUtils::FindPluginInMap(AllPlugins, DeniedName))
+						{
+							if ((*PluginRef)->GetLoadedFrom() == EPluginLoadedFrom::Engine)
+							{
+								if (ConfigureEnabledPluginForCurrentTarget(FPluginReferenceDescriptor(DeniedName, false),
+									Context.EnabledPlugins,
+									bLiteMode ? TEXTVIEW("LiteEditor denylist") : TEXTVIEW("LowSpecEditor telemetry/diagnostic denylist"),
+									Context.AllowedOptionalDependencies))
+								{
+									Context.ConfiguredPluginNames.Add(DeniedName);
+									++LowSpecDisabledCount;
+								}
+							}
+						}
+					}
+				}
+
+				UE_LOGF(LogPluginManager, Display,
+					"%ls plugin trimming active (%u GB RAM): skipped %d default Engine plugins (project .uproject plugins preserved; override via -LiteEditorPreset=, -LiteEditorPlugins=, -KeepTelemetryPlugins, or -NoLowSpecEditor).",
+					bLiteMode ? TEXT("LiteEditor") : TEXT("LowSpecEditor"),
+					UE::LowSpecEditor::GetEffectivePhysicalRAMGB(),
+					LowSpecDisabledCount);
+			}
 
 			// Add the plugins which are enabled by default
 			SCOPED_BOOT_TIMING("AddPluginsEnabledByDefault");
@@ -2991,6 +3305,85 @@ bool FPluginManager::ConfigureEnabledPluginForTarget(const FPluginReferenceDescr
 					continue;
 				}
 			}
+			else if (UE::LowSpecEditor::ShouldCullLitePlugins() &&
+				!IsRunningCommandlet() &&
+				!IsRunningGame())
+			{
+				auto HasLitePreset = [](std::initializer_list<const TCHAR*> Names) -> bool
+				{
+					auto MatchesAny = [&Names](const FString& Csv) -> bool
+					{
+						TArray<FString> Parts;
+						Csv.ParseIntoArray(Parts, TEXT(","), true);
+						for (FString& Part : Parts)
+						{
+							Part.TrimStartAndEndInline();
+							for (const TCHAR* Target : Names)
+							{
+								if (Part.Equals(Target, ESearchCase::IgnoreCase))
+								{
+									return true;
+								}
+							}
+						}
+						return false;
+					};
+					FString PresetsStr;
+					if (FParse::Value(FCommandLine::Get(), TEXT("LiteEditorPreset="), PresetsStr, /*bShouldStopOnSeparator=*/false) && MatchesAny(PresetsStr))
+					{
+						return true;
+					}
+					if (GConfig)
+					{
+						TArray<FString> IniPresets;
+						GConfig->GetArray(TEXT("LiteEditor.Plugins"), TEXT("EnablePresets"), IniPresets, GEngineIni);
+						for (const FString& Entry : IniPresets)
+						{
+							if (MatchesAny(Entry))
+							{
+								return true;
+							}
+						}
+					}
+					return false;
+				};
+
+				auto IsMcpServerRequested = []() -> bool
+				{
+					uint32 McpPort = 0;
+					return FParse::Param(FCommandLine::Get(), TEXT("ModelContextProtocolStartServer")) ||
+						FParse::Param(FCommandLine::Get(), TEXT("StartModelContextProtocolServer")) ||
+						(FParse::Value(FCommandLine::Get(), TEXT("ModelContextProtocolPort="), McpPort) && McpPort >= 1 && McpPort <= 65535);
+				};
+
+				const bool bKeepRewindDebuggerDeps =
+					HasLitePreset({ TEXT("insights"), TEXT("profiling"), TEXT("mcp") }) ||
+					IsMcpServerRequested() ||
+					EnabledPlugins.Contains(TEXT("AllToolsets")) ||
+					EnabledPlugins.Contains(TEXT("RewindDebuggerToolset")) ||
+					EnabledPlugins.Contains(TEXT("TrajectoryTools"));
+
+				// Binary-safe transitive dependency pruning in -LiteEditor (verified zero inbound dylib links when
+				// matching RewindDebugger* and ChaosCachingEditor modules are skipped in TryLoadModulesForPlugin):
+				// - GameplayInsights -> UdpMessaging / SlateIM / DebugDraw (only linked by RewindDebuggerVLog*;
+				//   retained whenever insights/mcp/AllToolsets/RewindDebuggerToolset/TrajectoryTools are active)
+				// - ChaosCaching -> Takes (only linked by ChaosCachingEditor; runtime ChaosCaching has no Takes link)
+				const bool bPruneLiteTransitiveDep =
+					(Plugin.GetName() == TEXT("GameplayInsights") &&
+						(NextReference.Name == TEXT("UdpMessaging") ||
+						 NextReference.Name == TEXT("SlateIM") ||
+						 NextReference.Name == TEXT("DebugDraw")) &&
+						!bKeepRewindDebuggerDeps) ||
+					(Plugin.GetName() == TEXT("ChaosCaching") &&
+						NextReference.Name == TEXT("Takes") &&
+						!HasLitePreset({ TEXT("chaos"), TEXT("takes"), TEXT("cascade") }));
+				if (bPruneLiteTransitiveDep)
+				{
+					UE_LOGF(LogPluginManager, Verbose, "LiteEditor: pruning optional transitive dependency '%ls' from plugin '%ls'.",
+						*NextReference.Name, *Plugin.GetName());
+					continue;
+				}
+			}
 #endif
 
 			const TSharedRef<FPlugin>* NextPluginPtr = DiscoveredPluginMapUtils::FindPluginInMap(AllPlugins, NextReference.Name);
@@ -3263,6 +3656,114 @@ bool FPluginManager::TryLoadModulesForPlugin( const FPlugin& Plugin, const ELoad
 			}
 		}
 		FModuleDescriptor::LoadModulesForPhase(LoadingPhase, FilteredModules, ModuleLoadFailures);
+	}
+	else if (UE::LowSpecEditor::IsEnabled() &&
+		!IsRunningCommandlet() &&
+		!IsRunningGame() &&
+		Plugin.GetLoadedFrom() == EPluginLoadedFrom::Engine)
+	{
+		const bool bSkipTestModules =
+			!FParse::Param(FCommandLine::Get(), TEXT("LiteEditorIncludeTestModules")) &&
+			!FParse::Param(FCommandLine::Get(), TEXT("AgentEditorIncludeTestModules"));
+		const bool bLiteCullModules = UE::LowSpecEditor::ShouldCullLitePlugins();
+
+		auto HasLitePresetForModules = [](std::initializer_list<const TCHAR*> Names) -> bool
+		{
+			auto MatchesAny = [&Names](const FString& Csv) -> bool
+			{
+				TArray<FString> Parts;
+				Csv.ParseIntoArray(Parts, TEXT(","), true);
+				for (FString& Part : Parts)
+				{
+					Part.TrimStartAndEndInline();
+					for (const TCHAR* Target : Names)
+					{
+						if (Part.Equals(Target, ESearchCase::IgnoreCase))
+						{
+							return true;
+						}
+					}
+				}
+				return false;
+			};
+			FString PresetsStr;
+			if (FParse::Value(FCommandLine::Get(), TEXT("LiteEditorPreset="), PresetsStr, /*bShouldStopOnSeparator=*/false) && MatchesAny(PresetsStr))
+			{
+				return true;
+			}
+			if (GConfig)
+			{
+				TArray<FString> IniPresets;
+				GConfig->GetArray(TEXT("LiteEditor.Plugins"), TEXT("EnablePresets"), IniPresets, GEngineIni);
+				for (const FString& Entry : IniPresets)
+				{
+					if (MatchesAny(Entry))
+					{
+						return true;
+					}
+				}
+			}
+			return false;
+		};
+
+		auto IsMcpServerRequestedForModules = []() -> bool
+		{
+			uint32 McpPort = 0;
+			return FParse::Param(FCommandLine::Get(), TEXT("ModelContextProtocolStartServer")) ||
+				FParse::Param(FCommandLine::Get(), TEXT("StartModelContextProtocolServer")) ||
+				(FParse::Value(FCommandLine::Get(), TEXT("ModelContextProtocolPort="), McpPort) && McpPort >= 1 && McpPort <= 65535);
+		};
+
+		const bool bKeepRewindDebuggerMods =
+			HasLitePresetForModules({ TEXT("insights"), TEXT("profiling"), TEXT("mcp") }) ||
+			IsMcpServerRequestedForModules() ||
+			PluginsEnabledForTarget.Contains(TEXT("AllToolsets")) ||
+			PluginsEnabledForTarget.Contains(TEXT("RewindDebuggerToolset")) ||
+			PluginsEnabledForTarget.Contains(TEXT("TrajectoryTools"));
+
+		const bool bSkipRewindDebuggerMods = bLiteCullModules &&
+			Plugin.GetName() == TEXT("GameplayInsights") &&
+			!bKeepRewindDebuggerMods;
+		const bool bSkipChaosCachingEditorMod = bLiteCullModules &&
+			Plugin.GetName() == TEXT("ChaosCaching") &&
+			!HasLitePresetForModules({ TEXT("chaos"), TEXT("takes"), TEXT("cascade") });
+		const bool bSkipExtraTedsMods = bLiteCullModules &&
+			Plugin.GetName() == TEXT("EditorDataStorageFeatures") &&
+			!HasLitePresetForModules({ TEXT("modeling"), TEXT("chaos") });
+
+		static const TSet<FName> LiteRewindDebuggerModules = {
+			FName(TEXT("RewindDebugger")),
+			FName(TEXT("RewindDebuggerVLog")),
+			FName(TEXT("RewindDebuggerRuntime")),
+			FName(TEXT("RewindDebuggerVLogRuntime")),
+		};
+		static const TSet<FName> LiteExtraTedsModules = {
+			FName(TEXT("TedsContentBrowser")),
+			FName(TEXT("TedsDebugger")),
+			FName(TEXT("TedsPropertyEditor")),
+			FName(TEXT("TedsRevisionControl")),
+			FName(TEXT("TedsSettings")),
+			FName(TEXT("TedsTypedElementBridge")),
+			FName(TEXT("UnifiedFavorites")),
+		};
+
+		// Skip Engine plugin *Tests modules (all LowSpecEditor) and unlinked debugger/editor/TEDS modules (in -LiteEditor).
+		bool bSkippedAny = false;
+		TArray<FModuleDescriptor> FilteredModules;
+		FilteredModules.Reserve(Plugin.Descriptor.Modules.Num());
+		for (const FModuleDescriptor& Mod : Plugin.Descriptor.Modules)
+		{
+			if ((bSkipTestModules && Mod.Name.ToString().EndsWith(TEXT("Tests"), ESearchCase::CaseSensitive)) ||
+				(bSkipRewindDebuggerMods && LiteRewindDebuggerModules.Contains(Mod.Name)) ||
+				(bSkipChaosCachingEditorMod && Mod.Name == FName(TEXT("ChaosCachingEditor"))) ||
+				(bSkipExtraTedsMods && LiteExtraTedsModules.Contains(Mod.Name)))
+			{
+				bSkippedAny = true;
+				continue;
+			}
+			FilteredModules.Add(Mod);
+		}
+		FModuleDescriptor::LoadModulesForPhase(LoadingPhase, bSkippedAny ? FilteredModules : Plugin.Descriptor.Modules, ModuleLoadFailures);
 	}
 	else
 #endif

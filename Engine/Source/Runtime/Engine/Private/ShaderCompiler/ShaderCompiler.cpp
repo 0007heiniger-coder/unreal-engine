@@ -33,6 +33,7 @@
 #include "Misc/CoreDelegates.h"
 #include "Misc/FeedbackContext.h"
 #include "Misc/FileHelper.h"
+#include "Misc/LowSpecEditor.h"
 #include "Misc/MessageDialog.h"
 #include "Misc/RunResult.h"
 #include "Misc/ScopedSlowTask.h"
@@ -844,6 +845,13 @@ FShaderCompilingManager::FShaderCompilingManager() :
 	GConfig->GetFloat(TEXT("DevOptions.Shaders"), TEXT("WorkerTimeToLive"), GRegularWorkerTimeToLive, GEngineIni);
 	GConfig->GetFloat(TEXT("DevOptions.Shaders"), TEXT("BuildWorkerTimeToLive"), GBuildWorkerTimeToLive, GEngineIni);
 
+	// On <= 16 GB RAM or -LiteEditor / -LowSpecEditor interactive sessions, reclaim idle SCW RAM promptly
+	// without paying DXC/format DLL reload latency on every consecutive material edit.
+	if (!IsRunningCommandlet() && !GIsBuildMachine && UE::LowSpecEditor::IsLowRAM())
+	{
+		GRegularWorkerTimeToLive = FMath::Min(GRegularWorkerTimeToLive, 12.0f);
+	}
+
 	verify(GConfig->GetFloat( TEXT("DevOptions.Shaders"), TEXT("ProcessGameThreadTargetTime"), ProcessGameThreadTargetTime, GEngineIni ));
 
 #if UE_BUILD_DEBUG
@@ -1332,6 +1340,30 @@ void FShaderCompilingManager::CalculateNumberOfCompilingThreads(int32 NumberOfCo
 	NumShaderCompilingThreads = FMath::Max<int32>(1, NumShaderCompilingThreads);
 	NumShaderCompilingThreadsDuringGame = FMath::Max<int32>(1, NumShaderCompilingThreadsDuringGame);
 
+#if PLATFORM_DESKTOP
+	// Gentle ShaderCompileWorker concurrency ceiling paired with UE's native adaptive r.ShaderCompiler.MemoryLimit
+	// (~25% RAM) so 8-16 GB laptops with many logical threads avoid swap spikes while staying fast on first boot.
+	if (!IsRunningCommandlet() &&
+		!GIsBuildMachine &&
+		GForceAllCoresForShaderCompiling == 0 &&
+		UE::LowSpecEditor::IsLowRAM() &&
+		!FParse::Param(FCommandLine::Get(), TEXT("NoLowSpecSCWCap")))
+	{
+		const uint32 EffectiveRamGB = UE::LowSpecEditor::GetEffectivePhysicalRAMGB();
+		const int32 MaxWorkersForRAM = (EffectiveRamGB > 0 && EffectiveRamGB <= 8) ? 3 :
+			((EffectiveRamGB > 0 && EffectiveRamGB <= 16) ? 6 : 8);
+		const int32 MaxWorkersDuringGameForRAM = FMath::Max(1, MaxWorkersForRAM - 1);
+
+		if (NumShaderCompilingThreads > MaxWorkersForRAM)
+		{
+			UE_LOGF(LogShaderCompilers, Display, "LowSpecEditor: capping ShaderCompileWorker count from %d to %d for %u GB RAM (override with -NoLowSpecSCWCap).",
+				NumShaderCompilingThreads, MaxWorkersForRAM, EffectiveRamGB);
+			NumShaderCompilingThreads = MaxWorkersForRAM;
+		}
+		NumShaderCompilingThreadsDuringGame = FMath::Min<int32>(NumShaderCompilingThreadsDuringGame, MaxWorkersDuringGameForRAM);
+	}
+#endif
+
 	NumShaderCompilingThreadsDuringGame = FMath::Min<int32>(NumShaderCompilingThreadsDuringGame, NumShaderCompilingThreads);
 }
 
@@ -1779,6 +1811,15 @@ FProcHandle FShaderCompilingManager::LaunchWorker(const FString& WorkingDirector
 	// Launch the worker process
 	int32 PriorityModifier = -1; // below normal
 	GConfig->GetInt(TEXT("DevOptions.Shaders"), TEXT("WorkerProcessPriority"), PriorityModifier, GEngineIni);
+	const bool bLowSpecWorkerPolicy = !IsRunningCommandlet() && !GIsBuildMachine && UE::LowSpecEditor::IsEnabled();
+	const bool bEnableEcoQoS = bLowSpecWorkerPolicy &&
+		(FPlatformMisc::IsRunningOnBattery() || (bCompilingDuringGame && (GIsPlayInEditorWorld || !FApp::HasFocus())));
+	if (bEnableEcoQoS)
+	{
+		// Only apply idle priority / EcoQoS on battery or during non-blocking PIE/background compiles;
+		// AC foreground & blocking startup shader compiles keep full P-core clock speeds.
+		PriorityModifier = FMath::Min(PriorityModifier, -2);
+	}
 
 	// Disambiguate between SCW.exe missing vs other errors.
 	static bool bFirstLaunch = true;
@@ -1786,6 +1827,12 @@ FProcHandle FShaderCompilingManager::LaunchWorker(const FString& WorkingDirector
 	FProcHandle WorkerHandle = FPlatformProcess::CreateProc(*ShaderCompileWorkerName, *WorkerParameters, true, false, false, &WorkerId, PriorityModifier, nullptr, nullptr);
 	if (WorkerHandle.IsValid())
 	{
+		if (bLowSpecWorkerPolicy)
+		{
+			// Always hint MEMORY_PRIORITY_LOW (0% clock penalty) so Windows trims SCW pages before Editor memory;
+			// enable EcoQoS only on battery or non-blocking PIE/background compiles.
+			FPlatformProcess::SetProcResourceHints(WorkerHandle, /*bLowMemoryPriority=*/true, bEnableEcoQoS);
+		}
 		if (OutWorkerProcessId)
 		{
 			*OutWorkerProcessId = WorkerId;

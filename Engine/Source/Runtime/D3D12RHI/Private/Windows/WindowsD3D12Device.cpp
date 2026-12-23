@@ -12,7 +12,9 @@
 #include "WindowsD3D12Adapter.h"
 #include "Modules/ModuleManager.h"
 #include "Windows/WindowsPlatformCrashContext.h"
+#include "CoreGlobals.h"
 #include "HAL/FileManager.h"
+#include "Misc/LowSpecEditor.h"
 #include "ProfilingDebugging/AssetMetadataTrace.h"
 #if WITH_ENGINE
 #include "HardwareInfo.h"
@@ -90,6 +92,15 @@ static FAutoConsoleVariableRef CVarMinDriverVersionForRayTracingAMD(
 	TEXT("Sets the minimum driver version required to enable ray tracing on AMD GPUs."),
 	ECVF_ReadOnly | ECVF_RenderThreadSafe
 );
+
+static TAutoConsoleVariable<int32> CVarD3D12UMABudgetCapMB(
+	TEXT("r.D3D12.UMABudgetCapMB"),
+	0,
+	TEXT("Caps D3D12 DXGI video memory reservation in MB on UMA / integrated GPUs.\n")
+	TEXT("  0 (default): auto-cap in interactive LowSpecEditor sessions only (1536 MB <=8 GB, 3072 MB <=16 GB, 6144 MB <=32 GB, 25% above 32 GB); disabled outside interactive LowSpecEditor.\n")
+	TEXT(" -1: disable UMA reservation cap (use stock 90% of DXGI local budget).\n")
+	TEXT(" >0: explicit DXGI reservation cap in MB."),
+	ECVF_ReadOnly);
 
 FString GMinimumDriverVersionForRayTracingIntel;
 static FAutoConsoleVariableRef CVarMinDriverVersionForRayTracingIntel(
@@ -1019,6 +1030,7 @@ FDynamicRHI* FD3D12DynamicRHIModule::CreateRHI(ERHIFeatureLevel::Type RequestedF
 		GRHIDeviceIsUMASeparateVA = Desc.bUMA;
 		GRHIDeviceIsCacheCoherentUMA = Desc.bCacheCoherentUMA;
 		GRHIDeviceSupportsGPUUploadHeaps = Desc.bSupportsGPUUploadHeaps;
+		UE::LowSpecEditor::NotifyRHIInitialized(bIsIntegrated, GRHIGlobals.GpuInfo.DedicatedVideoMemory);
 		UE_LOGF(LogD3D12RHI, Log, "Integrated GPU (iGPU): %ls", GRHIDeviceIsIntegrated ? TEXT("true") : TEXT("false"));
 	}
 
@@ -1943,7 +1955,7 @@ void FD3D12DynamicRHI::Init()
 	VERIFYD3D12RESULT(GetAdapter().GetAdapter()->QueryInterface(IID_PPV_ARGS(DxgiAdapter3.GetInitReference())));
 	DXGI_QUERY_VIDEO_MEMORY_INFO LocalVideoMemoryInfo;
 	VERIFYD3D12RESULT(DxgiAdapter3->QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &LocalVideoMemoryInfo));
-	const int64 TargetBudget = LocalVideoMemoryInfo.Budget * 0.90f;	// Target using 90% of our budget to account for some fragmentation.
+	const int64 TargetBudget = int64(LocalVideoMemoryInfo.Budget * 0.90f);	// Target using 90% of our budget to account for some fragmentation.
 	FD3D12GlobalStats::GTotalGraphicsMemory = TargetBudget;
 
 	if (sizeof(SIZE_T) < 8)
@@ -1967,7 +1979,47 @@ void FD3D12DynamicRHI::Init()
 
 	RequestedTexturePoolSize = GTexturePoolSize;
 
-	VERIFYD3D12RESULT(DxgiAdapter3->SetVideoMemoryReservation(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, FMath::Min((int64)LocalVideoMemoryInfo.AvailableForReservation, FD3D12GlobalStats::GTotalGraphicsMemory)));
+	int64 ReservationBudget = FD3D12GlobalStats::GTotalGraphicsMemory;
+	const bool bIsUMA = GRHIDeviceIsIntegrated || GetAdapter().GetDesc().bUMA;
+	const int32 ConfiguredUMACapMB = CVarD3D12UMABudgetCapMB.GetValueOnAnyThread();
+	const bool bAllowAutoUMACap = (ConfiguredUMACapMB == 0) && GIsEditor && !IsRunningCommandlet() && UE::LowSpecEditor::IsEnabled();
+	const bool bExplicitUMACap = (ConfiguredUMACapMB > 0);
+	if (bIsUMA && (bAllowAutoUMACap || bExplicitUMACap) && !FParse::Param(FCommandLine::Get(), TEXT("D3D12NoUMABudgetCap")))
+	{
+		// Keep GTotalGraphicsMemory & residency aligned with WDDM's dynamic budget, but cap only the upfront
+		// DXGI SetVideoMemoryReservation on UMA iGPUs in interactive LowSpecEditor sessions so we do not pin
+		// ~90% of WDDM's shared budget (~7.2 GB on 16 GB laptops) away from Windows, Editor CPU heap, and SCW.
+		const uint32 PhysicalGB = FMath::Max<uint32>(UE::LowSpecEditor::GetEffectivePhysicalRAMGB(), 1);
+		int64 UMABudgetCapMB = bExplicitUMACap ? int64(ConfiguredUMACapMB) : 0ll;
+		if (UMABudgetCapMB == 0)
+		{
+			if (PhysicalGB <= 8)
+			{
+				UMABudgetCapMB = 1536;
+			}
+			else if (PhysicalGB <= 16)
+			{
+				UMABudgetCapMB = 3072;
+			}
+			else if (PhysicalGB <= 32)
+			{
+				UMABudgetCapMB = 6144;
+			}
+			else
+			{
+				UMABudgetCapMB = int64(PhysicalGB) * 256ll; // 25% of total physical RAM
+			}
+		}
+		const int64 UMABudgetCapBytes = UMABudgetCapMB * 1024ll * 1024ll;
+		if (ReservationBudget > UMABudgetCapBytes)
+		{
+			UE_LOGF(LogD3D12RHI, Display, "UMA iGPU detected (%u GB RAM): capping D3D12 DXGI video memory reservation from %lld MB to %lld MB (override via r.D3D12.UMABudgetCapMB or -D3D12NoUMABudgetCap).",
+				PhysicalGB, ReservationBudget / (1024ll * 1024ll), UMABudgetCapMB);
+			ReservationBudget = UMABudgetCapBytes;
+		}
+	}
+
+	VERIFYD3D12RESULT(DxgiAdapter3->SetVideoMemoryReservation(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, FMath::Min((int64)LocalVideoMemoryInfo.AvailableForReservation, ReservationBudget)));
 
 	// Multi-threaded resource creation is always supported in DX12, but allow users to disable it.
 	GRHISupportsAsyncTextureCreation = D3D12RHI_ShouldAllowAsyncResourceCreation();

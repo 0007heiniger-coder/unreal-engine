@@ -7,7 +7,9 @@
 
 #include "UnrealEdGlobals.h"
 #include "AgentEditor/AgentEditorHost.h"
+#include "LowSpecEditor/LowSpecEditorHost.h"
 #include "Misc/AgentMode.h"
+#include "Misc/LowSpecEditor.h"
 #include "StatusBarSubsystem.h"
 #include "Stats/Stats.h"
 #include "Async/TaskGraphInterfaces.h"
@@ -305,6 +307,8 @@ int32 EditorInit( IEngineLoop& EngineLoop )
 	// Prime our array of default directories for loading and saving content files to
 	if (!bIsAgentEditor)
 	{
+		UE::LowSpecEditor::FLowSpecEditorHost::Get().Initialize();
+
 		FEditorDirectories::Get().LoadLastDirectories();
 
 		// Cache the available targets for the current project, so we can display the appropriate options in the package project menu
@@ -402,6 +406,10 @@ int32 EditorInit( IEngineLoop& EngineLoop )
 	{
 		UE::AgentEditor::FAgentEditorHost::Get().OnEditorInitialized();
 	}
+	else
+	{
+		UE::LowSpecEditor::FLowSpecEditorHost::Get().OnEditorInitialized();
+	}
 
 	// This will be ultimately returned from main(), so no error should be 0.
 	return 0;
@@ -436,6 +444,10 @@ void EditorExit()
 	if (UE::AgentMode::IsAgentEditorEnabled())
 	{
 		UE::AgentEditor::FAgentEditorHost::Get().Shutdown();
+	}
+	else
+	{
+		UE::LowSpecEditor::FLowSpecEditorHost::Get().Shutdown();
 	}
 
 	// Save out any config settings for the editor so they don't get lost

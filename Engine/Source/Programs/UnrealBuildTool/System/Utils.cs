@@ -1088,15 +1088,33 @@ namespace UnrealBuildTool
 				// limiting based on total system memory and relying on the OS to swap out other processes to make room is fine.
 				// That said only Mac has been extensively tested here in this scenario, and does tend to have faster disk access
 				// than other platforms. So for now we'll change Mac and leave Windows/Linux using the old behavior
-				long AvailableMemoryBytes = OperatingSystem.IsMacOS() ? SystemUtils.GetTotalSystemMemoryBytes() : SystemUtils.GetFreeMemoryBytes();
+				long TotalSystemMemoryBytes = GetPhysicalSystemMemoryBytes(out long OsAvailPhysBytes);
+				long AvailableMemoryBytes = OperatingSystem.IsMacOS() ? TotalSystemMemoryBytes : SystemUtils.GetFreeMemoryBytes();
+				if (!OperatingSystem.IsMacOS() && AvailableMemoryBytes <= 0 && OsAvailPhysBytes > 0)
+				{
+					AvailableMemoryBytes = OsAvailPhysBytes;
+				}
+				long EffectiveMemoryPerActionBytes = MemoryPerActionBytes;
+
+				// On <= 16 GB PCs/Macs (including 16 GB UMA laptops), reserve OS headroom and enforce >= 2 GiB per C++ compile action
+				// so parallel clang/cl/link invocations do not thrash swap or OOM during editor/game compilation.
+				const long LowRamThresholdBytes = 18L * 1024 * 1024 * 1024;
+				const long LowRamOSReserveBytes = 3L * 1024 * 1024 * 1024;
+				const long LowRamMinMemoryPerActionBytes = 2L * 1024 * 1024 * 1024;
+				if (TotalSystemMemoryBytes > 0 && TotalSystemMemoryBytes <= LowRamThresholdBytes)
+				{
+					EffectiveMemoryPerActionBytes = Math.Max(EffectiveMemoryPerActionBytes, LowRamMinMemoryPerActionBytes);
+					long SafeTotalBudget = Math.Max(LowRamMinMemoryPerActionBytes, TotalSystemMemoryBytes - LowRamOSReserveBytes);
+					AvailableMemoryBytes = (AvailableMemoryBytes > 0) ? Math.Min(AvailableMemoryBytes, SafeTotalBudget) : SafeTotalBudget;
+				}
 
 				if (AvailableMemoryBytes != -1)
 				{
-					int TotalMemoryActions = Convert.ToInt32(AvailableMemoryBytes / MemoryPerActionBytes);
+					int TotalMemoryActions = Convert.ToInt32(AvailableMemoryBytes / EffectiveMemoryPerActionBytes);
 					if (TotalMemoryActions < MaxActionsToExecuteInParallel)
 					{
 						MaxActionsToExecuteInParallel = Math.Max(1, Math.Min(MaxActionsToExecuteInParallel, TotalMemoryActions));
-						Log.TraceInformationOnce($"  Requested {StringUtils.FormatBytesString(MemoryPerActionBytes)} memory per action, {StringUtils.FormatBytesString(AvailableMemoryBytes)} available: limiting max parallel actions to {MaxActionsToExecuteInParallel}");
+						Log.TraceInformationOnce($"  Requested {StringUtils.FormatBytesString(EffectiveMemoryPerActionBytes)} memory per action, {StringUtils.FormatBytesString(AvailableMemoryBytes)} available: limiting max parallel actions to {MaxActionsToExecuteInParallel}");
 					}
 				}
 			}
@@ -1749,8 +1767,90 @@ namespace UnrealBuildTool
 				public uint nFileIndexLow;
 			}
 
+			[StructLayout(LayoutKind.Sequential)]
+			public struct MEMORYSTATUSEX
+			{
+				public uint dwLength;
+				public uint dwMemoryLoad;
+				public ulong ullTotalPhys;
+				public ulong ullAvailPhys;
+				public ulong ullTotalPageFile;
+				public ulong ullAvailPageFile;
+				public ulong ullTotalVirtual;
+				public ulong ullAvailVirtual;
+				public ulong ullAvailExtendedVirtual;
+			}
+
+			[DllImport("Kernel32.dll", SetLastError = true)]
+			public static extern bool GlobalMemoryStatusEx(ref MEMORYSTATUSEX lpBuffer);
+
 			[DllImport("Kernel32.dll", SetLastError = true)]
 			public static extern bool GetFileInformationByHandle(SafeFileHandle hFile, out BY_HANDLE_FILE_INFORMATION lpFileInformation);
+		}
+
+		/// <summary>
+		/// Queries total physical system RAM directly from the OS (avoiding GC.GetGCMemoryInfo().TotalAvailableMemoryBytes
+		/// returning 0 before the first .NET GC), plus available physical RAM when the OS provides both in one call.
+		/// </summary>
+		private static long GetPhysicalSystemMemoryBytes(out long OutAvailPhysBytes)
+		{
+			OutAvailPhysBytes = -1;
+			if (OperatingSystem.IsWindows())
+			{
+				Windows.MEMORYSTATUSEX Status = new() { dwLength = (uint)Marshal.SizeOf<Windows.MEMORYSTATUSEX>() };
+				if (Windows.GlobalMemoryStatusEx(ref Status) && Status.ullTotalPhys > 0)
+				{
+					OutAvailPhysBytes = (long)Status.ullAvailPhys;
+					return (long)Status.ullTotalPhys;
+				}
+			}
+			else if (OperatingSystem.IsMacOS())
+			{
+				long MacMemBytes = SystemUtils.GetMaxCommittedMemoryBytes();
+				if (MacMemBytes > 0)
+				{
+					return MacMemBytes;
+				}
+			}
+			else if (OperatingSystem.IsLinux())
+			{
+				try
+				{
+					long TotalBytes = -1;
+					foreach (string Line in File.ReadLines("/proc/meminfo"))
+					{
+						if (TotalBytes < 0 && Line.StartsWith("MemTotal:", StringComparison.Ordinal))
+						{
+							string[] Parts = Line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+							if (Parts.Length >= 2 && long.TryParse(Parts[1], out long Kb) && Kb > 0)
+							{
+								TotalBytes = Kb * 1024L;
+							}
+						}
+						else if (OutAvailPhysBytes < 0 && Line.StartsWith("MemAvailable:", StringComparison.Ordinal))
+						{
+							string[] Parts = Line.Split(' ', StringSplitOptions.RemoveEmptyEntries);
+							if (Parts.Length >= 2 && long.TryParse(Parts[1], out long Kb) && Kb > 0)
+							{
+								OutAvailPhysBytes = Kb * 1024L;
+							}
+						}
+						if (TotalBytes > 0 && OutAvailPhysBytes >= 0)
+						{
+							break;
+						}
+					}
+					if (TotalBytes > 0)
+					{
+						return TotalBytes;
+					}
+				}
+				catch
+				{
+				}
+			}
+
+			return SystemUtils.GetTotalSystemMemoryBytes();
 		}
 	}
 }
