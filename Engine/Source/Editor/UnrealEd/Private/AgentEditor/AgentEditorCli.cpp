@@ -5,6 +5,7 @@
 #include "AgentEditor/AgentEditorHost.h"
 #include "AgentEditor/AgentEditorSaveGuard.h"
 
+#include "AssetCompilingManager.h"
 #include "BufferVisualizationData.h"
 #include "Camera/CameraActor.h"
 #include "Components/ActorComponent.h"
@@ -47,6 +48,7 @@
 #include "Serialization/JsonSerializer.h"
 #include "Serialization/JsonWriter.h"
 #include "Settings/LevelEditorPlaySettings.h"
+#include "ShaderCompiler.h"
 #include "UnrealEdGlobals.h"
 #include "UObject/UnrealType.h"
 
@@ -691,6 +693,28 @@ namespace UE::AgentEditor
 				}
 			}
 		}
+	}
+
+	static int32 CompilePassesFromParams(const FJsonObject& Params)
+	{
+		bool bWaitForShaders = true;
+		Params.TryGetBoolField(TEXT("wait_for_shaders"), bWaitForShaders);
+		return bWaitForShaders ? 8 : 0;
+	}
+
+	static bool FinishPendingCompilation()
+	{
+		const bool bCompilingShaders = GShaderCompilingManager && GShaderCompilingManager->IsCompiling();
+		if (!bCompilingShaders && FAssetCompilingManager::Get().GetNumRemainingAssets() == 0)
+		{
+			return false;
+		}
+		FAssetCompilingManager::Get().FinishAllCompilation();
+		if (GShaderCompilingManager)
+		{
+			GShaderCompilingManager->FinishAllCompilation();
+		}
+		return true;
 	}
 
 	void FAgentEditorCli::ProcessLine(const FString& Line)
@@ -1985,6 +2009,8 @@ namespace UE::AgentEditor
 			Cmd.bHasId = bHasId;
 			Cmd.OutputPath = OutputPath;
 			Cmd.RemainingFrames = SettleFrames;
+			Cmd.FramesAfterCompile = FMath::Max(2, SettleFrames);
+			Cmd.RemainingCompilePasses = CompilePassesFromParams(*Params);
 			Cmd.StartTimeSeconds = FPlatformTime::Seconds();
 
 			if (BufferName != NAME_None)
@@ -2079,6 +2105,7 @@ namespace UE::AgentEditor
 			Cmd.bSimulate = bSimulate;
 			Cmd.bWaitForPlayWorld = true;
 			Cmd.RemainingFrames = SettleFrames;
+			Cmd.RemainingCompilePasses = CompilePassesFromParams(*Params);
 			Cmd.StartTimeSeconds = FPlatformTime::Seconds();
 			Cmd.TimeoutSeconds = 30.0;
 			ActivePendingCommand = MoveTemp(Cmd);
@@ -2175,6 +2202,16 @@ namespace UE::AgentEditor
 					return;
 				}
 			}
+			if (Cmd.RemainingCompilePasses > 0 && FinishPendingCompilation())
+			{
+				--Cmd.RemainingCompilePasses;
+				Cmd.RemainingFrames = Cmd.FramesAfterCompile;
+				if (!Host.IsInPIE())
+				{
+					Host.RequestRedraw(false, Cmd.RemainingFrames);
+				}
+				return;
+			}
 			{
 				TSharedPtr<FJsonValue> CmdId = Cmd.Id;
 				const bool bCmdHasId = Cmd.bHasId;
@@ -2243,6 +2280,12 @@ namespace UE::AgentEditor
 			}
 			if (--Cmd.RemainingFrames > 0)
 			{
+				return;
+			}
+			if (Cmd.RemainingCompilePasses > 0 && Host.IsInPIE() && FinishPendingCompilation())
+			{
+				--Cmd.RemainingCompilePasses;
+				Cmd.RemainingFrames = Cmd.FramesAfterCompile;
 				return;
 			}
 			{
