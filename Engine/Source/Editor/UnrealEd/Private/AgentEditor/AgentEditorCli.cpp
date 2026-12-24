@@ -711,15 +711,16 @@ namespace UE::AgentEditor
 
 		// Optional client deadline check: reject queued commands that already timed out in the gateway.
 		double DeadlineUnix = 0.0;
-		if (RequestObj->TryGetNumberField(TEXT("deadline_unix"), DeadlineUnix) && DeadlineUnix > 0.0)
+		RequestObj->TryGetNumberField(TEXT("deadline_unix"), DeadlineUnix);
+		auto GetSecondsLeft = [DeadlineUnix]()
 		{
-			const double NowUnix = static_cast<double>(FDateTime::UtcNow().ToUnixTimestamp())
-				+ static_cast<double>(FDateTime::UtcNow().GetMillisecond()) * 0.001;
-			if (NowUnix > DeadlineUnix)
-			{
-				SendError(Id, bHasId, -32022, TEXT("Request deadline expired before dispatch"));
-				return;
-			}
+			const FDateTime Now = FDateTime::UtcNow();
+			return DeadlineUnix > 0.0 ? DeadlineUnix - static_cast<double>(Now.ToUnixTimestamp()) - Now.GetMillisecond() * 0.001 : MAX_dbl;
+		};
+		if (GetSecondsLeft() < 0.0)
+		{
+			SendError(Id, bHasId, -32022, TEXT("Request deadline expired before dispatch"));
+			return;
 		}
 
 		TSharedPtr<FJsonObject> Params;
@@ -731,6 +732,15 @@ namespace UE::AgentEditor
 		else
 		{
 			Params = MakeShared<FJsonObject>();
+		}
+
+		if (Method != TEXT("ping") && Method != TEXT("status"))
+		{
+			if (!Host.NotifyActivity(GetSecondsLeft()) || GetSecondsLeft() < 0.0)
+			{
+				SendError(Id, bHasId, -32022, TEXT("Request deadline expired while waiting for a GPU slot"));
+				return;
+			}
 		}
 
 		DispatchCommand(Id, bHasId, Method, Params);
@@ -807,6 +817,7 @@ namespace UE::AgentEditor
 		Status->SetNumberField(TEXT("streaming_peers"), UE::AgentMode::GetStreamingPeerCount());
 		Status->SetBoolField(TEXT("low_mem"), Host.IsLowMemEnabled());
 		Status->SetBoolField(TEXT("low_quality"), Host.IsLowQualityEnabled());
+		Status->SetBoolField(TEXT("gpu_memory_released"), Host.IsGPUMemoryReleased());
 		Status->SetBoolField(TEXT("compiling"), Host.IsCompilingAssetsOrShaders());
 
 		Status->SetNumberField(TEXT("pid"), static_cast<double>(FPlatformProcess::GetCurrentProcessId()));
@@ -1928,7 +1939,7 @@ namespace UE::AgentEditor
 
 			int32 SettleFrames = Host.IsInPIE() ? 1 : 2;
 			Params->TryGetNumberField(TEXT("settle_frames"), SettleFrames);
-			SettleFrames = FMath::Clamp(SettleFrames, 0, 120);
+			SettleFrames = FMath::Max(FMath::Clamp(SettleFrames, 0, 120), Host.ConsumeConvergenceFrames());
 
 			// Optional one-shot buffer visualization override (e.g. BaseColor, Roughness, WorldNormal, SceneDepth).
 			FString BufferStr;
