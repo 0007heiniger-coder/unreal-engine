@@ -15,6 +15,8 @@
 #include <mach-o/dyld.h>
 #elif PLATFORM_LINUX
 #include <link.h>
+#include <thread>
+#include <unistd.h>
 #endif
 
 #define DEBUG_USING_CONSOLE	0
@@ -47,6 +49,23 @@ static void OnXGEJobCompleted(const TCHAR* WorkingDirectory)
 		delete IFileManager::Get().CreateFileWriter(*FString::Printf(TEXT("%s/Success"), WorkingDirectory), FILEWRITE_EvenIfReadOnly);
 	}
 }
+
+#if PLATFORM_LINUX
+static void ExitWithParent(pid_t ParentProcessId)
+{
+	if (ParentProcessId > 1 && getppid() == ParentProcessId)
+	{
+		std::thread([ParentProcessId]
+		{
+			while (getppid() == ParentProcessId)
+			{
+				sleep(1);
+			}
+			_exit(1);
+		}).detach();
+	}
+}
+#endif
 
 #if PLATFORM_WINDOWS // Currently only implemented for windows
 HMODULE GetUbaModule()
@@ -121,6 +140,9 @@ public:
 	,	InputFilePath(FString(InWorkingDirectory) / InInputFilename)
 	,	OutputFilePath(FString(InWorkingDirectory) / InOutputFilename)
 	{
+#if PLATFORM_LINUX
+		ExitWithParent(ParentProcessId);
+#endif
 		TArray<FString> Tokens, Switches;
 		FCommandLine::Parse(FCommandLine::Get(), Tokens, Switches);
 		for (FString& Switch : Switches)
