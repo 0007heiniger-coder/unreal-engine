@@ -3,6 +3,7 @@
 
 #include "AgentEditor/AgentEditorCli.h"
 #include "AgentEditor/AgentEditorHost.h"
+#include "AgentEditor/AgentEditorSaveGuard.h"
 
 #include "BufferVisualizationData.h"
 #include "Camera/CameraActor.h"
@@ -22,6 +23,7 @@
 #include "GameFramework/Actor.h"
 #include "Interfaces/IPluginManager.h"
 #include "LevelEditor.h"
+#include "HAL/CriticalSection.h"
 #include "HAL/FileManager.h"
 #include "HAL/PlatformMemory.h"
 #include "HAL/PlatformProcess.h"
@@ -33,6 +35,7 @@
 #include "Misc/ConfigCacheIni.h"
 #include "Misc/DateTime.h"
 #include "Misc/FileHelper.h"
+#include "Misc/SecureHash.h"
 #include "Misc/OutputDevice.h"
 #include "Misc/PackageName.h"
 #include "Misc/Parse.h"
@@ -1063,7 +1066,15 @@ namespace UE::AgentEditor
 			FString ExplicitPath;
 			Params->TryGetStringField(TEXT("path"), ExplicitPath);
 			const FString CurrentPkgName = World->GetOutermost()->GetName();
+			ConsumeSaveConflict();
 			const bool bIsUntitled = CurrentPkgName.StartsWith(TEXT("/Temp/")) || !FPackageName::DoesPackageExist(CurrentPkgName);
+
+			FSystemWideCriticalSection SaveLock(TEXT("AgentEditorSave-") + FMD5::HashAnsiString(*FPaths::ConvertRelativePathToFull(FPaths::ProjectDir())), FTimespan::FromSeconds(30));
+			if (!SaveLock.IsValid())
+			{
+				SendError(Id, bHasId, -32010, TEXT("Not saved: another editor has been saving this project for 30 seconds"));
+				return;
+			}
 
 			bool bSaved = false;
 			FString SavedFilename;
@@ -1080,7 +1091,7 @@ namespace UE::AgentEditor
 					SendError(Id, bHasId, -32602, FString::Printf(TEXT("Could not convert package path to filename: %s"), *ExplicitPath.Left(128)));
 					return;
 				}
-				bSaved = FEditorFileUtils::SaveLevel(World->PersistentLevel, TargetFilename, &SavedFilename);
+				bSaved = CanSaveLevel(*World->PersistentLevel, ExplicitPath) && FEditorFileUtils::SaveLevel(World->PersistentLevel, TargetFilename, &SavedFilename);
 			}
 			else if (bIsUntitled)
 			{
@@ -1090,8 +1101,18 @@ namespace UE::AgentEditor
 			}
 			else
 			{
-				bSaved = FEditorFileUtils::SaveCurrentLevel();
-				SavedFilename = World->GetOutermost()->GetName();
+				ULevel* Level = World->GetCurrentLevel();
+				auto NeedsSave = [](const UPackage* Package) { return Package->IsDirty() || Package->HasAnyPackageFlags(PKG_NewlyCreated); };
+				const bool bNeedsSave = NeedsSave(Level->GetPackage()) || Level->GetLoadedExternalObjectPackages().ContainsByPredicate(NeedsSave);
+				bSaved = !bNeedsSave || (CanSaveLevel(*Level, Level->GetPackage()->GetName()) && FEditorFileUtils::SaveLevel(Level));
+				SavedFilename = Level->GetPackage()->GetName();
+			}
+
+			if (!bSaved)
+			{
+				const FString Conflict = ConsumeSaveConflict();
+				SendError(Id, bHasId, -32010, Conflict.IsEmpty() ? FString::Printf(TEXT("Could not save %s, see the log"), *CurrentPkgName) : Conflict);
+				return;
 			}
 
 			TSharedRef<FJsonObject> Res = MakeShared<FJsonObject>();

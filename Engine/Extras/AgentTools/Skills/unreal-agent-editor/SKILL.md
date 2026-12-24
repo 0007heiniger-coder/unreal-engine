@@ -140,7 +140,7 @@ Executes each JSON-RPC line sequentially (ignoring blank lines and `#` / `//` co
 | `status` | `{}` | Project, map, mode (`edit`/`pie`/`sie`), viewport size, plugin count, tick cap, memory, MCP port, `low_mem`, `low_quality`, `compiling` |
 | `list_plugins` | `{}` | Sorted list of currently enabled plugins + all valid `-AgentEditorPreset=` names |
 | `load_map` | `{"path": "/Game/Maps/Main"}` | Load a level in Edit Mode (must not be in PIE) |
-| `save_map` | `{"path": "/Game/Maps/OptionalNewPath"}` | Save current level (`path` required for untitled maps; never opens blocking Save As modal) |
+| `save_map` | `{"path": "/Game/Maps/OptionalNewPath"}` | Save current level (`path` required for untitled maps; never opens blocking Save As modal). Error `-32010` names the reason when saving failed. If another process changed the map since this editor loaded it, nothing was written: reload it and redo the change, or set `AgentEditor.SaveGuard 0` to overwrite it |
 | `get_camera` | `{}` | Get `[x,y,z]`, `[pitch,yaw,roll]`, `fov` |
 | `set_camera` | `{"location":[x,y,z], "rotation":[p,y,r], "fov":65}` | Move viewport camera (syncs `ViewFOV` + `FOVAngle`) and queue settle frames |
 | `set_view_mode` | `{"mode":"lit"|"unlit"|"wireframe"|"detail_lighting"|"lighting_only"|"shader_complexity"|"visualize_buffer", "buffer":"BaseColor"|"Roughness"|"Metallic"|"WorldNormal"|"SceneDepth"|..., "game_view":bool, "grid":bool}` | Configure viewport rendering mode, G-buffer visualization, & overlays |

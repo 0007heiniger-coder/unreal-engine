@@ -2,6 +2,7 @@
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
 #include "AgentEditor/AgentEditorHost.h"
+#include "AgentEditor/AgentEditorSaveGuard.h"
 #include "AgentEditor/AgentEditorCli.h"
 
 #include "AssetCompilingManager.h"
@@ -848,6 +849,7 @@ namespace UE::AgentEditor
 		}
 
 		ApplyGPUBudgets();
+		StartSaveGuard();
 
 		// SLevelEditor normally creates and binds the editor's UTypedElementSelectionSet.
 		// Since -AgentEditor bypasses SLevelEditor, bind our own lightweight selection set so
