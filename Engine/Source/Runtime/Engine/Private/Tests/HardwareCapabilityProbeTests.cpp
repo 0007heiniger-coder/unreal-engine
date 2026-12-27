@@ -6,6 +6,7 @@
 #include "Misc/AutomationTest.h"
 #include "Misc/FileHelper.h"
 #include "Misc/Paths.h"
+#include "Misc/ScopedTemporaryDirectory.h"
 #include "RHIHardwareProbeCache.h"
 
 #if WITH_DEV_AUTOMATION_TESTS
@@ -17,9 +18,17 @@ IMPLEMENT_SIMPLE_AUTOMATION_TEST(
 
 bool FHardwareProbeCacheLifecycleTest::RunTest(const FString& Parameters)
 {
-	const FString TestDir = FPaths::Combine(FPaths::ProjectSavedDir(), TEXT("Config"), TEXT("HardwareProbeUnitTests"));
+	UE::FScopedTemporaryDirectory Scratch;
+	if (!TestTrue(TEXT("Create a private probe directory"), Scratch.IsValid()))
+	{
+		return false;
+	}
+	const FString& TestDir = Scratch.GetPath();
 	const FString IsolatedDefaultDir = FPaths::Combine(TestDir, TEXT("IsolatedDefaultConfig"));
-	IFileManager::Get().MakeDirectory(*IsolatedDefaultDir, true);
+	if (!TestTrue(TEXT("Create the isolated cache root"), IFileManager::Get().MakeDirectory(*IsolatedDefaultDir, true)))
+	{
+		return false;
+	}
 	FRHIHardwareProbeCache::FScopedTestIsolation TestIsolation(IsolatedDefaultDir);
 	const FString FileA = FPaths::Combine(TestDir, TEXT("DeviceA.ini"));
 	const FString FileB = FPaths::Combine(TestDir, TEXT("DeviceB.ini"));
@@ -80,6 +89,13 @@ bool FHardwareProbeCacheLifecycleTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("Warm HostImageCopyVerified preserved"), Loaded.bHostImageCopyVerified);
 
 	// 4. Simulated previous-launch crash (stale InProgress on disk from a different process) demotes permanently to FailedDriverCrash
+	auto ExpectStaleProbe = [this](const FString& Fingerprint, int32 Count)
+	{
+		AddExpectedMessagePlain(
+			FString::Printf(TEXT("HardwareProbeCache: Detected incomplete previous-launch probe for [%s]"), *Fingerprint),
+			ELogVerbosity::Warning, EAutomationExpectedMessageFlags::Contains, Count);
+	};
+	ExpectStaleProbe(FingerprintB, 2);
 	const FString StaleCrashIni = FString::Printf(
 		TEXT("SchemaVersion=%u\nStatus=InProgress\nFingerprint=%s\nNumCores=6\n"),
 		FRHIHardwareProbeResult::CurrentSchemaVersion,
@@ -134,6 +150,7 @@ bool FHardwareProbeCacheLifecycleTest::RunTest(const FString& Parameters)
 	TestFalse(TEXT("Default sentinel file was removed by default ResetCache()"), IFileManager::Get().FileExists(*DefaultIsoPath));
 	// Rewrite stale InProgress at default path: since ResetCache() cleared the default live sentinel key, LoadForFingerprint must demote it to FailedDriverCrash.
 	TestTrue(TEXT("Rewrite stale default InProgress after ResetCache()"), FFileHelper::SaveStringToFile(DefaultSentinelText, *DefaultIsoPath, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM));
+	ExpectStaleProbe(DefaultIsoFingerprint, 1);
 	TestTrue(TEXT("Cleared default sentinel key now demotes stale file to FailedDriverCrash"), FRHIHardwareProbeCache::LoadForFingerprint(DefaultIsoFingerprint, Loaded));
 	TestEqual(TEXT("Demoted default sentinel status is FailedDriverCrash"), Loaded.Status, ERHIHardwareProbeStatus::FailedDriverCrash);
 	FRHIHardwareProbeCache::ResetCache();
@@ -149,6 +166,9 @@ bool FHardwareProbeCacheLifecycleTest::RunTest(const FString& Parameters)
 	// Replace the exact sentinel file path with a directory so CommitResult fails atomically on the SAME path.
 	TestTrue(TEXT("Remove armed sentinel file to inject same-path directory collision"), IFileManager::Get().Delete(*FileFailCommit, false, true, true));
 	TestTrue(TEXT("Create blocking directory at exact sentinel path"), IFileManager::Get().MakeDirectory(*FileFailCommit, true));
+	AddExpectedMessagePlain(
+		FString::Printf(TEXT("HardwareProbeCache: Failed to persist completed probe result to [%s]"), *FileFailCommit),
+		ELogVerbosity::Warning);
 	TestFalse(TEXT("CommitResult fails cleanly on same-path directory collision"), FRHIHardwareProbeCache::CommitResult(PassedResult, FileFailCommit));
 	// Remove blocking directory and restore original InProgress file: if CommitResult erroneously removed the live sentinel key,
 	// LoadForFingerprint would demote this file to FailedDriverCrash (returning true) instead of treating it as live (returning false).
@@ -161,6 +181,7 @@ bool FHardwareProbeCacheLifecycleTest::RunTest(const FString& Parameters)
 	TestEqual(TEXT("Committed result status is Passed"), Loaded.Status, ERHIHardwareProbeStatus::Passed);
 	// Restore stale InProgress after key eviction -> must now be detected as FailedDriverCrash (confirming eviction happened on success).
 	TestTrue(TEXT("Write stale InProgress after live sentinel eviction"), FFileHelper::SaveStringToFile(SavedSentinelText, *FileFailCommit, FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM));
+	ExpectStaleProbe(FingerprintA, 1);
 	TestTrue(TEXT("Stale InProgress after eviction demotes to FailedDriverCrash"), FRHIHardwareProbeCache::LoadForFingerprint(FingerprintA, Loaded, FileFailCommit));
 	TestEqual(TEXT("Demoted status is FailedDriverCrash"), Loaded.Status, ERHIHardwareProbeStatus::FailedDriverCrash);
 	FRHIHardwareProbeCache::ResetCache(FileFailCommit);
@@ -168,7 +189,6 @@ bool FHardwareProbeCacheLifecycleTest::RunTest(const FString& Parameters)
 	// Cleanup test files
 	FRHIHardwareProbeCache::ResetCache(FileA);
 	FRHIHardwareProbeCache::ResetCache(FileB);
-	IFileManager::Get().DeleteDirectory(*TestDir, false, true);
 	return true;
 }
 
