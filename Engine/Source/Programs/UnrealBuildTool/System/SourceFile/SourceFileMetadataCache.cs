@@ -636,8 +636,9 @@ namespace UnrealBuildTool
 						Writer.WriteString(Pair.Value.IncludeText);
 						Writer.WriteList(Pair.Value.InlinedFileNames, Item => Writer.WriteString(Item));
 					}
+					Writer.Flush();
+					Stream.Complete();
 				}
-				Stream.Complete();
 			}
 			bModified = false;
 		}
