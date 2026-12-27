@@ -3,8 +3,10 @@
 
 using System;
 using System.Linq;
+using System.Text;
 using EpicGames.Core;
 using Microsoft.VisualStudio.TestTools.UnitTesting;
+using UnrealBuildTool.XcodeProjectXcconfig;
 
 namespace UnrealBuildTool.Tests;
 
@@ -47,5 +49,17 @@ public class AppleToolChainTests
 		Assert.AreEqual("26.4.1", ApplePlatformSDK.NormalizeXcodeVersion("26.4.1"));
 		Assert.IsNull(ApplePlatformSDK.NormalizeXcodeVersion(null));
 		Assert.AreEqual("unknown", ApplePlatformSDK.NormalizeXcodeVersion("unknown"));
+	}
+
+	[TestMethod]
+	[DataRow(TargetType.Game)]
+	[DataRow(TargetType.Client)]
+	[DataRow(TargetType.Server)]
+	public void TestMacContentCopyInvalidatesCodeSignature(TargetType type)
+	{
+		StringBuilder project = new();
+		XcodeShellScriptBuildPhase.CopyStagedData(Array.Empty<string>(), UnrealTargetPlatform.Mac, type).Write(project);
+		StringAssert.Contains(project.ToString(), "alwaysOutOfDate = 1;");
+		StringAssert.Contains(project.ToString(), "$(CONFIGURATION_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/UE");
 	}
 }

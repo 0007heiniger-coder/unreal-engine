@@ -1059,6 +1059,18 @@ namespace UnrealBuildTool.XcodeProjectXcconfig
 
 	class XcodeShellScriptBuildPhase : XcodeBuildPhase
 	{
+		public static XcodeShellScriptBuildPhase CopyStagedData(IEnumerable<string> Script, UnrealTargetPlatform Platform, TargetType Type)
+		{
+			bool bStageMacGame = Platform == UnrealTargetPlatform.Mac && Type is TargetType.Game or TargetType.Client or TargetType.Server;
+			string Output = bStageMacGame ? "$(CONFIGURATION_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/UE" : "/dev/null";
+			XcodeShellScriptBuildPhase Phase = new("Copy Executable and Staged Data into .app", Script, Array.Empty<string>(), new[] { Output });
+			if (bStageMacGame)
+			{
+				Phase.MiscItems.Add("alwaysOutOfDate = 1;");
+			}
+			return Phase;
+		}
+
 		public XcodeShellScriptBuildPhase(string Name, IEnumerable<string> ScriptLines, IEnumerable<string> Inputs, IEnumerable<string> Outputs, bool bInstallOnly = false)
 			: base(Name, "PBXShellScriptBuildPhase")
 		{
@@ -1689,9 +1701,7 @@ namespace UnrealBuildTool.XcodeProjectXcconfig
 				});
 			}
 
-			// run this script every time, but xcode will show a warning if there isn't _some_ output
-			string ScriptOutput = $"/dev/null";
-			XcodeShellScriptBuildPhase CopyScriptPhase = new("Copy Executable and Staged Data into .app", CopyScript, Array.Empty<string>(), new string[] { ScriptOutput });
+			XcodeShellScriptBuildPhase CopyScriptPhase = XcodeShellScriptBuildPhase.CopyStagedData(CopyScript, Platform, TargetType);
 			BuildPhases.Add(CopyScriptPhase);
 			References.Add(CopyScriptPhase);
 
