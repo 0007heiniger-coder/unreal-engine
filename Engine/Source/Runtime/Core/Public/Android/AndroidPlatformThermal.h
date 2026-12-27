@@ -26,6 +26,12 @@ struct FAndroidPlatformThermal
 	// Values of 1.0 or above indicate the current workload can not be sustained and severe thermal throttling will occur.
 	static CORE_API float GetThermalStress(EForecastPeriod ForecastPeriod);
 
+	// Same as GetThermalStress(), and writes a non-zero wrapping 32-bit generation identifier (skipping 0,
+	// monotonic over cache lifetimes) to OutGeneration whenever a valid non-expired headroom value is returned
+	// (0 if unavailable or expired). Consumers can compare generations across ticks to distinguish genuinely
+	// fresh OS headroom polls from rate-limited cached re-reads.
+	static CORE_API float GetThermalStressWithGeneration(EForecastPeriod ForecastPeriod, uint64& OutGeneration);
+
 	// Returns OEM-calibrated headroom thresholds on Android 15+ (API 35), or conservative defaults on older versions.
 	static CORE_API FThermalHeadroomThresholds GetThermalHeadroomThresholds();
 

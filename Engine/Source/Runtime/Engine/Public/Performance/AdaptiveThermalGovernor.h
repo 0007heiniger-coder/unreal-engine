@@ -43,6 +43,15 @@ struct ENGINE_API FThermalGovernorSample
 	/** Optional measured GPU frame duration and target budget in milliseconds for sustained-drift fallback. */
 	float GpuFrameTimeMs = 0.0f;
 	float TargetFrameBudgetMs = 0.0f;
+
+	/**
+	 * Optional non-zero wrapping identifier of the underlying OS headroom reading (monotonic over cache/worker lifetimes).
+	 * Appended at the end of the struct to preserve positional aggregate initialization for existing callers.
+	 * When non-zero, headroom-driven escalations require at least one fresh sample (a different HeadroomSampleId)
+	 * before committing, preventing a single rate-limited cached OEM spike from double-firing across consecutive ticks.
+	 * Leave at 0 when the source does not track sample generations (e.g. discrete-only platforms or synthetic unit tests).
+	 */
+	uint64 HeadroomSampleId = 0;
 };
 
 /** Tunable policy parameters for FAdaptiveThermalGovernorStateMachine. */
@@ -93,9 +102,24 @@ public:
 	{
 		CurrentLevel = TargetLevel;
 		LastRawLevel = TargetLevel;
-		PendingEscalationLevel = TargetLevel;
-		EscalationStartTime = -1.0;
-		CooldownStartTime = -1.0;
+		PendingHeadroomLevel = TargetLevel;
+		for (int32 Idx = 0; Idx < 4; ++Idx)
+		{
+			DiscreteEscalationStartTimes[Idx] = 0.0;
+			bDiscreteEscalationActive[Idx] = false;
+			HeadroomEscalationStartTimes[Idx] = 0.0;
+			bHeadroomEscalationActive[Idx] = false;
+			HeadroomEscalationStartSampleIds[Idx] = 0;
+			HeadroomEscalationStartUpdateSeqs[Idx] = 0;
+			bHeadroomEscalationConfirmed[Idx] = false;
+		}
+		CooldownStartTime = 0.0;
+		bCooldownActive = false;
+		GpuDriftStartTime = 0.0;
+		bGpuDriftActive = false;
+		LastUpdateTimeSeconds = 0.0;
+		bHasLastUpdateTime = false;
+		UpdateSequence = 0;
 	}
 
 	/** Computes the instantaneous raw thermal level implied by Sample (without hysteresis). */
@@ -107,11 +131,25 @@ private:
 
 	EThermalGovernorLevel CurrentLevel = EThermalGovernorLevel::Nominal;
 	EThermalGovernorLevel LastRawLevel = EThermalGovernorLevel::Nominal;
-	EThermalGovernorLevel PendingEscalationLevel = EThermalGovernorLevel::Nominal;
+	EThermalGovernorLevel PendingHeadroomLevel = EThermalGovernorLevel::Nominal;
 
-	double EscalationStartTime = -1.0;
-	double CooldownStartTime = -1.0;
-	double GpuDriftStartTime = -1.0;
+	double DiscreteEscalationStartTimes[4] = { 0.0, 0.0, 0.0, 0.0 };
+	bool bDiscreteEscalationActive[4] = { false, false, false, false };
+
+	double HeadroomEscalationStartTimes[4] = { 0.0, 0.0, 0.0, 0.0 };
+	bool bHeadroomEscalationActive[4] = { false, false, false, false };
+	uint64 HeadroomEscalationStartSampleIds[4] = { 0, 0, 0, 0 };
+	uint64 HeadroomEscalationStartUpdateSeqs[4] = { 0, 0, 0, 0 };
+	bool bHeadroomEscalationConfirmed[4] = { false, false, false, false };
+
+	double CooldownStartTime = 0.0;
+	bool bCooldownActive = false;
+	double GpuDriftStartTime = 0.0;
+	bool bGpuDriftActive = false;
+
+	double LastUpdateTimeSeconds = 0.0;
+	bool bHasLastUpdateTime = false;
+	uint64 UpdateSequence = 0;
 };
 
 DECLARE_MULTICAST_DELEGATE_TwoParams(FOnThermalGovernorLevelChanged, EThermalGovernorLevel /*OldLevel*/, EThermalGovernorLevel /*NewLevel*/);

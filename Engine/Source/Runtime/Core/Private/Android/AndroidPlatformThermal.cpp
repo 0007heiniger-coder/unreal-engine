@@ -21,6 +21,7 @@
 #include <android/thermal.h>
 #include <atomic>
 #include <cmath>
+#include <cstring>
 #include <dlfcn.h>
 
 namespace UE::Android
@@ -61,9 +62,47 @@ namespace UE::Android
 		{
 			// Android returns NaN when getThermalHeadroom() is polled faster than ~1s (Pixel updates ~7s, Galaxy ~10s).
 			static constexpr double MinPollIntervalSeconds = 1.5;
+			static constexpr double StaleExpirySeconds = 15.0;
 			static constexpr int NumPeriods = FAndroidPlatformThermal::EForecastPeriod::NUM_FORECASTPERIODS;
 			static constexpr int PeriodEnumToSeconds[NumPeriods] = { 0, 1, 5, 10 };
 			static_assert(NumPeriods == 4, "Update PeriodEnumToSeconds if EForecastPeriod changes.");
+
+			static uint64 PackHeadroomSample(float Headroom, uint32 Generation)
+			{
+				static_assert(sizeof(float) == sizeof(uint32), "Expected 32-bit IEEE 754 float.");
+				uint32 FloatBits = 0;
+				std::memcpy(&FloatBits, &Headroom, sizeof(uint32));
+				return (static_cast<uint64>(Generation) << 32) | static_cast<uint64>(FloatBits);
+			}
+
+			static float UnpackHeadroomSample(uint64 Packed, uint64& OutGeneration)
+			{
+				static_assert(sizeof(float) == sizeof(uint32), "Expected 32-bit IEEE 754 float.");
+				const uint32 Gen32 = static_cast<uint32>(Packed >> 32);
+				const uint32 FloatBits = static_cast<uint32>(Packed & 0xFFFFFFFFull);
+				float Headroom = -1.0f;
+				std::memcpy(&Headroom, &FloatBits, sizeof(float));
+				OutGeneration = static_cast<uint64>(Gen32);
+				return Headroom;
+			}
+
+			float ReadFreshSample(int Idx, double CurrentTime, uint64& OutGeneration) const
+			{
+				OutGeneration = 0;
+				const double ValidTime = HeadroomSampleTimes[Idx].load(std::memory_order_acquire);
+				if (ValidTime < 0.0 || (CurrentTime - ValidTime) >= StaleExpirySeconds)
+				{
+					return -1.0f;
+				}
+				const uint64 Packed = HeadroomSamples[Idx].load(std::memory_order_acquire);
+				const float Value = UnpackHeadroomSample(Packed, OutGeneration);
+				if (!std::isfinite(Value) || Value < 0.0f)
+				{
+					OutGeneration = 0;
+					return -1.0f;
+				}
+				return Value;
+			}
 
 			static void OnNativeThermalStatusCallback(void* UserData, AThermalStatus Status)
 			{
@@ -75,11 +114,12 @@ namespace UE::Android
 
 			FAndroidThermalManagerImpl()
 			{
+				const uint64 InvalidPacked = PackHeadroomSample(-1.0f, 0u);
 				for (int i = 0; i < NumPeriods; ++i)
 				{
-					HeadroomForecasts[i].store(-1.0f, std::memory_order_relaxed);
-					LastPollTimes[i] = 0.0;
-					LastValidTimes[i] = 0.0;
+					HeadroomSamples[i].store(InvalidPacked, std::memory_order_relaxed);
+					HeadroomSampleTimes[i].store(-1.0, std::memory_order_relaxed);
+					LastPollTimes[i] = -1.0;
 				}
 				InitNative();
 			}
@@ -158,7 +198,7 @@ namespace UE::Android
 						for (size_t i = 0; i < Count; ++i)
 						{
 							const float Val = ThresholdArray[i].Headroom;
-							if (std::isnan(Val) || Val <= 0.0f)
+							if (!std::isfinite(Val) || Val <= 0.0f)
 							{
 								continue;
 							}
@@ -246,36 +286,49 @@ namespace UE::Android
 				return Instance;
 			}
 
-			float GetHeadroom(FAndroidPlatformThermal::EForecastPeriod ForecastPeriod)
+			float GetHeadroom(FAndroidPlatformThermal::EForecastPeriod ForecastPeriod, uint64& OutGeneration)
 			{
 				const int Idx = static_cast<int>(ForecastPeriod);
 				const double CurrentTime = FPlatformTime::Seconds();
-				constexpr double StaleExpirySeconds = 15.0;
 
 				if (ThermalCS.TryLock())
 				{
 					// Per-period rate limit prevents FIVE_SEC stats polls from starving TEN_SEC governor polls
-					if (LastPollTimes[Idx] == 0.0 || (CurrentTime - LastPollTimes[Idx]) >= MinPollIntervalSeconds)
+					if (LastPollTimes[Idx] < 0.0 || (CurrentTime - LastPollTimes[Idx]) >= MinPollIntervalSeconds)
 					{
 						const float Reading = QueryHeadroomLocked(PeriodEnumToSeconds[Idx]);
-						if (!std::isnan(Reading) && Reading >= 0.0f)
+						const double SampleTime = FPlatformTime::Seconds();
+						if (std::isfinite(Reading) && Reading >= 0.0f)
 						{
-							HeadroomForecasts[Idx].store(Reading, std::memory_order_relaxed);
-							LastValidTimes[Idx] = CurrentTime;
+							++NextSampleGeneration;
+							if (NextSampleGeneration == 0u)
+							{
+								NextSampleGeneration = 1u;
+							}
+							// Publish packed (Reading, Generation) before timestamp so acquire-readers seeing SampleTime
+							// are guaranteed to observe the matching or newer packed sample.
+							HeadroomSamples[Idx].store(PackHeadroomSample(Reading, NextSampleGeneration), std::memory_order_release);
+							HeadroomSampleTimes[Idx].store(SampleTime, std::memory_order_release);
 						}
-						else if (LastValidTimes[Idx] > 0.0 && (CurrentTime - LastValidTimes[Idx]) >= StaleExpirySeconds)
+						else
 						{
-							HeadroomForecasts[Idx].store(-1.0f, std::memory_order_relaxed);
+							const double PrevValidTime = HeadroomSampleTimes[Idx].load(std::memory_order_relaxed);
+							if (PrevValidTime >= 0.0 && (SampleTime - PrevValidTime) >= StaleExpirySeconds)
+							{
+								HeadroomSamples[Idx].store(PackHeadroomSample(-1.0f, 0u), std::memory_order_release);
+								HeadroomSampleTimes[Idx].store(-1.0, std::memory_order_release);
+							}
 						}
-						LastPollTimes[Idx] = CurrentTime;
+						LastPollTimes[Idx] = SampleTime;
 					}
-					const float Cached = HeadroomForecasts[Idx].load(std::memory_order_relaxed);
+					const float Cached = ReadFreshSample(Idx, FPlatformTime::Seconds(), OutGeneration);
 					ThermalCS.Unlock();
 					return Cached;
 				}
 
-				// Truly lock-free contended fallback: never stalls GameThread on Binder IPC
-				return HeadroomForecasts[Idx].load(std::memory_order_relaxed);
+				// Truly lock-free contended fallback: enforces StaleExpirySeconds and reads an atomically consistent
+				// (Headroom, Generation) pair without stalling GameThread on Binder IPC.
+				return ReadFreshSample(Idx, CurrentTime, OutGeneration);
 			}
 
 			FAndroidPlatformThermal::FThermalHeadroomThresholds GetThresholds() const
@@ -305,9 +358,10 @@ namespace UE::Android
 		private:
 			FCriticalSection ThermalCS;
 			double LastPollTimes[NumPeriods];
-			double LastValidTimes[NumPeriods];
 			double LastStatusPollTime = 0.0;
-			std::atomic<float> HeadroomForecasts[NumPeriods];
+			uint32 NextSampleGeneration = 0u;
+			std::atomic<uint64> HeadroomSamples[NumPeriods];
+			std::atomic<double> HeadroomSampleTimes[NumPeriods];
 			FAndroidPlatformThermal::FThermalHeadroomThresholds Thresholds;
 
 			AThermalManager* NativeManager = nullptr;
@@ -332,10 +386,17 @@ namespace UE::Android
 
 float FAndroidPlatformThermal::GetThermalStress(FAndroidPlatformThermal::EForecastPeriod ForecastPeriod)
 {
+	uint64 UnusedGeneration = 0;
+	return GetThermalStressWithGeneration(ForecastPeriod, UnusedGeneration);
+}
+
+float FAndroidPlatformThermal::GetThermalStressWithGeneration(FAndroidPlatformThermal::EForecastPeriod ForecastPeriod, uint64& OutGeneration)
+{
+	OutGeneration = 0;
 	const int Idx = static_cast<int>(ForecastPeriod);
 	if (ensure(Idx >= 0 && Idx < static_cast<int>(EForecastPeriod::NUM_FORECASTPERIODS)))
 	{
-		return UE::Android::FAndroidThermalManagerImpl::Get().GetHeadroom(ForecastPeriod);
+		return UE::Android::FAndroidThermalManagerImpl::Get().GetHeadroom(ForecastPeriod, OutGeneration);
 	}
 	return -1.0f;
 }

@@ -169,11 +169,12 @@ namespace
 			const FAdaptiveThermalGovernor& Gov = FAdaptiveThermalGovernor::Get();
 			const FThermalGovernorSample& S = Gov.GetLastSample();
 			UE_LOG(LogThermalGovernor, Display,
-				TEXT("ThermalGovernor: Active=%d Level=%s DeviceState=%d Headroom=%.3f (Thresholds L=%.2f M=%.2f S=%.2f) BatteryMode=%d GpuMs=%.2f/%.2f"),
+				TEXT("ThermalGovernor: Active=%d Level=%s DeviceState=%d Headroom=%.3f (SampleId=%llu Thresholds L=%.2f M=%.2f S=%.2f) BatteryMode=%d GpuMs=%.2f/%.2f"),
 				Gov.IsActive() ? 1 : 0,
 				FAdaptiveThermalGovernor::LexToString(Gov.GetCurrentLevel()),
 				static_cast<int32>(S.DeviceThermalState),
 				S.HeadroomForecast,
+				static_cast<unsigned long long>(S.HeadroomSampleId),
 				S.ThresholdLight,
 				S.ThresholdModerate,
 				S.ThresholdSevere,
@@ -201,6 +202,16 @@ namespace
 		}
 	}
 
+	static double SanitizeNonNegativeDouble(double Value, double Fallback)
+	{
+		return FMath::IsFinite(Value) ? FMath::Max(0.0, Value) : Fallback;
+	}
+
+	static float SanitizeNonNegativeFloat(float Value, float Fallback)
+	{
+		return FMath::IsFinite(Value) ? FMath::Max(0.0f, Value) : Fallback;
+	}
+
 	static void ComputeEffectiveThresholds(
 		const FThermalGovernorSample& Sample,
 		const FThermalGovernorConfig& Config,
@@ -208,10 +219,42 @@ namespace
 		float& OutModerate,
 		float& OutSevere)
 	{
-		const float Bias = Sample.bBatteryMode ? FMath::Max(0.0f, Config.BatteryModeHeadroomBias) : 0.0f;
-		OutSevere = FMath::Clamp(Sample.ThresholdSevere - Bias, 0.50f, 1.0f);
-		OutModerate = FMath::Clamp(Sample.ThresholdModerate - Bias, 0.40f, OutSevere);
-		OutLight = FMath::Clamp(Sample.ThresholdLight - Bias, 0.30f, OutModerate);
+		const float Bias = Sample.bBatteryMode ? SanitizeNonNegativeFloat(Config.BatteryModeHeadroomBias, 0.08f) : 0.0f;
+		const float RawSevere = FMath::IsFinite(Sample.ThresholdSevere) ? Sample.ThresholdSevere : 0.95f;
+		const float RawModerate = FMath::IsFinite(Sample.ThresholdModerate) ? Sample.ThresholdModerate : 0.85f;
+		const float RawLight = FMath::IsFinite(Sample.ThresholdLight) ? Sample.ThresholdLight : 0.75f;
+		OutSevere = FMath::Clamp(RawSevere - Bias, 0.50f, 1.0f);
+		OutModerate = FMath::Clamp(RawModerate - Bias, 0.40f, OutSevere);
+		OutLight = FMath::Clamp(RawLight - Bias, 0.30f, OutModerate);
+	}
+
+	static EThermalGovernorLevel EvaluateHeadroomLevel(
+		const FThermalGovernorSample& Sample,
+		const FThermalGovernorConfig& Config)
+	{
+		if (!FMath::IsFinite(Sample.HeadroomForecast) || Sample.HeadroomForecast < 0.0f)
+		{
+			return EThermalGovernorLevel::Nominal;
+		}
+
+		float LightT = 0.75f;
+		float ModT = 0.85f;
+		float SevT = 0.95f;
+		ComputeEffectiveThresholds(Sample, Config, LightT, ModT, SevT);
+
+		if (Sample.HeadroomForecast >= SevT)
+		{
+			return EThermalGovernorLevel::Emergency;
+		}
+		if (Sample.HeadroomForecast >= ModT)
+		{
+			return EThermalGovernorLevel::PreCliff;
+		}
+		if (Sample.HeadroomForecast >= LightT)
+		{
+			return EThermalGovernorLevel::EarlyHeadroom;
+		}
+		return EThermalGovernorLevel::Nominal;
 	}
 } // namespace
 
@@ -223,10 +266,24 @@ void FAdaptiveThermalGovernorStateMachine::Reset()
 {
 	CurrentLevel = EThermalGovernorLevel::Nominal;
 	LastRawLevel = EThermalGovernorLevel::Nominal;
-	PendingEscalationLevel = EThermalGovernorLevel::Nominal;
-	EscalationStartTime = -1.0;
-	CooldownStartTime = -1.0;
-	GpuDriftStartTime = -1.0;
+	PendingHeadroomLevel = EThermalGovernorLevel::Nominal;
+	for (int32 Idx = 0; Idx < 4; ++Idx)
+	{
+		DiscreteEscalationStartTimes[Idx] = 0.0;
+		bDiscreteEscalationActive[Idx] = false;
+		HeadroomEscalationStartTimes[Idx] = 0.0;
+		bHeadroomEscalationActive[Idx] = false;
+		HeadroomEscalationStartSampleIds[Idx] = 0;
+		HeadroomEscalationStartUpdateSeqs[Idx] = 0;
+		bHeadroomEscalationConfirmed[Idx] = false;
+	}
+	CooldownStartTime = 0.0;
+	bCooldownActive = false;
+	GpuDriftStartTime = 0.0;
+	bGpuDriftActive = false;
+	LastUpdateTimeSeconds = 0.0;
+	bHasLastUpdateTime = false;
+	UpdateSequence = 0;
 }
 
 EThermalGovernorLevel FAdaptiveThermalGovernorStateMachine::EvaluateRawLevel(
@@ -234,34 +291,11 @@ EThermalGovernorLevel FAdaptiveThermalGovernorStateMachine::EvaluateRawLevel(
 	const FThermalGovernorConfig& Config)
 {
 	EThermalGovernorLevel Result = LevelFromDeviceState(Sample.DeviceThermalState);
-
-	if (Sample.HeadroomForecast >= 0.0f)
+	const EThermalGovernorLevel HeadroomLevel = EvaluateHeadroomLevel(Sample, Config);
+	if (static_cast<uint8>(HeadroomLevel) > static_cast<uint8>(Result))
 	{
-		float LightT = 0.75f;
-		float ModT = 0.85f;
-		float SevT = 0.95f;
-		ComputeEffectiveThresholds(Sample, Config, LightT, ModT, SevT);
-
-		EThermalGovernorLevel HeadroomLevel = EThermalGovernorLevel::Nominal;
-		if (Sample.HeadroomForecast >= SevT)
-		{
-			HeadroomLevel = EThermalGovernorLevel::Emergency;
-		}
-		else if (Sample.HeadroomForecast >= ModT)
-		{
-			HeadroomLevel = EThermalGovernorLevel::PreCliff;
-		}
-		else if (Sample.HeadroomForecast >= LightT)
-		{
-			HeadroomLevel = EThermalGovernorLevel::EarlyHeadroom;
-		}
-
-		if (static_cast<uint8>(HeadroomLevel) > static_cast<uint8>(Result))
-		{
-			Result = HeadroomLevel;
-		}
+		Result = HeadroomLevel;
 	}
-
 	return Result;
 }
 
@@ -290,14 +324,14 @@ bool FAdaptiveThermalGovernorStateMachine::IsBelowCooldownBoundary(
 	}
 
 	// If continuous headroom is available, require headroom below (LevelThreshold - HysteresisDeadband)
-	if (Sample.HeadroomForecast >= 0.0f)
+	if (FMath::IsFinite(Sample.HeadroomForecast) && Sample.HeadroomForecast >= 0.0f)
 	{
 		float LightT = 0.75f;
 		float ModT = 0.85f;
 		float SevT = 0.95f;
 		ComputeEffectiveThresholds(Sample, Config, LightT, ModT, SevT);
 
-		const float Deadband = FMath::Max(0.0f, Config.HysteresisDeadband);
+		const float Deadband = SanitizeNonNegativeFloat(Config.HysteresisDeadband, 0.06f);
 		float Threshold = LightT;
 		if (Level == EThermalGovernorLevel::Emergency)
 		{
@@ -322,90 +356,253 @@ EThermalGovernorLevel FAdaptiveThermalGovernorStateMachine::Update(
 	double NowSeconds,
 	const FThermalGovernorConfig& Config)
 {
-	EThermalGovernorLevel RawLevel = EvaluateRawLevel(Sample, Config);
+	if (!FMath::IsFinite(NowSeconds))
+	{
+		return CurrentLevel;
+	}
+
+	// If the caller's clock moves backward relative to the previous accepted update (including partial
+	// rollbacks within an active dwell), discard all pending dwell and confirmation evidence while
+	// preserving CurrentLevel so pre-rollback telemetry cannot confirm post-rollback transitions.
+	if (bHasLastUpdateTime && NowSeconds < LastUpdateTimeSeconds)
+	{
+		for (int32 Idx = 0; Idx < 4; ++Idx)
+		{
+			DiscreteEscalationStartTimes[Idx] = 0.0;
+			bDiscreteEscalationActive[Idx] = false;
+			HeadroomEscalationStartTimes[Idx] = 0.0;
+			bHeadroomEscalationActive[Idx] = false;
+			HeadroomEscalationStartSampleIds[Idx] = 0;
+			HeadroomEscalationStartUpdateSeqs[Idx] = 0;
+			bHeadroomEscalationConfirmed[Idx] = false;
+		}
+		PendingHeadroomLevel = CurrentLevel;
+		CooldownStartTime = 0.0;
+		bCooldownActive = false;
+		GpuDriftStartTime = 0.0;
+		bGpuDriftActive = false;
+	}
+	LastUpdateTimeSeconds = NowSeconds;
+	bHasLastUpdateTime = true;
+	++UpdateSequence;
+
+	const EThermalGovernorLevel DiscreteStateLevel = LevelFromDeviceState(Sample.DeviceThermalState);
+	const bool bHasValidHeadroom = FMath::IsFinite(Sample.HeadroomForecast) && Sample.HeadroomForecast >= 0.0f;
+	const EThermalGovernorLevel HeadroomLevel = EvaluateHeadroomLevel(Sample, Config);
+	EThermalGovernorLevel NonHeadroomLevel = DiscreteStateLevel;
 
 	// Optional sustained GPU-over-budget fallback for platforms without OS thermal telemetry
 	if (Config.bEnableGpuDriftFallback
-		&& Sample.HeadroomForecast < 0.0f
+		&& !bHasValidHeadroom
 		&& Sample.DeviceThermalState == EDeviceThermalState::Unsupported
-		&& Sample.TargetFrameBudgetMs > 0.0f
-		&& Sample.GpuFrameTimeMs > 0.0f)
+		&& FMath::IsFinite(Sample.TargetFrameBudgetMs) && Sample.TargetFrameBudgetMs > 0.0f
+		&& FMath::IsFinite(Sample.GpuFrameTimeMs) && Sample.GpuFrameTimeMs > 0.0f)
 	{
+		const float DriftRatioThreshold = FMath::IsFinite(Config.GpuDriftRatioThreshold)
+			? FMath::Max(1.0f, Config.GpuDriftRatioThreshold)
+			: 1.15f;
+		const float BatteryBias = SanitizeNonNegativeFloat(Config.BatteryModeHeadroomBias, 0.08f);
+		const double DriftHoldSeconds = SanitizeNonNegativeDouble(Config.GpuDriftHoldSeconds, 12.0);
 		const float EffectiveDriftRatio = Sample.bBatteryMode
-			? FMath::Max(1.02f, Config.GpuDriftRatioThreshold - Config.BatteryModeHeadroomBias)
-			: Config.GpuDriftRatioThreshold;
+			? FMath::Max(1.02f, DriftRatioThreshold - BatteryBias)
+			: DriftRatioThreshold;
 		const float Ratio = Sample.GpuFrameTimeMs / Sample.TargetFrameBudgetMs;
 		if (Ratio >= EffectiveDriftRatio)
 		{
-			if (GpuDriftStartTime < 0.0)
+			if (!bGpuDriftActive)
 			{
 				GpuDriftStartTime = NowSeconds;
+				bGpuDriftActive = true;
 			}
-			else if ((NowSeconds - GpuDriftStartTime) >= Config.GpuDriftHoldSeconds)
+			else if ((NowSeconds - GpuDriftStartTime) >= DriftHoldSeconds)
 			{
-				RawLevel = EThermalGovernorLevel::EarlyHeadroom;
+				NonHeadroomLevel = EThermalGovernorLevel::EarlyHeadroom;
 			}
 		}
 		else
 		{
-			GpuDriftStartTime = -1.0;
+			bGpuDriftActive = false;
+			GpuDriftStartTime = 0.0;
 		}
 	}
 	else
 	{
-		GpuDriftStartTime = -1.0;
+		bGpuDriftActive = false;
+		GpuDriftStartTime = 0.0;
 	}
 
+	const EThermalGovernorLevel RawLevel = (static_cast<uint8>(HeadroomLevel) > static_cast<uint8>(NonHeadroomLevel))
+		? HeadroomLevel
+		: NonHeadroomLevel;
 	LastRawLevel = RawLevel;
 
-	// 1. Escalation path (with attack timer; Emergency uses faster attack timer)
-	if (static_cast<uint8>(RawLevel) > static_cast<uint8>(CurrentLevel))
+	const uint8 CurrentIdx = static_cast<uint8>(CurrentLevel);
+	const uint8 RawIdx = static_cast<uint8>(RawLevel);
+	const uint8 NonHeadroomIdx = static_cast<uint8>(NonHeadroomLevel);
+	const uint8 HeadroomIdx = static_cast<uint8>(HeadroomLevel);
+
+	// 1. Escalation path (independent discrete/drift & headroom channels so neither inherits the other's dwell timer)
+	if (RawIdx > CurrentIdx)
 	{
-		CooldownStartTime = -1.0;
+		bCooldownActive = false;
+		CooldownStartTime = 0.0;
 
-		if (EscalationStartTime < 0.0 || RawLevel != PendingEscalationLevel)
+		const uint8 PendingHeadroomIdx = static_cast<uint8>(PendingHeadroomLevel);
+		const bool bHeadroomReceding = bHasValidHeadroom && (HeadroomIdx < PendingHeadroomIdx);
+		const bool bHasRecedingHeadroomBaseline = bHeadroomReceding && bHeadroomEscalationActive[PendingHeadroomIdx];
+		const uint64 RecedingHeadroomStartUpdateSeq = bHasRecedingHeadroomBaseline ? HeadroomEscalationStartUpdateSeqs[PendingHeadroomIdx] : 0;
+
+		for (uint8 Rung = 0; Rung < 4; ++Rung)
 		{
-			// Preserve earlier timer if escalating even further (e.g. PreCliff -> Emergency)
-			if (EscalationStartTime < 0.0 || static_cast<uint8>(RawLevel) < static_cast<uint8>(PendingEscalationLevel))
+			// Channel A: Discrete OS thermal status / sustained GPU drift fallback
+			if (Rung > CurrentIdx && Rung <= NonHeadroomIdx)
 			{
-				EscalationStartTime = NowSeconds;
+				if (!bDiscreteEscalationActive[Rung])
+				{
+					DiscreteEscalationStartTimes[Rung] = NowSeconds;
+					bDiscreteEscalationActive[Rung] = true;
+				}
 			}
-			PendingEscalationLevel = RawLevel;
+			else
+			{
+				bDiscreteEscalationActive[Rung] = false;
+				DiscreteEscalationStartTimes[Rung] = 0.0;
+			}
+
+			// Channel B: Predictive headroom forecast (with single-sample spike guard)
+			if (bHasValidHeadroom && Rung > CurrentIdx && Rung <= HeadroomIdx)
+			{
+				if (!bHeadroomEscalationActive[Rung])
+				{
+					bHeadroomEscalationActive[Rung] = true;
+					HeadroomEscalationStartTimes[Rung] = NowSeconds;
+					HeadroomEscalationStartSampleIds[Rung] = Sample.HeadroomSampleId;
+					HeadroomEscalationStartUpdateSeqs[Rung] = UpdateSequence;
+					bHeadroomEscalationConfirmed[Rung] = false;
+				}
+				else
+				{
+					// When headroom is receding (e.g. a cold-start spike settling back down), reset a lower rung
+					// ONLY if it is still unconfirmed AND actually started on the exact same update as the receding peak.
+					// Comparing StartUpdateSeqs prevents false resets when a cached reading is reclassified across ticks
+					// (e.g. battery-bias toggles with an unchanged generation ID) or when equal timestamps repeat.
+					const bool bInheritedFromRecedingSpike = bHeadroomReceding
+						&& !bHeadroomEscalationConfirmed[Rung]
+						&& bHasRecedingHeadroomBaseline
+						&& (HeadroomEscalationStartUpdateSeqs[Rung] == RecedingHeadroomStartUpdateSeq);
+
+					if (bInheritedFromRecedingSpike)
+					{
+						HeadroomEscalationStartTimes[Rung] = NowSeconds;
+						HeadroomEscalationStartSampleIds[Rung] = Sample.HeadroomSampleId;
+						HeadroomEscalationStartUpdateSeqs[Rung] = UpdateSequence;
+						bHeadroomEscalationConfirmed[Rung] = false;
+					}
+					else if (Sample.HeadroomSampleId != 0)
+					{
+						if (HeadroomEscalationStartSampleIds[Rung] == 0)
+						{
+							HeadroomEscalationStartSampleIds[Rung] = Sample.HeadroomSampleId;
+						}
+						else if (Sample.HeadroomSampleId != HeadroomEscalationStartSampleIds[Rung])
+						{
+							bHeadroomEscalationConfirmed[Rung] = true;
+						}
+					}
+				}
+			}
+			else
+			{
+				bHeadroomEscalationActive[Rung] = false;
+				HeadroomEscalationStartTimes[Rung] = 0.0;
+				HeadroomEscalationStartSampleIds[Rung] = 0;
+				HeadroomEscalationStartUpdateSeqs[Rung] = 0;
+				bHeadroomEscalationConfirmed[Rung] = false;
+			}
 		}
 
-		const double RequiredAttack = (RawLevel == EThermalGovernorLevel::Emergency)
-			? FMath::Max(0.0, Config.EmergencyAttackSeconds)
-			: FMath::Max(0.0, Config.AttackSeconds);
+		const double SafeAttack = SanitizeNonNegativeDouble(Config.AttackSeconds, 3.0);
+		const double SafeEmergencyAttack = SanitizeNonNegativeDouble(Config.EmergencyAttackSeconds, 1.0);
 
-		if ((NowSeconds - EscalationStartTime) >= RequiredAttack)
+		// Evaluate from highest demanded rung down to CurrentLevel + 1 so an unconfirmed headroom-only
+		// Emergency reading never starves a corroborated lower discrete OS or confirmed lower headroom rung.
+		for (uint8 Candidate = RawIdx; Candidate > CurrentIdx; --Candidate)
 		{
-			CurrentLevel = RawLevel;
-			EscalationStartTime = -1.0;
-			PendingEscalationLevel = CurrentLevel;
+			const bool bIsEmergency = (Candidate == static_cast<uint8>(EThermalGovernorLevel::Emergency));
+
+			const double DiscreteRequiredAttack = bIsEmergency ? SafeEmergencyAttack : SafeAttack;
+			const bool bDiscreteReady = bDiscreteEscalationActive[Candidate]
+				&& ((NowSeconds - DiscreteEscalationStartTimes[Candidate]) >= DiscreteRequiredAttack);
+
+			// Allow the fast Emergency attack timer (1s) on headroom only when already stepping up from PreCliff.
+			// A direct jump from Nominal/EarlyHeadroom to Emergency solely on predictive headroom uses the full
+			// AttackSeconds window (3s) plus >= 2 distinct headroom samples.
+			const double HeadroomRequiredAttack = bIsEmergency
+				? ((CurrentLevel == EThermalGovernorLevel::PreCliff)
+					? SafeEmergencyAttack
+					: FMath::Max(SafeAttack, SafeEmergencyAttack))
+				: SafeAttack;
+			const bool bHeadroomSampleConfirmed = (Sample.HeadroomSampleId == 0) || bHeadroomEscalationConfirmed[Candidate];
+			const bool bHeadroomReady = bHeadroomEscalationActive[Candidate]
+				&& bHeadroomSampleConfirmed
+				&& ((NowSeconds - HeadroomEscalationStartTimes[Candidate]) >= HeadroomRequiredAttack);
+
+			if (bDiscreteReady || bHeadroomReady)
+			{
+				CurrentLevel = static_cast<EThermalGovernorLevel>(Candidate);
+				for (uint8 ClearRung = 0; ClearRung <= Candidate; ++ClearRung)
+				{
+					bDiscreteEscalationActive[ClearRung] = false;
+					DiscreteEscalationStartTimes[ClearRung] = 0.0;
+					bHeadroomEscalationActive[ClearRung] = false;
+					HeadroomEscalationStartTimes[ClearRung] = 0.0;
+					HeadroomEscalationStartSampleIds[ClearRung] = 0;
+					HeadroomEscalationStartUpdateSeqs[ClearRung] = 0;
+					bHeadroomEscalationConfirmed[ClearRung] = false;
+				}
+				break;
+			}
 		}
+
+		PendingHeadroomLevel = (bHasValidHeadroom && HeadroomIdx > static_cast<uint8>(CurrentLevel))
+			? HeadroomLevel
+			: CurrentLevel;
 		return CurrentLevel;
 	}
 
 	// Not escalating
-	EscalationStartTime = -1.0;
-	PendingEscalationLevel = CurrentLevel;
+	for (uint8 Rung = 0; Rung < 4; ++Rung)
+	{
+		bDiscreteEscalationActive[Rung] = false;
+		DiscreteEscalationStartTimes[Rung] = 0.0;
+		bHeadroomEscalationActive[Rung] = false;
+		HeadroomEscalationStartTimes[Rung] = 0.0;
+		HeadroomEscalationStartSampleIds[Rung] = 0;
+		HeadroomEscalationStartUpdateSeqs[Rung] = 0;
+		bHeadroomEscalationConfirmed[Rung] = false;
+	}
+	PendingHeadroomLevel = CurrentLevel;
 
 	// 2. De-escalation path (one rung at a time, guarded by deadband + CooldownSeconds)
 	if (CurrentLevel != EThermalGovernorLevel::Nominal && IsBelowCooldownBoundary(CurrentLevel, RawLevel, Sample, Config))
 	{
-		if (CooldownStartTime < 0.0)
+		const double SafeCooldown = SanitizeNonNegativeDouble(Config.CooldownSeconds, 15.0);
+		if (!bCooldownActive)
 		{
 			CooldownStartTime = NowSeconds;
+			bCooldownActive = true;
 		}
-		else if ((NowSeconds - CooldownStartTime) >= FMath::Max(0.0, Config.CooldownSeconds))
+		else if ((NowSeconds - CooldownStartTime) >= SafeCooldown)
 		{
 			CurrentLevel = static_cast<EThermalGovernorLevel>(static_cast<uint8>(CurrentLevel) - 1u);
-			CooldownStartTime = -1.0;
+			bCooldownActive = false;
+			CooldownStartTime = 0.0;
 		}
 	}
 	else
 	{
-		CooldownStartTime = -1.0;
+		bCooldownActive = false;
+		CooldownStartTime = 0.0;
 	}
 
 	return CurrentLevel;
@@ -604,6 +801,25 @@ namespace LinuxThermalAsync
 		int32_t TripMilliC;
 	};
 
+	static uint64_t PackHeadroomSample(float Headroom, uint32_t Generation)
+	{
+		static_assert(sizeof(float) == sizeof(uint32_t), "Expected 32-bit IEEE 754 float.");
+		uint32_t FloatBits = 0;
+		::memcpy(&FloatBits, &Headroom, sizeof(uint32_t));
+		return (static_cast<uint64_t>(Generation) << 32) | static_cast<uint64_t>(FloatBits);
+	}
+
+	static float UnpackHeadroomSample(uint64_t Packed, uint64& OutGeneration)
+	{
+		static_assert(sizeof(float) == sizeof(uint32_t), "Expected 32-bit IEEE 754 float.");
+		const uint32_t Gen32 = static_cast<uint32_t>(Packed >> 32);
+		const uint32_t FloatBits = static_cast<uint32_t>(Packed & 0xFFFFFFFFull);
+		float Headroom = -1.0f;
+		::memcpy(&Headroom, &FloatBits, sizeof(float));
+		OutGeneration = static_cast<uint64>(Gen32);
+		return Headroom;
+	}
+
 	// Direct-mmap state shared with an isolated POSIX pthread (never on UE TaskGraph; worker body
 	// performs zero UE allocator/GMalloc/FString/TArray/FPlatformTime/opendir calls).
 	// Explicitly placement-constructed via `new (RawMem) FLinuxThermalAsyncState()` and explicitly
@@ -619,6 +835,7 @@ namespace LinuxThermalAsync
 		int32_t NumCachedBatteries = 0;
 		double LastDiscoveryMonoSec = -1000.0;
 		int32_t ConsecutiveReadFailures = 0;
+		uint32_t NextThermalGeneration = 0u;
 		bool bHasCompletedDiscovery = false;
 		bool bBatteryDiscoverySucceeded = false;
 
@@ -630,7 +847,7 @@ namespace LinuxThermalAsync
 
 		std::atomic<bool> bShutdown{ false };
 		std::atomic<uint32_t> RefCount{ 2u };
-		std::atomic<float> CachedHeadroom{ -1.0f };
+		std::atomic<uint64_t> CachedHeadroomPacked{ PackHeadroomSample(-1.0f, 0u) };
 		std::atomic<bool> CachedBattery{ false };
 		std::atomic<double> LastThermalSampleMonoSec{ -1000.0 };
 		std::atomic<double> LastBatterySampleMonoSec{ -1000.0 };
@@ -1042,13 +1259,20 @@ namespace LinuxThermalAsync
 			}
 			if (ValidZoneReads > 0 && WorstHeadroomAcquireMono >= 0.0)
 			{
-				State->CachedHeadroom.store(WorstHeadroom, std::memory_order_release);
+				++State->NextThermalGeneration;
+				if (State->NextThermalGeneration == 0u)
+				{
+					State->NextThermalGeneration = 1u;
+				}
+				State->CachedHeadroomPacked.store(
+					PackHeadroomSample(WorstHeadroom, State->NextThermalGeneration),
+					std::memory_order_release);
 				State->LastThermalSampleMonoSec.store(WorstHeadroomAcquireMono, std::memory_order_release);
 			}
 			else
 			{
 				// Explicitly invalidate thermal cache when no valid thermal sensor was read.
-				State->CachedHeadroom.store(-1.0f, std::memory_order_release);
+				State->CachedHeadroomPacked.store(PackHeadroomSample(-1.0f, 0u), std::memory_order_release);
 				State->LastThermalSampleMonoSec.store(-1.0, std::memory_order_release);
 			}
 
@@ -1213,8 +1437,9 @@ namespace LinuxThermalAsync
 		::pthread_mutex_unlock(&GState->Mutex);
 	}
 
-	static float GetCachedHeadroom(double MaxStaleSeconds)
+	static float GetCachedHeadroomWithGeneration(double MaxStaleSeconds, uint64& OutGeneration)
 	{
+		OutGeneration = 0;
 		if (!GState)
 		{
 			return -1.0f;
@@ -1224,7 +1449,14 @@ namespace LinuxThermalAsync
 		{
 			return -1.0f;
 		}
-		return GState->CachedHeadroom.load(std::memory_order_acquire);
+		const uint64_t Packed = GState->CachedHeadroomPacked.load(std::memory_order_acquire);
+		const float Value = UnpackHeadroomSample(Packed, OutGeneration);
+		if (!FMath::IsFinite(Value) || Value < 0.0f)
+		{
+			OutGeneration = 0;
+			return -1.0f;
+		}
+		return Value;
 	}
 
 	static bool GetCachedBattery(double MaxStaleSeconds)
@@ -1400,12 +1632,14 @@ FThermalGovernorSample FAdaptiveThermalGovernor::CollectSample() const
 
 #if PLATFORM_ANDROID
 	// Prefer 10-second forecast so we trim GPU load proactively before the OS hard-throttles
-	float Headroom = FAndroidPlatformThermal::GetThermalStress(FAndroidPlatformThermal::EForecastPeriod::TEN_SEC);
-	if (Headroom < 0.0f)
+	uint64 HeadroomSampleId = 0;
+	float Headroom = FAndroidPlatformThermal::GetThermalStressWithGeneration(FAndroidPlatformThermal::EForecastPeriod::TEN_SEC, HeadroomSampleId);
+	if (!FMath::IsFinite(Headroom) || Headroom < 0.0f)
 	{
-		Headroom = FAndroidPlatformThermal::GetThermalStress(FAndroidPlatformThermal::EForecastPeriod::FIVE_SEC);
+		Headroom = FAndroidPlatformThermal::GetThermalStressWithGeneration(FAndroidPlatformThermal::EForecastPeriod::FIVE_SEC, HeadroomSampleId);
 	}
-	Sample.HeadroomForecast = Headroom;
+	Sample.HeadroomForecast = FMath::IsFinite(Headroom) ? Headroom : -1.0f;
+	Sample.HeadroomSampleId = (Sample.HeadroomForecast >= 0.0f) ? HeadroomSampleId : 0;
 
 	const FAndroidPlatformThermal::FThermalHeadroomThresholds Thresholds = FAndroidPlatformThermal::GetThermalHeadroomThresholds();
 	Sample.ThresholdLight = Thresholds.Light;
@@ -1423,9 +1657,10 @@ FThermalGovernorSample FAdaptiveThermalGovernor::CollectSample() const
 #elif PLATFORM_LINUX
 	// Scale staleness horizon with configured poll interval so long poll intervals (>15s)
 	// never invalidate healthy cached readings before kicking the next refresh.
-	const double PollInterval = FMath::Max<double>(0.25, static_cast<double>(CVarThermalGovernorPollIntervalSeconds.GetValueOnGameThread()));
+	const double RawPollInterval = static_cast<double>(CVarThermalGovernorPollIntervalSeconds.GetValueOnGameThread());
+	const double PollInterval = FMath::IsFinite(RawPollInterval) ? FMath::Max<double>(0.25, RawPollInterval) : 1.0;
 	const double MaxStaleSeconds = FMath::Max<double>(15.0, PollInterval * 2.5 + 5.0);
-	Sample.HeadroomForecast = LinuxThermalAsync::GetCachedHeadroom(MaxStaleSeconds);
+	Sample.HeadroomForecast = LinuxThermalAsync::GetCachedHeadroomWithGeneration(MaxStaleSeconds, Sample.HeadroomSampleId);
 	Sample.bBatteryMode = LinuxThermalAsync::GetCachedBattery(MaxStaleSeconds);
 	// Refresh cached sysfs sensors asynchronously on the isolated POSIX worker (zero GameThread ACPI stall).
 	LinuxThermalAsync::KickAsyncPoll();
@@ -1448,10 +1683,11 @@ FThermalGovernorSample FAdaptiveThermalGovernor::CollectSample() const
 FThermalGovernorConfig FAdaptiveThermalGovernor::ReadConfig() const
 {
 	FThermalGovernorConfig Config;
-	Config.AttackSeconds = FMath::Max(0.0f, CVarThermalGovernorAttackSeconds.GetValueOnGameThread());
-	Config.EmergencyAttackSeconds = FMath::Max(0.0f, CVarThermalGovernorEmergencyAttackSeconds.GetValueOnGameThread());
-	Config.CooldownSeconds = FMath::Max(0.0f, CVarThermalGovernorCooldownSeconds.GetValueOnGameThread());
-	Config.HysteresisDeadband = FMath::Clamp(CVarThermalGovernorDeadband.GetValueOnGameThread(), 0.0f, 0.25f);
+	Config.AttackSeconds = SanitizeNonNegativeDouble(CVarThermalGovernorAttackSeconds.GetValueOnGameThread(), 3.0);
+	Config.EmergencyAttackSeconds = SanitizeNonNegativeDouble(CVarThermalGovernorEmergencyAttackSeconds.GetValueOnGameThread(), 1.0);
+	Config.CooldownSeconds = SanitizeNonNegativeDouble(CVarThermalGovernorCooldownSeconds.GetValueOnGameThread(), 15.0);
+	const float RawDeadband = CVarThermalGovernorDeadband.GetValueOnGameThread();
+	Config.HysteresisDeadband = FMath::IsFinite(RawDeadband) ? FMath::Clamp(RawDeadband, 0.0f, 0.25f) : 0.06f;
 	Config.bEnableGpuDriftFallback = (CVarThermalGovernorEnableDriftFallback.GetValueOnGameThread() != 0);
 	return Config;
 }
@@ -1485,8 +1721,9 @@ void FAdaptiveThermalGovernor::Tick(float DeltaSeconds)
 	bIsActive = true;
 
 	const double NowSeconds = FPlatformTime::Seconds();
-	const double PollInterval = FMath::Max<double>(0.25, static_cast<double>(CVarThermalGovernorPollIntervalSeconds.GetValueOnGameThread()));
-	if (LastPollTimeSeconds >= 0.0 && (NowSeconds - LastPollTimeSeconds) < PollInterval)
+	const double RawPollInterval = static_cast<double>(CVarThermalGovernorPollIntervalSeconds.GetValueOnGameThread());
+	const double PollInterval = FMath::IsFinite(RawPollInterval) ? FMath::Max<double>(0.25, RawPollInterval) : 1.0;
+	if (LastPollTimeSeconds >= 0.0 && NowSeconds >= LastPollTimeSeconds && (NowSeconds - LastPollTimeSeconds) < PollInterval)
 	{
 		return;
 	}
