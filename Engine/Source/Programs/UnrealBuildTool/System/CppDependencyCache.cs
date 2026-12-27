@@ -149,8 +149,9 @@ namespace UnrealBuildTool
 							Writer.WriteFileItem(Pair.Key);
 							Pair.Value.Write(Writer);
 						}
+						Writer.Flush();
+						Stream.Complete();
 					}
-					Stream.Complete();
 				}
 				bModified = false;
 			}
