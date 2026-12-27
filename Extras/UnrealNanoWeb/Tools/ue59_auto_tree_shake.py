@@ -1985,18 +1985,39 @@ def compile_core_wasm(cd: dict, out_dir: Path, runtime: str = "pbr"):
         out_wasm = out_dir / "ue59_scene_core.wasm"
         export_name = "CreateUE59Scene"
         exported = [
-            "_ue59s_init", "_ue59s_resize", "_ue59s_dispose",
-            "_ue59s_upload_mesh", "_ue59s_update_mesh_verts", "_ue59s_upload_tex", "_ue59s_upload_tex_js",
-            "_ue59s_set_material", "_ue59s_set_instance", "_ue59s_set_instance_visible",
-            "_ue59s_clear_instances", "_ue59s_set_sky", "_ue59s_set_backdrop",
+            "_ue59s_get_abi_version", "_ue59s_get_feature_mask",
+            "_ue59s_set_default_fbo", "_ue59s_init", "_ue59s_resize", "_ue59s_on_context_lost", "_ue59s_dispose",
+            "_ue59s_upload_mesh", "_ue59s_upload_mesh_u32", "_ue59s_update_mesh_verts", "_ue59s_upload_tex", "_ue59s_upload_tex_js",
+            "_ue59s_set_material", "_ue59s_set_material_ext", "_ue59s_set_material_maps", "_ue59s_set_material_order",
+            "_ue59s_set_instance", "_ue59s_set_instance_xform", "_ue59s_set_instance_color", "_ue59s_set_instance_visible",
+            "_ue59s_clear_instances", "_ue59s_set_sky", "_ue59s_set_clear", "_ue59s_set_fog", "_ue59s_set_backdrop",
             "_ue59s_set_sun", "_ue59s_set_shadow_bounds", "_ue59s_set_point_light",
-            "_ue59s_set_spot_light", "_ue59s_set_camera", "_ue59s_project",
+            "_ue59s_set_spot_light", "_ue59s_set_camera", "_ue59s_set_camera_up", "_ue59s_set_camera_view_offset", "_ue59s_set_camera_ortho",
+            "_ue59s_project", "_ue59s_unproject_ray",
             "_ue59s_render", "_ue59s_get_stats",
             "_malloc", "_free",
         ]
         if cd.get("UE59_FEAT_MOTES"):
             exported += ["_ue59s_set_vfx_buffers"]
-        rt_methods = ["stringToNewUTF8", "HEAPU8", "HEAPU16", "HEAPF32", "HEAP32"]
+        if cd.get("UE59_FEAT_SKINNING"):
+            exported += [
+                "_ue59s_upload_skinned_mesh", "_ue59s_upload_skinned_mesh_u32",
+                "_ue59s_set_skin_palette", "_ue59s_set_instance_skin",
+            ]
+        if cd.get("UE59_FEAT_LOD"):
+            exported += [
+                "_ue59s_upload_mesh_lod", "_ue59s_upload_mesh_lod_u32",
+                "_ue59s_set_mesh_lod_distances", "_ue59s_set_lod_bias",
+            ]
+            if cd.get("UE59_FEAT_SKINNING"):
+                exported += ["_ue59s_upload_skinned_mesh_lod"]
+        if cd.get("UE59_FEAT_PLANAR_REFL"):
+            exported += ["_ue59s_set_planar_reflection"]
+        if cd.get("UE59_FEAT_BLOOM"):
+            exported += ["_ue59s_set_bloom"]
+        if cd.get("UE59_FEAT_EMBED_BRIDGE"):
+            exported += ["_ue59s_emit_metrics"]
+        rt_methods = ["stringToNewUTF8", "HEAPU8", "HEAPU16", "HEAPU32", "HEAPF32", "HEAP32"]
     else:
         src_cpp = PBR_SHOWCASE / "ue59_pbr_core.cpp"
         out_js = out_dir / "ue59_core.js"
@@ -2595,7 +2616,7 @@ def _build_into_dir(analysis: dict, out_dir: Path, target: str):
     return report
 
 
-def verify_core_ifdef_matrix(target: str = "wasm"):
+def verify_core_ifdef_matrix(target: str = "wasm", runtime: str = "pbr"):
     """
     Built-in CI combinatorial verifier (mitigates #ifdef bitrot across core feature gates!).
     Compiles all-OFF, all-ON, every single-gate-OFF, AND every single-gate-ON combo (16 builds total)
@@ -2612,19 +2633,19 @@ def verify_core_ifdef_matrix(target: str = "wasm"):
         c_on = {k: 0 for k in gates}; c_on[g] = 1
         cases.append((f"only_{g.replace('UE59_FEAT_', '').lower()}_on", c_on))
 
-    print(f"=== Verifying Core #ifdef Matrix [{target}] ({len(cases)} builds: all_off, all_on, {len(gates)}x 1-off, {len(gates)}x 1-on) ===")
-    with tempfile.TemporaryDirectory(prefix=f"ue59_matrix_{target}_") as td:
+    print(f"=== Verifying Core #ifdef Matrix [{target} / runtime={runtime}] ({len(cases)} builds: all_off, all_on, {len(gates)}x 1-off, {len(gates)}x 1-on) ===")
+    with tempfile.TemporaryDirectory(prefix=f"ue59_matrix_{target}_{runtime}_") as td:
         for label, cd in cases:
             out_dir = Path(td) / label
             out_dir.mkdir(parents=True, exist_ok=True)
             if target == "wasm":
-                bin_p, _ = compile_core_wasm(cd, out_dir)
+                bin_p, _ = compile_core_wasm(cd, out_dir, runtime=runtime)
                 br = brotli_size(bin_p)
                 print(f"  [PASS] {label:<28} {bin_p.stat().st_size/1024:>6.2f} KB raw  /  {br/1024:>5.2f} KB Br-11")
             else:
-                bin_p = compile_core_native(cd, out_dir, target)
+                bin_p = compile_core_native(cd, out_dir, target, runtime=runtime)
                 print(f"  [PASS] {label:<28} {bin_p.stat().st_size/1024:>6.2f} KB native ({bin_p.name})")
-    print(f"=== All {len(cases)} matrix combinations [{target}] compiled cleanly! ===")
+    print(f"=== All {len(cases)} matrix combinations [{target} / runtime={runtime}] compiled cleanly! ===")
 
 
 def print_audit(analysis: dict, build: Optional[dict] = None):
@@ -3240,6 +3261,7 @@ def main():
     ap.add_argument("--verify-cooked", help="Post-cook soundness gate: verify cooked /Script/<Module> imports under this directory against --receipt (exits 4 on failure)")
     ap.add_argument("--receipt", help="UBT build receipt (*.target) or -Mode=JsonExport JSON used with --verify-cooked")
     ap.add_argument("--verify-matrix", action="store_true", help="CI check: compile all-off, all-on, 7x 1-off, and 7x 1-on core #ifdef combinations (16 builds) for --target")
+    ap.add_argument("--runtime", choices=(*VALID_TIER1_RUNTIMES, "all"), default="pbr", help="Tier 1 core runtime for --verify-matrix: pbr | scene | all (default: pbr)")
     ap.add_argument("--interactive", action="store_true", help="Opt-in interactive review prompt before Tier 1 builds (numbered choices; exits 3 on abort)")
     ap.add_argument("-y", "--yes", action="store_true", help="Non-interactive confirmation (default behavior unless --interactive is passed)")
     ap.add_argument("--non-interactive", action="store_true", help="Force non-interactive mode (overrides --interactive; used by UBT/UAT/CI)")
@@ -3252,7 +3274,9 @@ def main():
         sys.exit(cmd_doctor(Path(args.uproject) if args.uproject else None, json_output=args.json_output))
 
     if args.verify_matrix:
-        verify_core_ifdef_matrix(target=args.target)
+        rts = VALID_TIER1_RUNTIMES if args.runtime == "all" else (args.runtime,)
+        for rt in rts:
+            verify_core_ifdef_matrix(target=args.target, runtime=rt)
         return
 
     if args.explain and not args.uproject:

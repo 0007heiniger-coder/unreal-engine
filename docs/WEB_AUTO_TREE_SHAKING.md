@@ -169,6 +169,7 @@ Schema: [`Engine/Config/Schemas/AutoTrim.schema.json`](../Engine/Config/Schemas/
 | `ExtraAndroidPermissions` | Array of permission strings | Appends XML-escaped custom Android permissions to generated `AndroidManifest.xml` |
 | `AllowTier1Nano` | `false` (default) / `true` | Explicit opt-in required to emit a standalone Tier 1 UnrealNano runtime (`--allow-tier1-nano`). Still refuses projects with UE C++/BP gameplay blockers unless `Tier1ShowcaseOverride` is set. |
 | `Tier1ShowcaseOverride` | `false` (default) / `true` | Allows Tier 1 showcase builds even on projects that also contain UE C++/BP modules (`--tier1-showcase`) |
+| `Tier1Runtime` | `"pbr"` (default) / `"scene"` | Tier 1 micro-runtime core: `"pbr"` (2-character Quinn/Manny PBR showcase) or `"scene"` (general-purpose instanced 3D scene renderer with dynamic growable tables, 16/32-bit indices, PBR normal/MR/emissive maps, and full `#ifdef UE59_FEAT_*` parity across Wasm, Android, iOS, macOS, and Linux) |
 | `BaseProfiles` | Map of platform → TrimProfile name | Per-platform base profile under `<Project>/Config/TrimProfiles/` or `Engine/Config/TrimProfiles/` (`TrackABaseProfile` remains supported for Wasm) |
 
 ---
@@ -204,11 +205,12 @@ Run `python3 Engine/Extras/AgentTools/ue59_auto_trim.py --list-capabilities` (or
 
 ## 5. CI Combinatorial Matrix & Verification
 
-Verify all **16** `#ifdef` combinations (`all_off`, `all_on`, `7x 1-off`, `7x 1-on`) across **Web, Android ARM64, and macOS ARM64** (`48` builds total):
+Verify all **16** `#ifdef` combinations (`all_off`, `all_on`, `7x 1-off`, `7x 1-on`) across **Web, Android ARM64, macOS ARM64, and iOS ARM64** for `pbr`, `scene`, or `all`:
 ```bash
-WASM_EMSDK_ROOT=/path/to/emsdk-6.0.10 python3 Engine/Extras/AgentTools/ue59_auto_trim.py --verify-matrix --target wasm
-python3 Engine/Extras/AgentTools/ue59_auto_trim.py --verify-matrix --target android
-python3 Engine/Extras/AgentTools/ue59_auto_trim.py --verify-matrix --target macos
+WASM_EMSDK_ROOT=/path/to/emsdk-6.0.10 python3 Engine/Extras/AgentTools/ue59_auto_trim.py --verify-matrix --target wasm --runtime all
+python3 Engine/Extras/AgentTools/ue59_auto_trim.py --verify-matrix --target android --runtime all
+python3 Engine/Extras/AgentTools/ue59_auto_trim.py --verify-matrix --target macos --runtime all
+python3 Engine/Extras/AgentTools/ue59_auto_trim.py --verify-matrix --target ios --runtime scene
 ```
 
 ---

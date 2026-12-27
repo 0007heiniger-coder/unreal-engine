@@ -7,7 +7,8 @@ While monolithic UE 5.9 C++ (`Core` + `CoreUObject` + `RenderCore` + `RHI` + `We
 - **Zero pthreads, zero COOP/COEP, zero SharedArrayBuffer, zero WasmFS, zero Memory64**
 - **WebGL2 (OpenGL ES 3.0)** — runs on 100% of Android 10/11/12+ System WebViews (including Huawei HMS WebViews without Vulkan WebGPU)
 - **Strict per-game modularity (`0 B` when unused):**
-  - **AAA UE 5.9 PBR Core (`Showcase/UE59StudioPBR/ue59_pbr_core.cpp` → `ue59_core.wasm`, `~36–51 KB` raw / `~15–20 KB` Br-11):** `RGBA16F` HDR (with automatic `GL_RGBA8` fallback), 5-mip GGX IBL, 16-tap Poisson PCF shadows, 96-bone GPU skinning + quaternion SLERP, wet planar reflections, Dual-Kawase Karis bloom, Hill ACES Filmic, FXAA, and `UnrealEmbed` JS↔Native bridge — each `#ifdef UE59_FEAT_*` gated!
+  - **General-Purpose 3D Scene Core (`Tier1Runtime: "scene"`, `Runtime/core/ue59_scene_core.cpp` + `Runtime/include/ue59_scene_abi.h` ABI v2 → `ue59_scene_core.{wasm,so,dylib,a}`, `~49–65 KB` raw / `~20–25 KB` Br-11 Wasm, `~46–61 KB` Android ARM64 `.so`):** Game-agnostic instanced WebGL2 / GLES 3.0 / OpenGL 3.3 Core forward 3D renderer with dynamically growable mesh/texture/material/instance/VFX/skinning tables (zero arbitrary caps), 16-bit & 32-bit index buffers, optional normal/metallic-roughness-AO/emissive PBR maps, perspective & orthographic cameras, transparent canvas clear, fog, back-to-front translucent sorting, cel outlines, stylized water, and all 7 `#ifdef UE59_FEAT_*` Tree-Growing gates (`SHADOWS`, `BLOOM`, `MOTES`, `EMBED_BRIDGE`, `SKINNING`, `PLANAR_REFL`, `LOD`) + reusable zero-dep TypeScript kit (`Runtime/js/ue59_scene_kit.ts`, `Runtime/js/ue59_glb_loader.ts`), native Android `SceneBridge` `.aar` packaging (`NativeHost/Android/build_native_apk.sh`), and live macOS GPU conformance harness (`NativeHost/Mac/ue59_scene_mac_smoke.mm`).
+  - **AAA UE 5.9 Character PBR Showcase Core (`Tier1Runtime: "pbr"`, `Showcase/UE59StudioPBR/ue59_pbr_core.cpp` → `ue59_core.wasm`, `~36–51 KB` raw / `~15–20 KB` Br-11):** Specialized 2-character (Quinn/Manny) turntable showcase with `RGBA16F` HDR, 5-mip GGX IBL, 16-tap Poisson PCF shadows, 96-bone GPU skinning + SLERP, wet planar reflections, Dual-Kawase Karis bloom, Hill ACES Filmic, FXAA, and `UnrealEmbed` bridge — each `#ifdef UE59_FEAT_*` gated!
   - **Legacy Minimal Core (`Runtime/core/nano_core.cpp` → `nano_core.wasm`, `~42 KB` raw / `~18 KB` Br):** Lightweight stylized showcase core used by `Tools/nano_compile.py`.
   - **Zero-Import `-nostdlib` Wasm32 Side-Modules (`0 B` when omitted):**
     - `nano_physics.wasm` (`~2.5 KB` raw / `~1.4 KB` Br): Chaos-Lite rigid-body integration, gravity & ground collision
@@ -55,11 +56,11 @@ WASM_EMSDK_ROOT=/path/to/emsdk-6.0.10 \
   python3 Engine/Extras/AgentTools/ue59_auto_trim.py LowSpecBench/LowSpecBench.uproject \
   --mode shared-core --out LowSpecBench/Saved/NanoWeb/auto_shared
 
-# 7. CI 14-build combinatorial #ifdef verification (Wasm, Android ARM64, or macOS ARM64):
-python3 Engine/Extras/AgentTools/ue59_auto_trim.py --verify-matrix --target android
-python3 Engine/Extras/AgentTools/ue59_auto_trim.py --verify-matrix --target macos
+# 7. CI 16-build combinatorial #ifdef verification (Wasm, Android ARM64, macOS ARM64, iOS ARM64; --runtime pbr|scene|all):
+python3 Engine/Extras/AgentTools/ue59_auto_trim.py --verify-matrix --target android --runtime all
+python3 Engine/Extras/AgentTools/ue59_auto_trim.py --verify-matrix --target macos --runtime all
 WASM_EMSDK_ROOT=/path/to/emsdk-6.0.10 \
-  python3 Engine/Extras/AgentTools/ue59_auto_trim.py --verify-matrix --target wasm
+  python3 Engine/Extras/AgentTools/ue59_auto_trim.py --verify-matrix --target wasm --runtime all
 ```
 
 ## Legacy Manual Presets (`nano_core.wasm`)

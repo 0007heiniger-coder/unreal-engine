@@ -11,10 +11,21 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 MANIFEST="${3:-$DIST_DIR/AndroidManifest.xml}"
 EXTRA_ASSETS="${4:-}"
 [ -f "$MANIFEST" ] || { echo "Missing AndroidManifest.xml at $MANIFEST" >&2; exit 1; }
-[ -f "$DIST_DIR/libue59_core.so" ] || { echo "Missing $DIST_DIR/libue59_core.so (run ue59_auto_trim.py --target android first)" >&2; exit 1; }
+CORE_LIB=""
+RUNTIME_KIND=""
+if [ -f "$DIST_DIR/libue59_core.so" ]; then
+  CORE_LIB="$DIST_DIR/libue59_core.so"
+  RUNTIME_KIND="pbr"
+elif [ -f "$DIST_DIR/libue59_scene_core.so" ]; then
+  CORE_LIB="$DIST_DIR/libue59_scene_core.so"
+  RUNTIME_KIND="scene"
+else
+  echo "Missing $DIST_DIR/libue59_core.so or $DIST_DIR/libue59_scene_core.so (run ue59_auto_trim.py --target android first)" >&2
+  exit 1
+fi
 if command -v file >/dev/null 2>&1; then
-  FILE_DESC="$(file "$DIST_DIR/libue59_core.so")"
-  echo "$FILE_DESC" | grep -qiE 'aarch64|arm64' || { echo "Expected ARM64/AArch64 ELF at $DIST_DIR/libue59_core.so, got: $FILE_DESC" >&2; exit 1; }
+  FILE_DESC="$(file "$CORE_LIB")"
+  echo "$FILE_DESC" | grep -qiE 'aarch64|arm64' || { echo "Expected ARM64/AArch64 ELF at $CORE_LIB, got: $FILE_DESC" >&2; exit 1; }
 fi
 
 SDK="${ANDROID_HOME:-$HOME/Library/Android/sdk}"
@@ -45,14 +56,24 @@ for so in "$DIST_DIR"/*.so; do
   [ -f "$so" ] && cp "$so" "$WORK/lib/arm64-v8a/"
 done
 
-# Compile tiny (~12 KB) JNI bridge with Angelo Clang 24 + ld.lld (-nostdlib++ -> zero libc++_shared.so!)
-"$CLANGXX" -shared -fPIC -nostdlib++ -std=c++20 -Oz -flto=thin -fno-exceptions -fno-rtti \
-  -fno-unwind-tables -fno-asynchronous-unwind-tables -fvisibility=hidden \
-  -ffunction-sections -fdata-sections -fuse-ld=lld \
-  -Wl,--gc-sections -Wl,--icf=all -Wl,-s -Wl,-z,max-page-size=16384 \
-  -Wl,-soname,libue59_nano_jni.so \
-  "$SCRIPT_DIR/ue59_android_jni.cpp" -L"$WORK/lib/arm64-v8a" -lue59_core -landroid -llog -ldl \
-  -o "$WORK/lib/arm64-v8a/libue59_nano_jni.so"
+# Compile tiny (~10-12 KB) JNI bridge with Angelo Clang 24 + ld.lld (-nostdlib++ -> zero libc++_shared.so!)
+if [ "$RUNTIME_KIND" = "scene" ]; then
+  "$CLANGXX" -shared -fPIC -nostdlib++ -std=c++20 -Oz -flto=thin -fno-exceptions -fno-rtti \
+    -fno-unwind-tables -fno-asynchronous-unwind-tables -fvisibility=hidden \
+    -ffunction-sections -fdata-sections -fuse-ld=lld \
+    -Wl,--gc-sections -Wl,--icf=all -Wl,-s -Wl,-z,max-page-size=16384 \
+    -Wl,-soname,libue59_scene_jni.so \
+    "$SCRIPT_DIR/ue59_scene_android_jni.cpp" -L"$WORK/lib/arm64-v8a" -lue59_scene_core -landroid -llog -ldl \
+    -o "$WORK/lib/arm64-v8a/libue59_scene_jni.so"
+else
+  "$CLANGXX" -shared -fPIC -nostdlib++ -std=c++20 -Oz -flto=thin -fno-exceptions -fno-rtti \
+    -fno-unwind-tables -fno-asynchronous-unwind-tables -fvisibility=hidden \
+    -ffunction-sections -fdata-sections -fuse-ld=lld \
+    -Wl,--gc-sections -Wl,--icf=all -Wl,-s -Wl,-z,max-page-size=16384 \
+    -Wl,-soname,libue59_nano_jni.so \
+    "$SCRIPT_DIR/ue59_android_jni.cpp" -L"$WORK/lib/arm64-v8a" -lue59_core -landroid -llog -ldl \
+    -o "$WORK/lib/arm64-v8a/libue59_nano_jni.so"
+fi
 
 # Copy optional streamed game assets (from DIST_DIR/assets or optional 4th arg extra_assets_dir)
 ASSETS_SRC=""
@@ -69,9 +90,14 @@ if [ -n "$ASSETS_SRC" ]; then
   done
 fi
 
-javac --release 11 -classpath "$ANDROID_JAR" -d "$WORK/classes" \
-  "$SCRIPT_DIR/src/com/callmesensei/ue59nano/NanoBridge.java" \
-  "$SCRIPT_DIR/src/com/callmesensei/ue59nano/MainActivity.java"
+if [ "$RUNTIME_KIND" = "scene" ]; then
+  javac --release 11 -classpath "$ANDROID_JAR" -d "$WORK/classes" \
+    "$SCRIPT_DIR/src/com/callmesensei/ue59nano/SceneBridge.java"
+else
+  javac --release 11 -classpath "$ANDROID_JAR" -d "$WORK/classes" \
+    "$SCRIPT_DIR/src/com/callmesensei/ue59nano/NanoBridge.java" \
+    "$SCRIPT_DIR/src/com/callmesensei/ue59nano/MainActivity.java"
+fi
 
 case "$OUT_PATH" in
   *.aar)
@@ -79,7 +105,11 @@ case "$OUT_PATH" in
     mkdir -p "$WORK/aar/jni/arm64-v8a" "$WORK/aar/assets"
     cp "$WORK/lib/arm64-v8a/"*.so "$WORK/aar/jni/arm64-v8a/"
     [ -d "$WORK/assets/assets" ] && cp -R "$WORK/assets/assets" "$WORK/aar/assets/"
-    (cd "$WORK/classes" && jar cf "$WORK/aar/classes.jar" com/callmesensei/ue59nano/NanoBridge*.class)
+    if [ "$RUNTIME_KIND" = "scene" ]; then
+      (cd "$WORK/classes" && jar cf "$WORK/aar/classes.jar" com/callmesensei/ue59nano/SceneBridge*.class)
+    else
+      (cd "$WORK/classes" && jar cf "$WORK/aar/classes.jar" com/callmesensei/ue59nano/NanoBridge*.class)
+    fi
     # Emit clean library-only AndroidManifest.xml (strip XML comments first; carry ONLY proven <uses-permission> and glEsVersion, NO <activity>!)
     PERMS_XML="$(perl -0777 -pe 's/<!--.*?-->//gs' "$MANIFEST" | grep -E '<uses-permission ' || true)"
     cat > "$WORK/aar/AndroidManifest.xml" <<EOF
@@ -94,6 +124,11 @@ EOF
 -keep class com.callmesensei.ue59nano.NanoBridge { *; }
 -keep interface com.callmesensei.ue59nano.NanoBridge$EmbedListener { *; }
 -keep class * implements com.callmesensei.ue59nano.NanoBridge$EmbedListener {
+    public void onEmbedMessage(java.lang.String, java.lang.String, java.lang.String);
+}
+-keep class com.callmesensei.ue59nano.SceneBridge { *; }
+-keep interface com.callmesensei.ue59nano.SceneBridge$EmbedListener { *; }
+-keep class * implements com.callmesensei.ue59nano.SceneBridge$EmbedListener {
     public void onEmbedMessage(java.lang.String, java.lang.String, java.lang.String);
 }
 EOF
