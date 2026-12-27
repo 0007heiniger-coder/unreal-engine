@@ -47,13 +47,15 @@ namespace UnrealBuildTool.Tests
 		#endregion
 
 		[TestMethod]
-		public void ConfigFileTestsQuotations()
+		[DataRow("\r\n", DisplayName = "Preserve quoted values from CRLF input")]
+		[DataRow("\n", DisplayName = "Preserve quoted values from LF input")]
+		public void ConfigFileTestsQuotations(string newline)
 		{
 			const string TestSection = "MySection";
-			const string TestValueKey = "Name";
-			const string TestValue = "\"https://www.unrealengine.com/\"";
+			const string TestValue = "https://www.unrealengine.com/";
 
-			string testContents = String.Format("[{0}]\r\n{1}={2}", TestSection, TestValueKey, TestValue);
+			string[] lines = { $"[{TestSection}]", $"Name=\"{TestValue}\"", "+Paths=\"Folder Name\"", "Empty=\"\"", "Plain=Text" };
+			string testContents = String.Join(newline, lines);
 
 			using (TestConfigFile temporaryConfigFile = new(TEST_FILE_NAME, testContents))
 			{
@@ -61,19 +63,22 @@ namespace UnrealBuildTool.Tests
 
 				Assert.IsFalse(String.IsNullOrEmpty(testFilePath), "Unable to generate a test file.");
 
-				ConfigFile configFile;
 				FileReference configFileLocation = new(testFilePath);
 
 				Assert.IsTrue(FileReference.Exists(configFileLocation), "Unable to acquire a test file.");
-				
-				configFile = new ConfigFile(configFileLocation);
+				ConfigFile configFile = new(configFileLocation);
+				Assert.IsTrue(configFile.TryGetSection(TestSection, out ConfigFileSection? section));
+				Assert.IsTrue(section.TryGetLine("Name", out ConfigLine? name));
+				Assert.AreEqual(TestValue, name.Value);
 
 				FileReference.MakeWriteable(configFileLocation);
 				configFile.Write(configFileLocation);
+				string first = File.ReadAllText(testFilePath);
+				Assert.AreEqual(String.Join(Environment.NewLine, lines), first.TrimEnd('\r', '\n'));
 
-				Assert.IsNotNull(temporaryConfigFile.TemporaryFile);
-				string fileContents = File.ReadAllText(temporaryConfigFile.TemporaryFile);
-				Assert.AreEqual(testContents.Trim(), fileContents.Trim(), "The file contents after writing do not match the expected contents.");
+				configFile.Write(configFileLocation);
+				Assert.AreEqual(first, File.ReadAllText(testFilePath));
+				Assert.AreEqual(TestValue, name.Value);
 			}
 		}
 	}
