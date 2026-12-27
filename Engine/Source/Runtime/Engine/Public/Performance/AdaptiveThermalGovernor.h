@@ -153,6 +153,8 @@ private:
 };
 
 DECLARE_MULTICAST_DELEGATE_TwoParams(FOnThermalGovernorLevelChanged, EThermalGovernorLevel /*OldLevel*/, EThermalGovernorLevel /*NewLevel*/);
+DECLARE_MULTICAST_DELEGATE_ThreeParams(FOnThermalGovernorFramePaceOverrideChanged, bool /*bIsFramePaceReduced*/, int32 /*BaselineFramePace*/, int32 /*ActiveEmergencyFramePace*/);
+DECLARE_MULTICAST_DELEGATE_OneParam(FOnThermalGovernorActiveChanged, bool /*bIsActive*/);
 
 /**
  * Cross-platform proactive thermal & power governor.
@@ -187,6 +189,41 @@ public:
 	const FThermalGovernorSample& GetLastSample() const { return LastSample; }
 	bool IsActive() const { return bIsActive; }
 
+	/**
+	 * Returns true ONLY when the governor has actively reduced frame pace below the baseline
+	 * (e.g. 60 -> 30 FPS or uncapped -> 30 FPS in Emergency). Returns false during silent L1/L2 trimming,
+	 * when already capped at or below the emergency pace (including via t.MaxFPS or iOS FrameRateLock),
+	 * when AllowFramePaceStepDown=0, or if the platform/console override prevented the step-down.
+	 */
+	bool IsFramePaceReduced() const { return bModifiedFramePace; }
+
+	/**
+	 * Returns the saved pre-throttle target FPS when IsFramePaceReduced() is true (e.g. 60 or 120),
+	 * or 0 if the baseline was uncapped (desktop t.MaxFPS=0) or IsFramePaceReduced() is false.
+	 */
+	int32 GetBaselineFramePace() const { return bModifiedFramePace ? BaselineFramePace : 0; }
+
+	/** Returns the active reduced FPS cap enforced by the governor when IsFramePaceReduced() is true (e.g. 30), or 0 otherwise. */
+	int32 GetActiveEmergencyFramePace() const { return bModifiedFramePace ? AppliedEmergencyFramePace : 0; }
+
+	/** Returns the effective frame pace currently running (FPS), or 0 if uncapped/unknown. */
+	int32 GetEffectiveFramePace() const;
+
+	/**
+	 * Sets the player/game's desired target frame pace (FPS) in a thermal-governor-aware way.
+	 * Must be called on the GameThread (no-op on Dedicated Servers).
+	 * - Android: drives FAndroidPlatformRHIFramePacer (positive supported rates only).
+	 * - iOS: drives ios.PreferredFrameRate (positive rates only; CADisplayLink 60Hz/120Hz ProMotion).
+	 * - Desktop (macOS/Windows/Linux): drives t.MaxFPS via ECVF_SetByGameOverride (0 = uncapped, or positive FPS).
+	 * - When in Emergency with AllowFramePaceStepDown != 0:
+	 *   - If TargetFramePace > 0 and <= emergency cap (e.g. player switches Settings 60 -> 30 FPS), applies
+	 *     immediately and clears the thermal override so cooldown never overwrites the player's explicit choice.
+	 *   - If TargetFramePace > emergency cap (or 0=uncapped on Desktop), updates the saved post-cooldown
+	 *     baseline while keeping thermal protection active until cooldown.
+	 * @return The effective frame pace currently running (FPS).
+	 */
+	int32 SetTargetFramePace(int32 TargetFramePace);
+
 	/** Returns human-readable name for a governor level. */
 	static const TCHAR* LexToString(EThermalGovernorLevel Level);
 
@@ -212,6 +249,17 @@ public:
 	/** Fires on GameThread whenever the active thermal level changes. */
 	FOnThermalGovernorLevelChanged OnLevelChanged;
 
+	/**
+	 * Fires on GameThread whenever the active frame-pace override state changes
+	 * (IsFramePaceReduced, BaselineFramePace, or ActiveEmergencyFramePace).
+	 * Always fires after OnLevelChanged when both change on the same transition, and also fires
+	 * independently when SetTargetFramePace() or live CVar changes alter the override in-place.
+	 */
+	FOnThermalGovernorFramePaceOverrideChanged OnFramePaceOverrideChanged;
+
+	/** Fires on GameThread whenever IsActive() changes (e.g. session becomes governed, disabled, or XR attaches). */
+	FOnThermalGovernorActiveChanged OnActiveChanged;
+
 private:
 	FAdaptiveThermalGovernor() = default;
 
@@ -220,6 +268,10 @@ private:
 	FThermalGovernorConfig ReadConfig() const;
 	void ApplyLevel(EThermalGovernorLevel NewLevel);
 	void RestoreAllActuators();
+	void RestoreFramePaceActuator();
+	void BroadcastLevelChangeWithDeferredOverride(EThermalGovernorLevel OldLevel, EThermalGovernorLevel NewLevel);
+	void NotifyFramePaceOverrideIfChanged();
+	void SetActiveInternal(bool bNewActive, bool bAllowBroadcast);
 
 	struct FSavedCVar
 	{
@@ -244,10 +296,24 @@ private:
 	FSavedCVar SavedApplePowerEfficientQoS;
 	FSavedCVar SavedVRSEnable;
 	FSavedCVar SavedVRSContrastAdaptiveShading;
+	FSavedCVar SavedMaxFPS;
+	FSavedCVar SavedIOSPreferredFrameRate;
 
 	int32 BaselineFramePace = 0;
+	int32 AppliedEmergencyFramePace = 0;
+	int32 LastRequestedEmergencyPace = 0;
+	int32 LastRejectedEmergencyPace = 0;
+	int32 SavedAndroidSyncInterval = 0;
+	bool bSavedAndroidSyncInterval = false;
 	bool bModifiedFramePace = false;
 	bool bAppliedAdpfPowerEfficiency = false;
+
+	bool bLastNotifiedFramePaceReduced = false;
+	int32 LastNotifiedBaselineFramePace = 0;
+	int32 LastNotifiedEmergencyFramePace = 0;
+	bool bDeferFramePaceOverrideBroadcast = false;
+	bool bFramePaceMutatedDuringDefer = false;
+	bool bIsBroadcastingFramePaceOverride = false;
 
 	bool bInitialized = false;
 	bool bIsActive = false;

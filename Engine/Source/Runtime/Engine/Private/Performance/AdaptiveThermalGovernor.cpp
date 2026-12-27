@@ -169,7 +169,7 @@ namespace
 			const FAdaptiveThermalGovernor& Gov = FAdaptiveThermalGovernor::Get();
 			const FThermalGovernorSample& S = Gov.GetLastSample();
 			UE_LOG(LogThermalGovernor, Display,
-				TEXT("ThermalGovernor: Active=%d Level=%s DeviceState=%d Headroom=%.3f (SampleId=%llu Thresholds L=%.2f M=%.2f S=%.2f) BatteryMode=%d GpuMs=%.2f/%.2f"),
+				TEXT("ThermalGovernor: Active=%d Level=%s DeviceState=%d Headroom=%.3f (SampleId=%llu Thresholds L=%.2f M=%.2f S=%.2f) BatteryMode=%d GpuMs=%.2f/%.2f FramePaceReduced=%d (Baseline=%d Active=%d Effective=%d)"),
 				Gov.IsActive() ? 1 : 0,
 				FAdaptiveThermalGovernor::LexToString(Gov.GetCurrentLevel()),
 				static_cast<int32>(S.DeviceThermalState),
@@ -180,7 +180,11 @@ namespace
 				S.ThresholdSevere,
 				S.bBatteryMode ? 1 : 0,
 				S.GpuFrameTimeMs,
-				S.TargetFrameBudgetMs);
+				S.TargetFrameBudgetMs,
+				Gov.IsFramePaceReduced() ? 1 : 0,
+				Gov.GetBaselineFramePace(),
+				Gov.GetActiveEmergencyFramePace(),
+				Gov.GetEffectiveFramePace());
 		}));
 
 	static EThermalGovernorLevel LevelFromDeviceState(EDeviceThermalState State)
@@ -1595,7 +1599,17 @@ void FAdaptiveThermalGovernor::Shutdown()
 		PostLoadMapHandle.Reset();
 	}
 
-	ResetToNominal();
+	// Silent teardown: LaunchEngineLoop::Exit() calls Shutdown() after GIsRunning=0 and before
+	// UEngineSubsystem::Deinitialize(), so restore actuators cleanly without firing gameplay/UI delegates.
+	StateMachine.Reset();
+	LastSample = FThermalGovernorSample();
+	RestoreAllActuators();
+	bIsActive = false;
+	bLastNotifiedFramePaceReduced = false;
+	LastNotifiedBaselineFramePace = 0;
+	LastNotifiedEmergencyFramePace = 0;
+	bDeferFramePaceOverrideBroadcast = false;
+	bFramePaceMutatedDuringDefer = false;
 	bInitialized = false;
 }
 
@@ -1706,7 +1720,7 @@ void FAdaptiveThermalGovernor::Tick(float DeltaSeconds)
 		{
 			ResetToNominal();
 		}
-		bIsActive = false;
+		SetActiveInternal(false, true);
 		return;
 	}
 
@@ -1718,7 +1732,7 @@ void FAdaptiveThermalGovernor::Tick(float DeltaSeconds)
 	}
 #endif
 
-	bIsActive = true;
+	SetActiveInternal(true, true);
 
 	const double NowSeconds = FPlatformTime::Seconds();
 	const double RawPollInterval = static_cast<double>(CVarThermalGovernorPollIntervalSeconds.GetValueOnGameThread());
@@ -1738,30 +1752,67 @@ void FAdaptiveThermalGovernor::Tick(float DeltaSeconds)
 	{
 		ApplyLevel(NewLevel);
 		UE_LOG(LogThermalGovernor, Log,
-			TEXT("ThermalGovernor transition: %s -> %s (DeviceState=%d, Headroom=%.3f, GpuMs=%.2f)"),
+			TEXT("ThermalGovernor transition: %s -> %s (DeviceState=%d, Headroom=%.3f, GpuMs=%.2f, FramePaceReduced=%d [%d->%d])"),
 			LexToString(OldLevel),
 			LexToString(NewLevel),
 			static_cast<int32>(LastSample.DeviceThermalState),
 			LastSample.HeadroomForecast,
-			LastSample.GpuFrameTimeMs);
-		OnLevelChanged.Broadcast(OldLevel, NewLevel);
+			LastSample.GpuFrameTimeMs,
+			bModifiedFramePace ? 1 : 0,
+			GetBaselineFramePace(),
+			GetActiveEmergencyFramePace());
+		BroadcastLevelChangeWithDeferredOverride(OldLevel, NewLevel);
 	}
 	else if (NewLevel != EThermalGovernorLevel::Nominal)
 	{
-		// Reconcile live actuator toggle changes (e.g. r.ThermalGovernor.EnableVRSOnThermal=0) without waiting for another transition
+		// Reconcile live actuator toggle changes (e.g. r.ThermalGovernor.EnableVRSOnThermal=0,
+		// r.ThermalGovernor.AllowFramePaceStepDown=0, or external pace changes) without waiting for another transition
 		ApplyLevel(NewLevel);
+		NotifyFramePaceOverrideIfChanged();
 	}
+}
+
+void FAdaptiveThermalGovernor::SetActiveInternal(bool bNewActive, bool bAllowBroadcast)
+{
+	if (bIsActive != bNewActive)
+	{
+		bIsActive = bNewActive;
+		if (bAllowBroadcast)
+		{
+			OnActiveChanged.Broadcast(bIsActive);
+		}
+	}
+}
+
+void FAdaptiveThermalGovernor::BroadcastLevelChangeWithDeferredOverride(EThermalGovernorLevel OldLevel, EThermalGovernorLevel NewLevel)
+{
+	const bool bPrevDefer = bDeferFramePaceOverrideBroadcast;
+	bDeferFramePaceOverrideBroadcast = true;
+	bFramePaceMutatedDuringDefer = false;
+	OnLevelChanged.Broadcast(OldLevel, NewLevel);
+	bDeferFramePaceOverrideBroadcast = bPrevDefer;
+	NotifyFramePaceOverrideIfChanged();
 }
 
 void FAdaptiveThermalGovernor::ResetToNominal()
 {
 	const EThermalGovernorLevel OldLevel = StateMachine.GetCurrentLevel();
+	const bool bWasActive = bIsActive;
 	StateMachine.Reset();
+	LastSample = FThermalGovernorSample();
 	RestoreAllActuators();
 	bIsActive = false;
 	if (OldLevel != EThermalGovernorLevel::Nominal)
 	{
-		OnLevelChanged.Broadcast(OldLevel, EThermalGovernorLevel::Nominal);
+		BroadcastLevelChangeWithDeferredOverride(OldLevel, EThermalGovernorLevel::Nominal);
+	}
+	else
+	{
+		NotifyFramePaceOverrideIfChanged();
+	}
+	if (bWasActive)
+	{
+		OnActiveChanged.Broadcast(false);
 	}
 }
 
@@ -1772,8 +1823,599 @@ void FAdaptiveThermalGovernor::ApplyLevelForTesting(EThermalGovernorLevel Target
 	ApplyLevel(TargetLevel);
 	if (TargetLevel != OldLevel)
 	{
-		OnLevelChanged.Broadcast(OldLevel, TargetLevel);
+		BroadcastLevelChangeWithDeferredOverride(OldLevel, TargetLevel);
 	}
+	else
+	{
+		NotifyFramePaceOverrideIfChanged();
+	}
+}
+
+namespace
+{
+#if WITH_APPLICATION_CORE
+	static int32 GetMaxFPSCVarRoundedInt()
+	{
+		if (IConsoleVariable* MaxFpsVar = IConsoleManager::Get().FindConsoleVariable(TEXT("t.MaxFPS")))
+		{
+			const float Val = MaxFpsVar->GetFloat();
+			if (FMath::IsFinite(Val) && Val > 0.0f)
+			{
+				return FMath::RoundToInt(Val);
+			}
+		}
+		return 0;
+	}
+#endif
+
+#if WITH_APPLICATION_CORE && PLATFORM_ANDROID
+	static bool IsAndroidFramePaceSupported(int32 QueryFramePace)
+	{
+		// Android Swappy/Vulkan SupportsFramePaceInternal computes (Rate % QueryFramePace), so <= 0 is invalid/UB.
+		if (QueryFramePace <= 0 || !FAndroidPlatformRHIFramePacer::IsEnabled())
+		{
+			return false;
+		}
+		return FPlatformRHIFramePacer::SupportsFramePace(QueryFramePace);
+	}
+
+	static bool IsAndroidLegacySyncIntervalLockedByConsole()
+	{
+		if (FAndroidPlatformRHIFramePacer::CVarUseSwappyForFramePacing.GetValueOnGameThread() == 0)
+		{
+			if (IConsoleVariable* SyncVar = IConsoleManager::Get().FindConsoleVariable(TEXT("rhi.SyncInterval")))
+			{
+				return (SyncVar->GetFlags() & ECVF_SetByMask) >= ECVF_SetByConsole;
+			}
+		}
+		return false;
+	}
+#endif
+
+#if WITH_APPLICATION_CORE && PLATFORM_IOS
+	static int32 GetIOSLiveFramePace()
+	{
+		int32 Pace = 0;
+		if (IConsoleVariable* PrefVar = IConsoleManager::Get().FindConsoleVariable(TEXT("ios.PreferredFrameRate")))
+		{
+			if (PrefVar->GetInt() > 0)
+			{
+				Pace = FIOSPlatformRHIFramePacer::GetFramePace();
+			}
+		}
+		if (Pace <= 0)
+		{
+			// Avoid reading non-atomic FIOSPlatformRHIFramePacer::Pace (mutated asynchronously on CADisplayLink thread).
+			// When r.VSync or ios.PresentPacing is active, GetFramePace() reads rhi.SyncInterval on GameThread;
+			// otherwise derive from init-once immutable MinFrameInterval (respects IOSRuntimeSettings.FrameRateLock=PUFRL_30).
+			bool bUsesSyncInterval = false;
+			if (IConsoleVariable* VSyncVar = IConsoleManager::Get().FindConsoleVariable(TEXT("r.VSync")))
+			{
+				bUsesSyncInterval = (VSyncVar->GetInt() > 0);
+			}
+			if (!bUsesSyncInterval)
+			{
+				if (IConsoleVariable* PresentVar = IConsoleManager::Get().FindConsoleVariable(TEXT("ios.PresentPacing")))
+				{
+					bUsesSyncInterval = (PresentVar->GetInt() > 0);
+				}
+			}
+			if (bUsesSyncInterval)
+			{
+				Pace = FIOSPlatformRHIFramePacer::GetFramePace();
+			}
+			else if (FIOSPlatformRHIFramePacer::IsEnabled())
+			{
+				const uint32 MaxRefresh = FIOSPlatformRHIFramePacer::GetMaxRefreshRate();
+				if (MaxRefresh > 0)
+				{
+					Pace = static_cast<int32>(MaxRefresh / FMath::Max<uint32>(1u, FIOSPlatformRHIFramePacer::MinFrameInterval));
+				}
+			}
+		}
+		const int32 MaxFps = GetMaxFPSCVarRoundedInt();
+		if (MaxFps > 0 && (Pace <= 0 || MaxFps < Pace))
+		{
+			Pace = MaxFps;
+		}
+		return Pace;
+	}
+#endif
+}
+
+int32 FAdaptiveThermalGovernor::GetEffectiveFramePace() const
+{
+#if WITH_APPLICATION_CORE
+#if PLATFORM_ANDROID
+	int32 Pace = FPlatformRHIFramePacer::GetFramePace();
+	const int32 MaxFps = GetMaxFPSCVarRoundedInt();
+	if (MaxFps > 0 && (Pace <= 0 || MaxFps < Pace))
+	{
+		Pace = MaxFps;
+	}
+	return Pace;
+#elif PLATFORM_IOS
+	return GetIOSLiveFramePace();
+#else
+	// Desktop (macOS / Windows / Linux): t.MaxFPS is the universal presenter-independent cap.
+	// On Windows/Linux when t.MaxFPS == 0 (uncapped) and r.VSync > 0, report the VSync frame pace.
+	const int32 MaxFps = GetMaxFPSCVarRoundedInt();
+	if (MaxFps > 0)
+	{
+		return MaxFps;
+	}
+#if !PLATFORM_MAC
+	if (IConsoleVariable* VSyncVar = IConsoleManager::Get().FindConsoleVariable(TEXT("r.VSync")))
+	{
+		if (VSyncVar->GetInt() > 0)
+		{
+			return FPlatformRHIFramePacer::GetFramePace();
+		}
+	}
+#endif
+	return 0;
+#endif
+#else
+	return 0;
+#endif
+}
+
+int32 FAdaptiveThermalGovernor::SetTargetFramePace(int32 TargetFramePace)
+{
+#if WITH_APPLICATION_CORE
+	if (TargetFramePace < 0 || IsRunningDedicatedServer())
+	{
+		return GetEffectiveFramePace();
+	}
+
+	const bool bEmergencyClampActive =
+		(StateMachine.GetCurrentLevel() == EThermalGovernorLevel::Emergency)
+		&& (CVarThermalGovernorAllowFramePaceStepDown.GetValueOnGameThread() != 0);
+	const int32 RequestedEmergencyPace = FMath::Clamp(CVarThermalGovernorEmergencyFramePace.GetValueOnGameThread(), 20, 60);
+
+#if PLATFORM_ANDROID
+	if (!IsAndroidFramePaceSupported(TargetFramePace))
+	{
+		return GetEffectiveFramePace();
+	}
+
+	if (!bEmergencyClampActive)
+	{
+		const int32 AppliedPace = FPlatformRHIFramePacer::SetFramePace(TargetFramePace);
+		if (AppliedPace > 0)
+		{
+			bModifiedFramePace = false;
+			BaselineFramePace = 0;
+			AppliedEmergencyFramePace = 0;
+			LastRequestedEmergencyPace = 0;
+			LastRejectedEmergencyPace = 0;
+			bSavedAndroidSyncInterval = false;
+			SavedAndroidSyncInterval = 0;
+			NotifyFramePaceOverrideIfChanged();
+		}
+		return GetEffectiveFramePace();
+	}
+
+	// Case A: Player explicitly selected a finite target <= emergency cap (e.g. switched Settings 60 -> 30 or 20).
+	if (TargetFramePace <= RequestedEmergencyPace)
+	{
+		const int32 AppliedPace = FPlatformRHIFramePacer::SetFramePace(TargetFramePace);
+		if (AppliedPace > 0)
+		{
+			bModifiedFramePace = false;
+			BaselineFramePace = 0;
+			AppliedEmergencyFramePace = 0;
+			LastRequestedEmergencyPace = 0;
+			LastRejectedEmergencyPace = 0;
+			bSavedAndroidSyncInterval = false;
+			SavedAndroidSyncInterval = 0;
+			NotifyFramePaceOverrideIfChanged();
+		}
+		return GetEffectiveFramePace();
+	}
+
+	// Case C: Player selected a target > emergency cap (e.g. 60/90/120 FPS) while hot in Emergency.
+	const int32 MaxFpsCap = GetMaxFPSCVarRoundedInt();
+	if ((MaxFpsCap > 0 && MaxFpsCap <= RequestedEmergencyPace) || IsAndroidLegacySyncIntervalLockedByConsole())
+	{
+		FPlatformRHIFramePacer::SetFramePace(TargetFramePace);
+		bModifiedFramePace = false;
+		BaselineFramePace = 0;
+		AppliedEmergencyFramePace = 0;
+		LastRequestedEmergencyPace = 0;
+		bSavedAndroidSyncInterval = false;
+		SavedAndroidSyncInterval = 0;
+		NotifyFramePaceOverrideIfChanged();
+		return GetEffectiveFramePace();
+	}
+
+	const bool bExistingClampStillValid =
+		bModifiedFramePace
+		&& (FPlatformRHIFramePacer::GetFramePace() == AppliedEmergencyFramePace)
+		&& (AppliedEmergencyFramePace > 0)
+		&& (AppliedEmergencyFramePace < TargetFramePace);
+
+	bool bRequestedEmergencySupported = false;
+	if (!bExistingClampStillValid || RequestedEmergencyPace != LastRequestedEmergencyPace)
+	{
+		if (RequestedEmergencyPace != LastRejectedEmergencyPace)
+		{
+			bRequestedEmergencySupported = IsAndroidFramePaceSupported(RequestedEmergencyPace);
+			if (!bRequestedEmergencySupported)
+			{
+				LastRejectedEmergencyPace = RequestedEmergencyPace;
+			}
+		}
+	}
+
+	if (bExistingClampStillValid && !bRequestedEmergencySupported)
+	{
+		if (BaselineFramePace != TargetFramePace)
+		{
+			BaselineFramePace = TargetFramePace;
+			NotifyFramePaceOverrideIfChanged();
+		}
+		return GetEffectiveFramePace();
+	}
+
+	if (bRequestedEmergencySupported)
+	{
+		if (!bSavedAndroidSyncInterval)
+		{
+			if (IConsoleVariable* SyncVar = IConsoleManager::Get().FindConsoleVariable(TEXT("rhi.SyncInterval")))
+			{
+				SavedAndroidSyncInterval = SyncVar->GetInt();
+				bSavedAndroidSyncInterval = true;
+			}
+		}
+		const int32 PriorPace = FPlatformRHIFramePacer::GetFramePace();
+		const int32 AppliedPace = FPlatformRHIFramePacer::SetFramePace(RequestedEmergencyPace);
+		const int32 ObservedPace = FPlatformRHIFramePacer::GetFramePace();
+		if (AppliedPace > 0 && ObservedPace > 0 && ObservedPace < TargetFramePace)
+		{
+			BaselineFramePace = TargetFramePace;
+			AppliedEmergencyFramePace = ObservedPace;
+			LastRequestedEmergencyPace = RequestedEmergencyPace;
+			LastRejectedEmergencyPace = 0;
+			bModifiedFramePace = true;
+			NotifyFramePaceOverrideIfChanged();
+			return GetEffectiveFramePace();
+		}
+		LastRejectedEmergencyPace = RequestedEmergencyPace;
+		if (ObservedPace != PriorPace && PriorPace > 0 && IsAndroidFramePaceSupported(PriorPace))
+		{
+			FPlatformRHIFramePacer::SetFramePace(PriorPace);
+		}
+		if (bExistingClampStillValid)
+		{
+			if (BaselineFramePace != TargetFramePace)
+			{
+				BaselineFramePace = TargetFramePace;
+				NotifyFramePaceOverrideIfChanged();
+			}
+			return GetEffectiveFramePace();
+		}
+	}
+
+	bModifiedFramePace = false;
+	BaselineFramePace = 0;
+	AppliedEmergencyFramePace = 0;
+	LastRequestedEmergencyPace = 0;
+	bSavedAndroidSyncInterval = false;
+	SavedAndroidSyncInterval = 0;
+	FPlatformRHIFramePacer::SetFramePace(TargetFramePace);
+	NotifyFramePaceOverrideIfChanged();
+	return GetEffectiveFramePace();
+
+#elif PLATFORM_IOS
+	// iOS CADisplayLink requires positive FPS targets (0 means default FrameRateLock, not unpaced).
+	if (TargetFramePace <= 0)
+	{
+		return GetEffectiveFramePace();
+	}
+
+	IConsoleVariable* IosPrefVar = SavedIOSPreferredFrameRate.CVar
+		? SavedIOSPreferredFrameRate.CVar
+		: IConsoleManager::Get().FindConsoleVariable(TEXT("ios.PreferredFrameRate"));
+	if (!IosPrefVar)
+	{
+		return GetEffectiveFramePace();
+	}
+
+	const uint32 CurrentSetBy = IosPrefVar->GetFlags() & ECVF_SetByMask;
+	if ((!SavedIOSPreferredFrameRate.bModified && CurrentSetBy > ECVF_SetByGameOverride)
+		|| (SavedIOSPreferredFrameRate.bModified && CurrentSetBy >= ECVF_SetByConsole))
+	{
+		return GetEffectiveFramePace();
+	}
+
+	const bool bHadActiveOverride = SavedIOSPreferredFrameRate.bModified;
+	const int32 PrevEmergencyApplied = AppliedEmergencyFramePace;
+	if (bHadActiveOverride)
+	{
+		RestoreSlot(SavedIOSPreferredFrameRate);
+		if ((IosPrefVar->GetFlags() & ECVF_SetByMask) > ECVF_SetByGameOverride)
+		{
+			// Underlying priority (e.g. ConsoleVariables.ini / Hotfix / Preview) outranks GameOverride;
+			// preserve the existing Emergency clamp cleanly instead of dropping protection.
+			if (bEmergencyClampActive && PrevEmergencyApplied > 0)
+			{
+				SnapshotAndSetInt(SavedIOSPreferredFrameRate, TEXT("ios.PreferredFrameRate"), PrevEmergencyApplied);
+				if (SavedIOSPreferredFrameRate.bModified && IosPrefVar->GetInt() != PrevEmergencyApplied)
+				{
+					RestoreSlot(SavedIOSPreferredFrameRate);
+				}
+			}
+			if (!SavedIOSPreferredFrameRate.bModified)
+			{
+				bModifiedFramePace = false;
+				BaselineFramePace = 0;
+				AppliedEmergencyFramePace = 0;
+				LastRequestedEmergencyPace = 0;
+				LastRejectedEmergencyPace = 0;
+				NotifyFramePaceOverrideIfChanged();
+			}
+			return GetEffectiveFramePace();
+		}
+	}
+
+	const int32 MaxFpsCap = GetMaxFPSCVarRoundedInt();
+	const bool bAlreadyCappedByMaxFPS = (MaxFpsCap > 0 && MaxFpsCap <= RequestedEmergencyPace);
+
+	if (!bEmergencyClampActive || TargetFramePace <= RequestedEmergencyPace || bAlreadyCappedByMaxFPS || !FIOSPlatformRHIFramePacer::IsEnabled())
+	{
+		IosPrefVar->Set(TargetFramePace, ECVF_SetByGameOverride);
+		bModifiedFramePace = false;
+		BaselineFramePace = 0;
+		AppliedEmergencyFramePace = 0;
+		LastRequestedEmergencyPace = 0;
+		LastRejectedEmergencyPace = 0;
+		NotifyFramePaceOverrideIfChanged();
+		return GetEffectiveFramePace();
+	}
+
+	// Emergency active and player selected TargetFramePace > RequestedEmergencyPace:
+	// Update underlying GameOverride baseline, then re-layer ECVF_SetByTemp emergency cap.
+	IosPrefVar->Set(TargetFramePace, ECVF_SetByGameOverride);
+	const int32 EffectiveTarget = GetIOSLiveFramePace();
+	if (EffectiveTarget > RequestedEmergencyPace)
+	{
+		SnapshotAndSetInt(SavedIOSPreferredFrameRate, TEXT("ios.PreferredFrameRate"), RequestedEmergencyPace);
+		if (SavedIOSPreferredFrameRate.bModified && IosPrefVar->GetInt() == RequestedEmergencyPace)
+		{
+			BaselineFramePace = EffectiveTarget;
+			AppliedEmergencyFramePace = RequestedEmergencyPace;
+			LastRequestedEmergencyPace = RequestedEmergencyPace;
+			LastRejectedEmergencyPace = 0;
+			bModifiedFramePace = true;
+			NotifyFramePaceOverrideIfChanged();
+			return GetEffectiveFramePace();
+		}
+		RestoreSlot(SavedIOSPreferredFrameRate);
+	}
+
+	bModifiedFramePace = false;
+	BaselineFramePace = 0;
+	AppliedEmergencyFramePace = 0;
+	LastRequestedEmergencyPace = 0;
+	NotifyFramePaceOverrideIfChanged();
+	return GetEffectiveFramePace();
+
+#else
+	// Desktop (macOS / Windows / Linux): drive t.MaxFPS cleanly via ECVF_SetByGameOverride + ECVF_SetByTemp.
+	IConsoleVariable* MaxFpsVar = SavedMaxFPS.CVar
+		? SavedMaxFPS.CVar
+		: IConsoleManager::Get().FindConsoleVariable(TEXT("t.MaxFPS"));
+	if (!MaxFpsVar)
+	{
+		return GetEffectiveFramePace();
+	}
+
+	const uint32 CurrentSetBy = MaxFpsVar->GetFlags() & ECVF_SetByMask;
+	if ((!SavedMaxFPS.bModified && CurrentSetBy > ECVF_SetByGameOverride)
+		|| (SavedMaxFPS.bModified && CurrentSetBy >= ECVF_SetByConsole))
+	{
+		return GetEffectiveFramePace();
+	}
+
+	const bool bHadActiveOverride = SavedMaxFPS.bModified;
+	const int32 PrevEmergencyApplied = AppliedEmergencyFramePace;
+	if (bHadActiveOverride)
+	{
+		RestoreSlot(SavedMaxFPS);
+		if ((MaxFpsVar->GetFlags() & ECVF_SetByMask) > ECVF_SetByGameOverride)
+		{
+			// Underlying priority (e.g. ConsoleVariables.ini / Hotfix / Preview) outranks GameOverride;
+			// preserve the existing Emergency clamp cleanly instead of dropping protection.
+			if (bEmergencyClampActive && PrevEmergencyApplied > 0)
+			{
+				SnapshotAndSetFloat(SavedMaxFPS, TEXT("t.MaxFPS"), static_cast<float>(PrevEmergencyApplied));
+				if (SavedMaxFPS.bModified && FMath::RoundToInt(MaxFpsVar->GetFloat()) != PrevEmergencyApplied)
+				{
+					RestoreSlot(SavedMaxFPS);
+				}
+			}
+			if (!SavedMaxFPS.bModified)
+			{
+				bModifiedFramePace = false;
+				BaselineFramePace = 0;
+				AppliedEmergencyFramePace = 0;
+				LastRequestedEmergencyPace = 0;
+				LastRejectedEmergencyPace = 0;
+				NotifyFramePaceOverrideIfChanged();
+			}
+			return GetEffectiveFramePace();
+		}
+	}
+
+	if (!bEmergencyClampActive || (TargetFramePace > 0 && TargetFramePace <= RequestedEmergencyPace))
+	{
+		MaxFpsVar->Set(static_cast<float>(TargetFramePace), ECVF_SetByGameOverride);
+		bModifiedFramePace = false;
+		BaselineFramePace = 0;
+		AppliedEmergencyFramePace = 0;
+		LastRequestedEmergencyPace = 0;
+		LastRejectedEmergencyPace = 0;
+		NotifyFramePaceOverrideIfChanged();
+		return GetEffectiveFramePace();
+	}
+
+	// Emergency active and player selected TargetFramePace == 0 (uncapped) or > RequestedEmergencyPace:
+	// Update underlying GameOverride baseline and enforce ECVF_SetByTemp cap until cooldown.
+	MaxFpsVar->Set(static_cast<float>(TargetFramePace), ECVF_SetByGameOverride);
+	const int32 EffectiveBaseline = GetMaxFPSCVarRoundedInt();
+	const int32 LiveEffective = GetEffectiveFramePace();
+	if (LiveEffective == 0 || LiveEffective > RequestedEmergencyPace)
+	{
+		SnapshotAndSetFloat(SavedMaxFPS, TEXT("t.MaxFPS"), static_cast<float>(RequestedEmergencyPace));
+		if (SavedMaxFPS.bModified && FMath::RoundToInt(MaxFpsVar->GetFloat()) == RequestedEmergencyPace)
+		{
+			BaselineFramePace = EffectiveBaseline;
+			AppliedEmergencyFramePace = RequestedEmergencyPace;
+			LastRequestedEmergencyPace = RequestedEmergencyPace;
+			LastRejectedEmergencyPace = 0;
+			bModifiedFramePace = true;
+			NotifyFramePaceOverrideIfChanged();
+			return GetEffectiveFramePace();
+		}
+		RestoreSlot(SavedMaxFPS);
+	}
+	bModifiedFramePace = false;
+	BaselineFramePace = 0;
+	AppliedEmergencyFramePace = 0;
+	LastRequestedEmergencyPace = 0;
+	NotifyFramePaceOverrideIfChanged();
+	return GetEffectiveFramePace();
+#endif
+#else
+	(void)TargetFramePace;
+	return 0;
+#endif
+}
+
+void FAdaptiveThermalGovernor::NotifyFramePaceOverrideIfChanged()
+{
+	if (bDeferFramePaceOverrideBroadcast)
+	{
+		bFramePaceMutatedDuringDefer = true;
+		return;
+	}
+	if (bIsBroadcastingFramePaceOverride)
+	{
+		return;
+	}
+
+	bIsBroadcastingFramePaceOverride = true;
+	constexpr int32 MaxBroadcastPasses = 8;
+	int32 Pass = 0;
+	for (; Pass < MaxBroadcastPasses; ++Pass)
+	{
+		const bool bNowReduced = bModifiedFramePace;
+		const int32 NowBaseline = bModifiedFramePace ? BaselineFramePace : 0;
+		const int32 NowEmergency = bModifiedFramePace ? AppliedEmergencyFramePace : 0;
+		const bool bForceDeferredSync = (Pass == 0) && bFramePaceMutatedDuringDefer;
+		bFramePaceMutatedDuringDefer = false;
+
+		if (!bForceDeferredSync
+			&& bNowReduced == bLastNotifiedFramePaceReduced
+			&& NowBaseline == LastNotifiedBaselineFramePace
+			&& NowEmergency == LastNotifiedEmergencyFramePace)
+		{
+			break;
+		}
+
+		bLastNotifiedFramePaceReduced = bNowReduced;
+		LastNotifiedBaselineFramePace = NowBaseline;
+		LastNotifiedEmergencyFramePace = NowEmergency;
+		OnFramePaceOverrideChanged.Broadcast(bNowReduced, NowBaseline, NowEmergency);
+	}
+	if (Pass == MaxBroadcastPasses)
+	{
+		const bool bFinalReduced = bModifiedFramePace;
+		const int32 FinalBaseline = bModifiedFramePace ? BaselineFramePace : 0;
+		const int32 FinalEmergency = bModifiedFramePace ? AppliedEmergencyFramePace : 0;
+		if (bFinalReduced != bLastNotifiedFramePaceReduced
+			|| FinalBaseline != LastNotifiedBaselineFramePace
+			|| FinalEmergency != LastNotifiedEmergencyFramePace)
+		{
+			UE_LOG(LogThermalGovernor, Warning, TEXT("ThermalGovernor: OnFramePaceOverrideChanged hit %d-pass re-entrancy cap; resyncing cache to live state."), MaxBroadcastPasses);
+			bLastNotifiedFramePaceReduced = bFinalReduced;
+			LastNotifiedBaselineFramePace = FinalBaseline;
+			LastNotifiedEmergencyFramePace = FinalEmergency;
+		}
+	}
+	bIsBroadcastingFramePaceOverride = false;
+}
+
+void FAdaptiveThermalGovernor::RestoreFramePaceActuator()
+{
+#if WITH_APPLICATION_CORE
+	LastRejectedEmergencyPace = 0;
+#if PLATFORM_ANDROID
+	if (bModifiedFramePace)
+	{
+		const int32 LivePace = FPlatformRHIFramePacer::GetFramePace();
+		// Only restore BaselineFramePace if nothing external overrode the platform pace behind our back.
+		if (BaselineFramePace > 0 && LivePace == AppliedEmergencyFramePace)
+		{
+			int32 RestorePace = 0;
+			if (IsAndroidFramePaceSupported(BaselineFramePace))
+			{
+				RestorePace = BaselineFramePace;
+			}
+			else
+			{
+				// Display refresh capability shrunk while hot (e.g. foldable closed / Battery Saver dropped 120Hz -> 60Hz).
+				// Pick highest supported fallback below BaselineFramePace rather than passing unsupported pace (which zeroes InternalFramePace).
+				static constexpr int32 FallbackPaces[] = { 90, 60, 45 };
+				for (int32 Candidate : FallbackPaces)
+				{
+					if (Candidate < BaselineFramePace && Candidate > AppliedEmergencyFramePace && IsAndroidFramePaceSupported(Candidate))
+					{
+						RestorePace = Candidate;
+						break;
+					}
+				}
+			}
+
+			if (RestorePace > 0)
+			{
+				FPlatformRHIFramePacer::SetFramePace(RestorePace);
+				// On 90Hz/120Hz/45Hz baselines, SetFramePaceToSyncInterval(RestorePace) leaves stale rhi.SyncInterval=2
+				// because generic MaxRefreshRate=60 isn't divisible by RestorePace. Restore original SyncInterval cleanly.
+				if (bSavedAndroidSyncInterval && (60 % RestorePace) != 0)
+				{
+					if (IConsoleVariable* SyncVar = IConsoleManager::Get().FindConsoleVariable(TEXT("rhi.SyncInterval")))
+					{
+						if ((SyncVar->GetFlags() & ECVF_SetByMask) < ECVF_SetByConsole)
+						{
+							SyncVar->Set(SavedAndroidSyncInterval, ECVF_SetByCode);
+						}
+					}
+				}
+			}
+		}
+		bModifiedFramePace = false;
+		BaselineFramePace = 0;
+		AppliedEmergencyFramePace = 0;
+		LastRequestedEmergencyPace = 0;
+		bSavedAndroidSyncInterval = false;
+		SavedAndroidSyncInterval = 0;
+	}
+#elif PLATFORM_IOS
+	RestoreSlot(SavedIOSPreferredFrameRate);
+	bModifiedFramePace = false;
+	BaselineFramePace = 0;
+	AppliedEmergencyFramePace = 0;
+	LastRequestedEmergencyPace = 0;
+#else
+	RestoreSlot(SavedMaxFPS);
+	bModifiedFramePace = false;
+	BaselineFramePace = 0;
+	AppliedEmergencyFramePace = 0;
+	LastRequestedEmergencyPace = 0;
+#endif
+#endif
 }
 
 namespace
@@ -1892,14 +2534,7 @@ void FAdaptiveThermalGovernor::RestoreAllActuators()
 	}
 #endif
 
-#if WITH_APPLICATION_CORE
-	if (bModifiedFramePace)
-	{
-		FPlatformRHIFramePacer::SetFramePace(BaselineFramePace);
-		bModifiedFramePace = false;
-		BaselineFramePace = 0;
-	}
-#endif
+	RestoreFramePaceActuator();
 }
 
 void FAdaptiveThermalGovernor::ApplyLevel(EThermalGovernorLevel NewLevel)
@@ -2028,38 +2663,272 @@ void FAdaptiveThermalGovernor::ApplyLevel(EThermalGovernorLevel NewLevel)
 	(void)bPrevApplePowerEff;
 #endif
 
-	// 5. Smooth emergency frame-pace step-down (Level 3 only, only when baseline pace is known & strictly higher)
+	// 5. Smooth emergency frame-pace step-down (Level 3 only, platform-truthful actuator)
 #if WITH_APPLICATION_CORE
 	if (NewLevel == EThermalGovernorLevel::Emergency && CVarThermalGovernorAllowFramePaceStepDown.GetValueOnGameThread() != 0)
 	{
-		if (!bModifiedFramePace)
-		{
-			BaselineFramePace = FPlatformRHIFramePacer::GetFramePace();
-		}
 		const int32 RequestedEmergencyPace = FMath::Clamp(CVarThermalGovernorEmergencyFramePace.GetValueOnGameThread(), 20, 60);
-		if (BaselineFramePace > RequestedEmergencyPace && !bModifiedFramePace)
+
+#if PLATFORM_ANDROID
+		const int32 MaxFpsCap = GetMaxFPSCVarRoundedInt();
+		if ((MaxFpsCap > 0 && MaxFpsCap <= RequestedEmergencyPace) || IsAndroidLegacySyncIntervalLockedByConsole())
 		{
-			const int32 AppliedPace = FPlatformRHIFramePacer::SetFramePace(RequestedEmergencyPace);
-			if (AppliedPace > 0 && AppliedPace < BaselineFramePace)
+			if (bModifiedFramePace)
 			{
-				bModifiedFramePace = true;
-			}
-			else if (AppliedPace == 0 && BaselineFramePace > 0)
-			{
-				// Restore immediately if the platform rejected the requested emergency pace
-				FPlatformRHIFramePacer::SetFramePace(BaselineFramePace);
-				BaselineFramePace = 0;
+				RestoreFramePaceActuator();
 			}
 		}
+		else
+		{
+			const int32 LivePace = FPlatformRHIFramePacer::GetFramePace();
+			if (!bModifiedFramePace)
+			{
+				if (LivePace > RequestedEmergencyPace && RequestedEmergencyPace != LastRejectedEmergencyPace)
+				{
+					if (IsAndroidFramePaceSupported(RequestedEmergencyPace))
+					{
+						if (!bSavedAndroidSyncInterval)
+						{
+							if (IConsoleVariable* SyncVar = IConsoleManager::Get().FindConsoleVariable(TEXT("rhi.SyncInterval")))
+							{
+								SavedAndroidSyncInterval = SyncVar->GetInt();
+								bSavedAndroidSyncInterval = true;
+							}
+						}
+						const int32 AppliedPace = FPlatformRHIFramePacer::SetFramePace(RequestedEmergencyPace);
+						const int32 ObservedPace = FPlatformRHIFramePacer::GetFramePace();
+						if (AppliedPace > 0 && ObservedPace > 0 && ObservedPace < LivePace)
+						{
+							BaselineFramePace = LivePace;
+							AppliedEmergencyFramePace = ObservedPace;
+							LastRequestedEmergencyPace = RequestedEmergencyPace;
+							LastRejectedEmergencyPace = 0;
+							bModifiedFramePace = true;
+						}
+						else
+						{
+							LastRejectedEmergencyPace = RequestedEmergencyPace;
+							bSavedAndroidSyncInterval = false;
+							SavedAndroidSyncInterval = 0;
+							if (ObservedPace != LivePace && LivePace > 0 && IsAndroidFramePaceSupported(LivePace))
+							{
+								FPlatformRHIFramePacer::SetFramePace(LivePace);
+							}
+						}
+					}
+					else
+					{
+						LastRejectedEmergencyPace = RequestedEmergencyPace;
+					}
+				}
+			}
+			else if (LivePace != AppliedEmergencyFramePace)
+			{
+				if (LivePace <= 0 || LivePace <= RequestedEmergencyPace)
+				{
+					bModifiedFramePace = false;
+					BaselineFramePace = 0;
+					AppliedEmergencyFramePace = 0;
+					LastRequestedEmergencyPace = 0;
+					LastRejectedEmergencyPace = 0;
+					bSavedAndroidSyncInterval = false;
+					SavedAndroidSyncInterval = 0;
+				}
+				else if (RequestedEmergencyPace != LastRejectedEmergencyPace && IsAndroidFramePaceSupported(RequestedEmergencyPace))
+				{
+					const int32 AppliedPace = FPlatformRHIFramePacer::SetFramePace(RequestedEmergencyPace);
+					const int32 ObservedPace = FPlatformRHIFramePacer::GetFramePace();
+					if (AppliedPace > 0 && ObservedPace > 0 && ObservedPace < LivePace)
+					{
+						BaselineFramePace = LivePace;
+						AppliedEmergencyFramePace = ObservedPace;
+						LastRequestedEmergencyPace = RequestedEmergencyPace;
+						LastRejectedEmergencyPace = 0;
+						bModifiedFramePace = true;
+					}
+					else
+					{
+						LastRejectedEmergencyPace = RequestedEmergencyPace;
+						if (ObservedPace != LivePace && IsAndroidFramePaceSupported(LivePace))
+						{
+							FPlatformRHIFramePacer::SetFramePace(LivePace);
+						}
+						bModifiedFramePace = false;
+						BaselineFramePace = 0;
+						AppliedEmergencyFramePace = 0;
+						LastRequestedEmergencyPace = 0;
+						bSavedAndroidSyncInterval = false;
+						SavedAndroidSyncInterval = 0;
+					}
+				}
+				else
+				{
+					if (RequestedEmergencyPace != LastRejectedEmergencyPace)
+					{
+						LastRejectedEmergencyPace = RequestedEmergencyPace;
+					}
+					bModifiedFramePace = false;
+					BaselineFramePace = 0;
+					AppliedEmergencyFramePace = 0;
+					LastRequestedEmergencyPace = 0;
+					bSavedAndroidSyncInterval = false;
+					SavedAndroidSyncInterval = 0;
+				}
+			}
+			else if (RequestedEmergencyPace != LastRequestedEmergencyPace)
+			{
+				if (RequestedEmergencyPace >= BaselineFramePace)
+				{
+					RestoreFramePaceActuator();
+				}
+				else if (RequestedEmergencyPace != LastRejectedEmergencyPace)
+				{
+					if (IsAndroidFramePaceSupported(RequestedEmergencyPace))
+					{
+						const int32 PrevApplied = AppliedEmergencyFramePace;
+						const int32 AppliedPace = FPlatformRHIFramePacer::SetFramePace(RequestedEmergencyPace);
+						const int32 ObservedPace = FPlatformRHIFramePacer::GetFramePace();
+						if (AppliedPace > 0 && ObservedPace > 0 && ObservedPace < BaselineFramePace)
+						{
+							AppliedEmergencyFramePace = ObservedPace;
+							LastRequestedEmergencyPace = RequestedEmergencyPace;
+							LastRejectedEmergencyPace = 0;
+						}
+						else
+						{
+							LastRejectedEmergencyPace = RequestedEmergencyPace;
+							if (ObservedPace != PrevApplied && PrevApplied > 0 && IsAndroidFramePaceSupported(PrevApplied))
+							{
+								FPlatformRHIFramePacer::SetFramePace(PrevApplied);
+							}
+						}
+					}
+					else
+					{
+						LastRejectedEmergencyPace = RequestedEmergencyPace;
+					}
+				}
+			}
+		}
+#elif PLATFORM_IOS
+		IConsoleVariable* IosPrefVar = SavedIOSPreferredFrameRate.CVar
+			? SavedIOSPreferredFrameRate.CVar
+			: IConsoleManager::Get().FindConsoleVariable(TEXT("ios.PreferredFrameRate"));
+		const int32 MaxFpsCap = GetMaxFPSCVarRoundedInt();
+		const bool bBlockedByMaxFPS = (MaxFpsCap > 0 && MaxFpsCap <= RequestedEmergencyPace);
+
+		if (!IosPrefVar || !FIOSPlatformRHIFramePacer::IsEnabled() || bBlockedByMaxFPS)
+		{
+			if (bModifiedFramePace)
+			{
+				RestoreFramePaceActuator();
+			}
+		}
+		else if (!bModifiedFramePace)
+		{
+			const int32 LivePace = GetIOSLiveFramePace();
+			if (LivePace > RequestedEmergencyPace)
+			{
+				SnapshotAndSetInt(SavedIOSPreferredFrameRate, TEXT("ios.PreferredFrameRate"), RequestedEmergencyPace);
+				if (SavedIOSPreferredFrameRate.bModified && IosPrefVar->GetInt() == RequestedEmergencyPace)
+				{
+					BaselineFramePace = LivePace;
+					AppliedEmergencyFramePace = RequestedEmergencyPace;
+					LastRequestedEmergencyPace = RequestedEmergencyPace;
+					bModifiedFramePace = true;
+				}
+				else
+				{
+					RestoreSlot(SavedIOSPreferredFrameRate);
+				}
+			}
+		}
+		else
+		{
+			const uint32 CurrentSetBy = IosPrefVar->GetFlags() & ECVF_SetByMask;
+			if (CurrentSetBy >= ECVF_SetByConsole || IosPrefVar->GetInt() != AppliedEmergencyFramePace)
+			{
+				RestoreFramePaceActuator();
+			}
+			else if (RequestedEmergencyPace != LastRequestedEmergencyPace)
+			{
+				if (RequestedEmergencyPace >= BaselineFramePace)
+				{
+					RestoreFramePaceActuator();
+				}
+				else
+				{
+					SnapshotAndSetInt(SavedIOSPreferredFrameRate, TEXT("ios.PreferredFrameRate"), RequestedEmergencyPace);
+					if (SavedIOSPreferredFrameRate.bModified && IosPrefVar->GetInt() == RequestedEmergencyPace)
+					{
+						AppliedEmergencyFramePace = RequestedEmergencyPace;
+						LastRequestedEmergencyPace = RequestedEmergencyPace;
+					}
+				}
+			}
+		}
+#else
+		// Desktop (macOS / Windows / Linux): cap via t.MaxFPS layered with ECVF_SetByTemp so it works
+		// uniformly across Metal, D3D12, D3D11, Vulkan, VSync on/off, and arbitrary monitor refresh rates.
+		IConsoleVariable* MaxFpsVar = SavedMaxFPS.CVar
+			? SavedMaxFPS.CVar
+			: IConsoleManager::Get().FindConsoleVariable(TEXT("t.MaxFPS"));
+		if (!MaxFpsVar)
+		{
+			if (bModifiedFramePace)
+			{
+				RestoreFramePaceActuator();
+			}
+		}
+		else if (!bModifiedFramePace)
+		{
+			const int32 LiveMaxFPS = GetMaxFPSCVarRoundedInt();
+			const int32 LiveEffective = GetEffectiveFramePace();
+			if (LiveEffective == 0 || LiveEffective > RequestedEmergencyPace)
+			{
+				SnapshotAndSetFloat(SavedMaxFPS, TEXT("t.MaxFPS"), static_cast<float>(RequestedEmergencyPace));
+				if (SavedMaxFPS.bModified && FMath::RoundToInt(MaxFpsVar->GetFloat()) == RequestedEmergencyPace)
+				{
+					BaselineFramePace = LiveMaxFPS;
+					AppliedEmergencyFramePace = RequestedEmergencyPace;
+					LastRequestedEmergencyPace = RequestedEmergencyPace;
+					bModifiedFramePace = true;
+				}
+				else
+				{
+					RestoreSlot(SavedMaxFPS);
+				}
+			}
+		}
+		else
+		{
+			const uint32 CurrentSetBy = MaxFpsVar->GetFlags() & ECVF_SetByMask;
+			if (CurrentSetBy >= ECVF_SetByConsole || FMath::RoundToInt(MaxFpsVar->GetFloat()) != AppliedEmergencyFramePace)
+			{
+				RestoreFramePaceActuator();
+			}
+			else if (RequestedEmergencyPace != LastRequestedEmergencyPace)
+			{
+				if (BaselineFramePace > 0 && RequestedEmergencyPace >= BaselineFramePace)
+				{
+					RestoreFramePaceActuator();
+				}
+				else
+				{
+					SnapshotAndSetFloat(SavedMaxFPS, TEXT("t.MaxFPS"), static_cast<float>(RequestedEmergencyPace));
+					if (SavedMaxFPS.bModified && FMath::RoundToInt(MaxFpsVar->GetFloat()) == RequestedEmergencyPace)
+					{
+						AppliedEmergencyFramePace = RequestedEmergencyPace;
+						LastRequestedEmergencyPace = RequestedEmergencyPace;
+					}
+				}
+			}
+		}
+#endif
 	}
-	else if (bModifiedFramePace)
+	else if (bModifiedFramePace || LastRejectedEmergencyPace != 0)
 	{
-		if (BaselineFramePace > 0)
-		{
-			FPlatformRHIFramePacer::SetFramePace(BaselineFramePace);
-		}
-		bModifiedFramePace = false;
-		BaselineFramePace = 0;
+		RestoreFramePaceActuator();
 	}
 #endif
 }

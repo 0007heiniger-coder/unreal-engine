@@ -117,6 +117,7 @@ UnrealEngine.cpp: Implements the UEngine class and helpers.
 #include "GameFramework/Character.h"
 #include "GameDelegates.h"
 #include "MoviePlayerProxy.h"
+#include "Performance/AdaptiveThermalGovernor.h"
 #include "PhysicsEngine/BodySetup.h"
 #include "Engine/LevelStreamingVolume.h"
 #include "Engine/LevelScriptActor.h"
@@ -11874,6 +11875,25 @@ void UEngine::SetMaxFPS(const float MaxFPS)
 	IConsoleVariable* ConsoleVariable = CVarMaxFPS.AsVariable();
 
 	const EConsoleVariableFlags LastSetReason = (EConsoleVariableFlags)(ConsoleVariable->GetFlags() & ECVF_SetByMask);
+	if (LastSetReason == ECVF_SetByTemp)
+	{
+#if WITH_APPLICATION_CORE && !PLATFORM_ANDROID && !PLATFORM_IOS
+		// When AdaptiveThermalGovernor holds a temporary Emergency cap on t.MaxFPS, route through
+		// SetTargetFramePace() so GameUserSettings updates the underlying baseline cleanly without
+		// echoing an untagged ECVF_SetByTemp entry or desyncing thermal HUD/Settings state.
+		FAdaptiveThermalGovernor& Gov = FAdaptiveThermalGovernor::Get();
+		if (Gov.IsFramePaceReduced())
+		{
+			const int32 RoundedTarget = (FMath::IsFinite(MaxFPS) && MaxFPS > 0.0f) ? FMath::RoundToInt(MaxFPS) : 0;
+			Gov.SetTargetFramePace(RoundedTarget);
+			return;
+		}
+#endif
+		// Never echo ECVF_SetByTemp into an untagged temp entry; write underneath at ECVF_SetByGameOverride.
+		ConsoleVariable->Set(MaxFPS, ECVF_SetByGameOverride);
+		return;
+	}
+
 	const EConsoleVariableFlags ThisSetReason = (LastSetReason == ECVF_SetByConstructor) ? ECVF_SetByScalability : LastSetReason;
 
 	ConsoleVariable->Set(MaxFPS, ThisSetReason);

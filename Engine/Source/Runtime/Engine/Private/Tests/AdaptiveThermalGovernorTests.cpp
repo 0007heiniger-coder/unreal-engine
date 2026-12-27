@@ -2,9 +2,15 @@
 // Use of this file is governed by the Unreal Engine End User License Agreement in LICENSE.txt (https://www.unrealengine.com/eula), unless a custom license from Epic governs your use.
 
 #include "CoreMinimal.h"
+#include "Engine/Engine.h"
 #include "HAL/IConsoleManager.h"
 #include "Misc/AutomationTest.h"
 #include "Performance/AdaptiveThermalGovernor.h"
+#include "Performance/AdaptiveThermalGovernorSubsystem.h"
+
+#if WITH_APPLICATION_CORE
+#include "HAL/PlatformFramePacer.h"
+#endif
 
 #include <limits>
 
@@ -487,6 +493,576 @@ bool FAdaptiveThermalGovernorCVarRestoreTest::RunTest(const FString& Parameters)
 	{
 		TestEqual(TEXT("Lumen update interval restored exactly"), LumenVar->GetString(), OrigLumen);
 	}
+
+	return true;
+}
+
+IMPLEMENT_SIMPLE_AUTOMATION_TEST(
+	FAdaptiveThermalGovernorFramePaceAndSubsystemTest,
+	"System.Engine.Performance.AdaptiveThermalGovernor.FramePaceOverrideAndSubsystem",
+	EAutomationTestFlags_ApplicationContextMask | EAutomationTestFlags::SmokeFilter)
+
+bool FAdaptiveThermalGovernorFramePaceAndSubsystemTest::RunTest(const FString& Parameters)
+{
+	// 1. Verify UAdaptiveThermalGovernorSubsystem, FAdaptiveThermalStatus, and EAdaptiveThermalLevel reflection
+	//    unconditionally (including Dedicated Server / !WITH_APPLICATION_CORE builds).
+	UClass* SubsysClass = UAdaptiveThermalGovernorSubsystem::StaticClass();
+	TestNotNull(TEXT("UAdaptiveThermalGovernorSubsystem UClass exists"), SubsysClass);
+	TestNotNull(TEXT("FAdaptiveThermalStatus UScriptStruct exists"), FAdaptiveThermalStatus::StaticStruct());
+	TestNotNull(TEXT("EAdaptiveThermalLevel UEnum exists"), StaticEnum<EAdaptiveThermalLevel>());
+	if (SubsysClass)
+	{
+#if WITH_EDITORONLY_DATA
+		TestTrue(TEXT("UAdaptiveThermalGovernorSubsystem has BlueprintType metadata"), SubsysClass->GetBoolMetaData(TEXT("BlueprintType")));
+#endif
+		TestNotNull(TEXT("BP GetThermalStatus reflected"), SubsysClass->FindFunctionByName(TEXT("GetThermalStatus")));
+		TestNotNull(TEXT("BP GetCurrentLevel reflected"), SubsysClass->FindFunctionByName(TEXT("GetCurrentLevel")));
+		TestNotNull(TEXT("BP IsFramePaceReduced reflected"), SubsysClass->FindFunctionByName(TEXT("IsFramePaceReduced")));
+		TestNotNull(TEXT("BP GetBaselineFramePace reflected"), SubsysClass->FindFunctionByName(TEXT("GetBaselineFramePace")));
+		TestNotNull(TEXT("BP GetActiveEmergencyFramePace reflected"), SubsysClass->FindFunctionByName(TEXT("GetActiveEmergencyFramePace")));
+		TestNotNull(TEXT("BP GetEffectiveFramePace reflected"), SubsysClass->FindFunctionByName(TEXT("GetEffectiveFramePace")));
+		TestNotNull(TEXT("BP IsGovernorActive reflected"), SubsysClass->FindFunctionByName(TEXT("IsGovernorActive")));
+		TestNotNull(TEXT("BP SetTargetFramePace reflected"), SubsysClass->FindFunctionByName(TEXT("SetTargetFramePace")));
+
+		FProperty* LevelDelProp = SubsysClass->FindPropertyByName(TEXT("OnThermalLevelChanged"));
+		FProperty* StatusDelProp = SubsysClass->FindPropertyByName(TEXT("OnThermalStatusChanged"));
+		TestNotNull(TEXT("BP OnThermalLevelChanged delegate reflected"), LevelDelProp);
+		TestNotNull(TEXT("BP OnThermalStatusChanged delegate reflected"), StatusDelProp);
+		if (LevelDelProp)
+		{
+			TestTrue(TEXT("OnThermalLevelChanged is BlueprintAssignable"), LevelDelProp->HasAnyPropertyFlags(CPF_BlueprintAssignable));
+		}
+		if (StatusDelProp)
+		{
+			TestTrue(TEXT("OnThermalStatusChanged is BlueprintAssignable"), StatusDelProp->HasAnyPropertyFlags(CPF_BlueprintAssignable));
+		}
+	}
+
+	UAdaptiveThermalGovernorSubsystem* Subsystem = GEngine ? GEngine->GetEngineSubsystem<UAdaptiveThermalGovernorSubsystem>() : nullptr;
+	if (GEngine)
+	{
+		TestNotNull(TEXT("GEngine auto-instantiated UAdaptiveThermalGovernorSubsystem"), Subsystem);
+	}
+
+#if WITH_APPLICATION_CORE
+	if (IsRunningDedicatedServer())
+	{
+		return true;
+	}
+
+	IConsoleVariable* AllowStepDownCVar = IConsoleManager::Get().FindConsoleVariable(TEXT("r.ThermalGovernor.AllowFramePaceStepDown"));
+	IConsoleVariable* EmergencyPaceCVar = IConsoleManager::Get().FindConsoleVariable(TEXT("r.ThermalGovernor.EmergencyFramePace"));
+	IConsoleVariable* MaxFpsCVar = IConsoleManager::Get().FindConsoleVariable(TEXT("t.MaxFPS"));
+	if (!TestNotNull(TEXT("AllowFramePaceStepDown CVar exists"), AllowStepDownCVar)
+		|| !TestNotNull(TEXT("EmergencyFramePace CVar exists"), EmergencyPaceCVar)
+		|| !TestNotNull(TEXT("t.MaxFPS CVar exists"), MaxFpsCVar))
+	{
+		return false;
+	}
+
+	// Snapshot host state using tagged ECVF_SetByTemp so Cleanup restores exact original values & SetBy priorities.
+	static const FName TestCVarTag(TEXT("ThermalGovernorUnitTest"));
+	const EConsoleVariableFlags TestTempFlags = static_cast<EConsoleVariableFlags>(ECVF_SetByTemp | ECVF_Set_ReplaceExistingTag);
+	const float OrigMaxFps = MaxFpsCVar->GetFloat();
+	const uint32 OrigMaxFpsSetBy = MaxFpsCVar->GetFlags() & ECVF_SetByMask;
+#if PLATFORM_ANDROID
+	const int32 OrigAndroidFramePace = FAndroidPlatformRHIFramePacer::IsEnabled() ? FPlatformRHIFramePacer::GetFramePace() : 0;
+#elif PLATFORM_IOS
+	IConsoleVariable* IosPrefCVar = IConsoleManager::Get().FindConsoleVariable(TEXT("ios.PreferredFrameRate"));
+	const int32 OrigIosPref = IosPrefCVar ? IosPrefCVar->GetInt() : 0;
+	const uint32 OrigIosPrefSetBy = IosPrefCVar ? (IosPrefCVar->GetFlags() & ECVF_SetByMask) : 0;
+#endif
+
+	FAdaptiveThermalGovernor& Gov = FAdaptiveThermalGovernor::Get();
+	Gov.ResetToNominal();
+
+	// Track delegate firings and strict ordering (OnLevelChanged always strictly precedes OnFramePaceOverrideChanged).
+	int32 LevelChangedCount = 0;
+	int32 OverrideChangedCount = 0;
+	bool bLastOverrideReduced = false;
+	int32 LastOverrideBaseline = -1;
+	int32 LastOverrideEmergency = -1;
+	int32 LastEventSeq = 0;
+	int32 LevelEventSeq = 0;
+	int32 OverrideEventSeq = 0;
+
+	const FDelegateHandle LevelHandle = Gov.OnLevelChanged.AddLambda([&](EThermalGovernorLevel, EThermalGovernorLevel)
+	{
+		++LevelChangedCount;
+		LevelEventSeq = ++LastEventSeq;
+	});
+	const FDelegateHandle OverrideHandle = Gov.OnFramePaceOverrideChanged.AddLambda([&](bool bReduced, int32 Baseline, int32 Emergency)
+	{
+		++OverrideChangedCount;
+		bLastOverrideReduced = bReduced;
+		LastOverrideBaseline = Baseline;
+		LastOverrideEmergency = Emergency;
+		OverrideEventSeq = ++LastEventSeq;
+	});
+
+	int32 SubsystemStatusCount = 0;
+	FAdaptiveThermalStatus LastSubsystemStatus;
+	FDelegateHandle SubsystemStatusHandle;
+	if (Subsystem)
+	{
+		SubsystemStatusHandle = Subsystem->OnThermalStatusChangedNative.AddLambda([&](const FAdaptiveThermalStatus& InStatus)
+		{
+			++SubsystemStatusCount;
+			LastSubsystemStatus = InStatus;
+		});
+	}
+
+	auto Cleanup = [&]()
+	{
+		if (Subsystem && SubsystemStatusHandle.IsValid())
+		{
+			Subsystem->OnThermalStatusChangedNative.Remove(SubsystemStatusHandle);
+			SubsystemStatusHandle.Reset();
+		}
+		Gov.OnLevelChanged.Remove(LevelHandle);
+		Gov.OnFramePaceOverrideChanged.Remove(OverrideHandle);
+		Gov.ResetToNominal();
+		AllowStepDownCVar->Unset(ECVF_SetByTemp, TestCVarTag);
+		EmergencyPaceCVar->Unset(ECVF_SetByTemp, TestCVarTag);
+		if (OrigMaxFpsSetBy < ECVF_SetByConsole)
+		{
+			MaxFpsCVar->Unset(ECVF_SetByConsole);
+		}
+		if (OrigMaxFpsSetBy < ECVF_SetByConsoleVariablesIni)
+		{
+			MaxFpsCVar->Unset(ECVF_SetByConsoleVariablesIni);
+		}
+		if (OrigMaxFpsSetBy < ECVF_SetByGameOverride)
+		{
+			MaxFpsCVar->Unset(ECVF_SetByGameOverride);
+		}
+		else if (OrigMaxFpsSetBy == ECVF_SetByGameOverride)
+		{
+			MaxFpsCVar->Set(OrigMaxFps, ECVF_SetByGameOverride);
+		}
+#if PLATFORM_ANDROID
+		if (OrigAndroidFramePace > 0 && FAndroidPlatformRHIFramePacer::IsEnabled() && FPlatformRHIFramePacer::SupportsFramePace(OrigAndroidFramePace))
+		{
+			FPlatformRHIFramePacer::SetFramePace(OrigAndroidFramePace);
+		}
+#elif PLATFORM_IOS
+		if (IosPrefCVar)
+		{
+			if (OrigIosPrefSetBy < ECVF_SetByGameOverride)
+			{
+				IosPrefCVar->Unset(ECVF_SetByGameOverride);
+			}
+			else if (OrigIosPrefSetBy == ECVF_SetByGameOverride)
+			{
+				IosPrefCVar->Set(OrigIosPref, ECVF_SetByGameOverride);
+			}
+		}
+#endif
+	};
+
+	AllowStepDownCVar->Set(1, TestTempFlags, TestCVarTag);
+	EmergencyPaceCVar->Set(30, TestTempFlags, TestCVarTag);
+
+#if !PLATFORM_ANDROID && !PLATFORM_IOS
+	// Desktop path (macOS / Windows / Linux): exercises t.MaxFPS uniformly regardless of host display refresh rate.
+	if (OrigMaxFpsSetBy <= ECVF_SetByGameOverride)
+	{
+		// 2. Baseline 60 FPS -> EarlyHeadroom / PreCliff stay completely invisible (no FPS reduction).
+		const int32 SubsysCountBeforeNominalSet = SubsystemStatusCount;
+		TestEqual(TEXT("SetTargetFramePace(60) while Nominal applies 60"),
+			Subsystem ? Subsystem->SetTargetFramePace(60) : Gov.SetTargetFramePace(60), 60);
+		TestFalse(TEXT("Nominal is not frame-pace-reduced"), Gov.IsFramePaceReduced());
+		TestEqual(TEXT("Nominal baseline query is 0"), Gov.GetBaselineFramePace(), 0);
+		TestEqual(TEXT("Nominal emergency pace query is 0"), Gov.GetActiveEmergencyFramePace(), 0);
+		TestEqual(TEXT("Nominal effective pace is 60"), Gov.GetEffectiveFramePace(), 60);
+		if (Subsystem)
+		{
+			TestTrue(TEXT("SetTargetFramePace(60) while Nominal notified Subsystem if EffectiveFramePace changed"),
+				SubsystemStatusCount >= SubsysCountBeforeNominalSet);
+			const int32 SubsysCountBeforeNominal30 = SubsystemStatusCount;
+			TestEqual(TEXT("Subsystem SetTargetFramePace(30) while Nominal applies 30"), Subsystem->SetTargetFramePace(30), 30);
+			TestEqual(TEXT("EffectiveFramePace change at Nominal fires OnThermalStatusChanged"), SubsystemStatusCount, SubsysCountBeforeNominal30 + 1);
+			TestEqual(TEXT("Subsystem broadcast reports EffectiveFramePace=30"), LastSubsystemStatus.EffectiveFramePace, 30);
+			TestEqual(TEXT("Restore baseline to 60 for escalation test"), Subsystem->SetTargetFramePace(60), 60);
+		}
+
+		Gov.ApplyLevelForTesting(EThermalGovernorLevel::EarlyHeadroom);
+		TestFalse(TEXT("EarlyHeadroom does NOT reduce frame pace"), Gov.IsFramePaceReduced());
+		TestEqual(TEXT("EarlyHeadroom does not fire OnFramePaceOverrideChanged"), OverrideChangedCount, 0);
+
+		Gov.ApplyLevelForTesting(EThermalGovernorLevel::PreCliff);
+		TestFalse(TEXT("PreCliff does NOT reduce frame pace"), Gov.IsFramePaceReduced());
+		TestEqual(TEXT("PreCliff does not fire OnFramePaceOverrideChanged"), OverrideChangedCount, 0);
+
+		// 3. PreCliff -> Emergency steps down 60 -> 30 and fires OnLevelChanged strictly BEFORE OnFramePaceOverrideChanged.
+		const int32 SubsysCountBeforeEmergency = SubsystemStatusCount;
+		Gov.ApplyLevelForTesting(EThermalGovernorLevel::Emergency);
+		TestTrue(TEXT("Emergency reduces 60 FPS baseline"), Gov.IsFramePaceReduced());
+		TestEqual(TEXT("Saved baseline pace is 60"), Gov.GetBaselineFramePace(), 60);
+		TestEqual(TEXT("Active emergency pace is 30"), Gov.GetActiveEmergencyFramePace(), 30);
+		TestEqual(TEXT("Effective frame pace is 30"), Gov.GetEffectiveFramePace(), 30);
+		TestEqual(TEXT("t.MaxFPS is capped to 30"), FMath::RoundToInt(MaxFpsCVar->GetFloat()), 30);
+		TestEqual(TEXT("Override delegate fired once"), OverrideChangedCount, 1);
+		TestTrue(TEXT("Override delegate payload bReduced=true"), bLastOverrideReduced);
+		TestEqual(TEXT("Override delegate payload Baseline=60"), LastOverrideBaseline, 60);
+		TestEqual(TEXT("Override delegate payload Emergency=30"), LastOverrideEmergency, 30);
+		TestTrue(TEXT("OnLevelChanged fired strictly before OnFramePaceOverrideChanged"), LevelEventSeq > 0 && OverrideEventSeq > LevelEventSeq);
+
+		if (Subsystem)
+		{
+			TestEqual(TEXT("Subsystem OnThermalStatusChanged deduplicated to 1 broadcast on combined transition"),
+				SubsystemStatusCount, SubsysCountBeforeEmergency + 1);
+			TestEqual(TEXT("Subsystem broadcast Level matches Emergency"), LastSubsystemStatus.Level, EAdaptiveThermalLevel::Emergency);
+			TestTrue(TEXT("Subsystem broadcast bIsFramePaceReduced is true"), LastSubsystemStatus.bIsFramePaceReduced);
+			TestEqual(TEXT("Subsystem broadcast BaselineFramePace is 60"), LastSubsystemStatus.BaselineFramePace, 60);
+			TestEqual(TEXT("Subsystem broadcast ActiveEmergencyFramePace is 30"), LastSubsystemStatus.ActiveEmergencyFramePace, 30);
+
+			// Steady Emergency reconciliation emits 0 redundant broadcasts.
+			Gov.ApplyLevelForTesting(EThermalGovernorLevel::Emergency);
+			TestEqual(TEXT("Steady Emergency reconciliation emits 0 redundant broadcasts"),
+				SubsystemStatusCount, SubsysCountBeforeEmergency + 1);
+
+			const FAdaptiveThermalStatus Status = Subsystem->GetThermalStatus();
+			TestEqual(TEXT("Subsystem Level matches Emergency"), Status.Level, EAdaptiveThermalLevel::Emergency);
+			TestTrue(TEXT("Subsystem bIsFramePaceReduced is true"), Status.bIsFramePaceReduced);
+			TestEqual(TEXT("Subsystem BaselineFramePace is 60"), Status.BaselineFramePace, 60);
+			TestEqual(TEXT("Subsystem ActiveEmergencyFramePace is 30"), Status.ActiveEmergencyFramePace, 30);
+			TestEqual(TEXT("Subsystem EffectiveFramePace is 30"), Status.EffectiveFramePace, 30);
+		}
+
+		// 4. Cooldown Emergency -> PreCliff restores baseline 60 FPS and clears override.
+		Gov.ApplyLevelForTesting(EThermalGovernorLevel::PreCliff);
+		TestFalse(TEXT("Cooldown to PreCliff clears IsFramePaceReduced"), Gov.IsFramePaceReduced());
+		TestEqual(TEXT("Cooldown restores t.MaxFPS to 60"), FMath::RoundToInt(MaxFpsCVar->GetFloat()), 60);
+		TestEqual(TEXT("Override delegate fired on restore"), OverrideChangedCount, 2);
+		TestFalse(TEXT("Restore delegate payload bReduced=false"), bLastOverrideReduced);
+		TestEqual(TEXT("Restore delegate payload Baseline=0"), LastOverrideBaseline, 0);
+
+		// 5. Player ALREADY at 30 FPS entering Emergency must NOT falsely report IsFramePaceReduced!
+		Gov.ResetToNominal();
+		const int32 PrevOverrideCount5 = OverrideChangedCount;
+		TestEqual(TEXT("Player sets 30 FPS while Nominal"), Gov.SetTargetFramePace(30), 30);
+		Gov.ApplyLevelForTesting(EThermalGovernorLevel::Emergency);
+		TestFalse(TEXT("Already-30-FPS player does NOT report IsFramePaceReduced"), Gov.IsFramePaceReduced());
+		TestEqual(TEXT("Already-30-FPS player gets Baseline=0"), Gov.GetBaselineFramePace(), 0);
+		TestEqual(TEXT("Already-30-FPS player does not fire override delegate"), OverrideChangedCount, PrevOverrideCount5);
+
+		// 6. While hot in Emergency at 30 FPS, player opens Settings and picks 60 FPS (then 120 FPS):
+		//    Governor keeps 30 FPS while hot, updates Baseline=60 -> 120, and promotes to 120 FPS on cooldown!
+		const int32 ReturnedPaceHot60 = Subsystem ? Subsystem->SetTargetFramePace(60) : Gov.SetTargetFramePace(60);
+		TestEqual(TEXT("SetTargetFramePace(60) while hot keeps effective pace at 30"), ReturnedPaceHot60, 30);
+		TestTrue(TEXT("SetTargetFramePace(60) while hot sets IsFramePaceReduced=true"), Gov.IsFramePaceReduced());
+		TestEqual(TEXT("SetTargetFramePace(60) while hot saves Baseline=60"), Gov.GetBaselineFramePace(), 60);
+		TestEqual(TEXT("SetTargetFramePace(60) while hot sets Active=30"), Gov.GetActiveEmergencyFramePace(), 30);
+		TestEqual(TEXT("SetTargetFramePace(60) while hot fires override delegate"), OverrideChangedCount, PrevOverrideCount5 + 1);
+
+		const int32 ReturnedPaceHot120 = Subsystem ? Subsystem->SetTargetFramePace(120) : Gov.SetTargetFramePace(120);
+		TestEqual(TEXT("SetTargetFramePace(120) while hot keeps effective pace at 30"), ReturnedPaceHot120, 30);
+		TestEqual(TEXT("SetTargetFramePace(120) updates saved Baseline=120"), Gov.GetBaselineFramePace(), 120);
+		TestEqual(TEXT("SetTargetFramePace(120) fires override delegate"), OverrideChangedCount, PrevOverrideCount5 + 2);
+
+		Gov.ApplyLevelForTesting(EThermalGovernorLevel::PreCliff);
+		TestFalse(TEXT("Cooldown promotes to newly requested 120 FPS and clears override"), Gov.IsFramePaceReduced());
+		TestEqual(TEXT("Cooldown applies saved 120 FPS"), FMath::RoundToInt(MaxFpsCVar->GetFloat()), 120);
+
+		// 7. Player at 60 FPS hits Emergency (60 -> 30), then explicitly selects 30 FPS in Settings:
+		//    Override clears immediately, and cooldown preserves the player's explicit 30 FPS!
+		Gov.SetTargetFramePace(60);
+		Gov.ApplyLevelForTesting(EThermalGovernorLevel::Emergency);
+		TestTrue(TEXT("Re-entered Emergency with 60->30 clamp"), Gov.IsFramePaceReduced());
+		const int32 LevelCountBeforeChoice = LevelChangedCount;
+		const int32 OverrideCountBeforeChoice = OverrideChangedCount;
+		const int32 SubsysCountBeforeChoice = SubsystemStatusCount;
+
+		TestEqual(TEXT("Player picks 30 FPS in Settings during Emergency"), Gov.SetTargetFramePace(30), 30);
+		TestFalse(TEXT("Explicit 30 FPS clears IsFramePaceReduced immediately"), Gov.IsFramePaceReduced());
+		TestEqual(TEXT("Explicit 30 FPS does not spuriously fire OnLevelChanged"), LevelChangedCount, LevelCountBeforeChoice);
+		TestEqual(TEXT("Explicit 30 FPS fires OnFramePaceOverrideChanged"), OverrideChangedCount, OverrideCountBeforeChoice + 1);
+		TestFalse(TEXT("Explicit 30 FPS delegate payload bReduced=false"), bLastOverrideReduced);
+		if (Subsystem)
+		{
+			TestEqual(TEXT("Explicit 30 FPS fires Subsystem OnThermalStatusChanged once in-place"), SubsystemStatusCount, SubsysCountBeforeChoice + 1);
+			TestFalse(TEXT("Subsystem broadcast now reports bIsFramePaceReduced=false"), LastSubsystemStatus.bIsFramePaceReduced);
+		}
+
+		Gov.ApplyLevelForTesting(EThermalGovernorLevel::PreCliff);
+		TestEqual(TEXT("Cooldown preserves player's explicit 30 FPS instead of snapping back to 60"), FMath::RoundToInt(MaxFpsCVar->GetFloat()), 30);
+		Gov.ResetToNominal();
+		TestEqual(TEXT("ResetToNominal also preserves player's explicit 30 FPS"), FMath::RoundToInt(MaxFpsCVar->GetFloat()), 30);
+
+		// 8. Negative pace requests must never corrupt active Emergency state.
+		Gov.SetTargetFramePace(60);
+		Gov.ApplyLevelForTesting(EThermalGovernorLevel::Emergency);
+		TestTrue(TEXT("Clamped 60->30 before invalid input check"), Gov.IsFramePaceReduced());
+		TestEqual(TEXT("Negative target pace ignored"), Gov.SetTargetFramePace(-15), 30);
+		TestTrue(TEXT("Negative target pace preserves IsFramePaceReduced"), Gov.IsFramePaceReduced());
+		TestEqual(TEXT("Negative target pace preserves Baseline=60"), Gov.GetBaselineFramePace(), 60);
+
+		// 9. Live CVar toggle AllowFramePaceStepDown=0 while staying in Emergency restores 60 and notifies.
+		const int32 OverrideCountBeforeToggle = OverrideChangedCount;
+		AllowStepDownCVar->Set(0, TestTempFlags, TestCVarTag);
+		Gov.ApplyLevelForTesting(EThermalGovernorLevel::Emergency);
+		TestFalse(TEXT("AllowFramePaceStepDown=0 clears IsFramePaceReduced in-place"), Gov.IsFramePaceReduced());
+		TestEqual(TEXT("AllowFramePaceStepDown=0 restores 60 FPS"), FMath::RoundToInt(MaxFpsCVar->GetFloat()), 60);
+		TestEqual(TEXT("AllowFramePaceStepDown=0 fires override delegate"), OverrideChangedCount, OverrideCountBeforeToggle + 1);
+
+		// Re-enable AllowFramePaceStepDown=1 -> re-clamps 60 -> 30.
+		AllowStepDownCVar->Set(1, TestTempFlags, TestCVarTag);
+		Gov.ApplyLevelForTesting(EThermalGovernorLevel::Emergency);
+		TestTrue(TEXT("Re-enabling AllowFramePaceStepDown re-clamps 60->30"), Gov.IsFramePaceReduced());
+		TestEqual(TEXT("Re-clamped pace is 30"), FMath::RoundToInt(MaxFpsCVar->GetFloat()), 30);
+
+		// 10. Live CVar adjustment EmergencyFramePace 30 -> 20 -> 30 -> 60 while in Emergency reconciles cleanly.
+		EmergencyPaceCVar->Set(20, TestTempFlags, TestCVarTag);
+		Gov.ApplyLevelForTesting(EThermalGovernorLevel::Emergency);
+		TestTrue(TEXT("Live EmergencyFramePace=20 keeps IsFramePaceReduced"), Gov.IsFramePaceReduced());
+		TestEqual(TEXT("Live EmergencyFramePace=20 preserves Baseline=60"), Gov.GetBaselineFramePace(), 60);
+		TestEqual(TEXT("Live EmergencyFramePace=20 updates Active=20"), Gov.GetActiveEmergencyFramePace(), 20);
+		TestEqual(TEXT("t.MaxFPS updated to 20"), FMath::RoundToInt(MaxFpsCVar->GetFloat()), 20);
+
+		EmergencyPaceCVar->Set(60, TestTempFlags, TestCVarTag);
+		Gov.ApplyLevelForTesting(EThermalGovernorLevel::Emergency);
+		TestFalse(TEXT("EmergencyFramePace >= Baseline clears IsFramePaceReduced"), Gov.IsFramePaceReduced());
+		TestEqual(TEXT("EmergencyFramePace >= Baseline restores 60 FPS"), FMath::RoundToInt(MaxFpsCVar->GetFloat()), 60);
+		EmergencyPaceCVar->Set(30, TestTempFlags, TestCVarTag);
+
+		// 11. Desktop uncapped (0): entering Emergency caps uncapped -> 30 (Baseline=0), and choosing 0 while hot keeps 30 until cooldown!
+		Gov.ResetToNominal();
+		Gov.SetTargetFramePace(0);
+		TestEqual(TEXT("Uncapped t.MaxFPS is 0"), FMath::RoundToInt(MaxFpsCVar->GetFloat()), 0);
+		Gov.ApplyLevelForTesting(EThermalGovernorLevel::Emergency);
+		TestTrue(TEXT("Emergency caps uncapped desktop session to 30"), Gov.IsFramePaceReduced());
+		TestEqual(TEXT("Uncapped baseline reports Baseline=0"), Gov.GetBaselineFramePace(), 0);
+		TestEqual(TEXT("Uncapped emergency cap is 30"), Gov.GetActiveEmergencyFramePace(), 30);
+		TestEqual(TEXT("t.MaxFPS is 30"), FMath::RoundToInt(MaxFpsCVar->GetFloat()), 30);
+		Gov.ApplyLevelForTesting(EThermalGovernorLevel::PreCliff);
+		TestFalse(TEXT("Cooldown clears uncapped override"), Gov.IsFramePaceReduced());
+		TestEqual(TEXT("Cooldown restores uncapped t.MaxFPS=0"), FMath::RoundToInt(MaxFpsCVar->GetFloat()), 0);
+
+		Gov.SetTargetFramePace(60);
+		Gov.ApplyLevelForTesting(EThermalGovernorLevel::Emergency);
+		TestEqual(TEXT("Selecting Uncapped (0) while hot keeps 30 FPS thermal protection"), Gov.SetTargetFramePace(0), 30);
+		TestTrue(TEXT("Selecting Uncapped (0) while hot keeps IsFramePaceReduced=true"), Gov.IsFramePaceReduced());
+		TestEqual(TEXT("Selecting Uncapped (0) while hot updates Baseline=0"), Gov.GetBaselineFramePace(), 0);
+		Gov.ApplyLevelForTesting(EThermalGovernorLevel::PreCliff);
+		TestEqual(TEXT("Cooldown restores player's chosen Uncapped (0)"), FMath::RoundToInt(MaxFpsCVar->GetFloat()), 0);
+
+		// 12. Same-frame EmergencyFramePace drop (30 -> 20) + SetTargetFramePace(30) preserves Baseline > Active invariant (30 -> 20).
+		Gov.ResetToNominal();
+		Gov.SetTargetFramePace(60);
+		Gov.ApplyLevelForTesting(EThermalGovernorLevel::Emergency);
+		EmergencyPaceCVar->Set(20, TestTempFlags, TestCVarTag);
+		TestEqual(TEXT("Same-frame SetTargetFramePace(30) under EmergencyFramePace=20 re-clamps to 20"), Gov.SetTargetFramePace(30), 20);
+		TestTrue(TEXT("Same-frame re-clamp keeps IsFramePaceReduced=true"), Gov.IsFramePaceReduced());
+		TestEqual(TEXT("Same-frame re-clamp saves Baseline=30"), Gov.GetBaselineFramePace(), 30);
+		TestEqual(TEXT("Same-frame re-clamp updates Active=20"), Gov.GetActiveEmergencyFramePace(), 20);
+		Gov.ApplyLevelForTesting(EThermalGovernorLevel::PreCliff);
+		TestEqual(TEXT("Cooldown restores 30 FPS"), FMath::RoundToInt(MaxFpsCVar->GetFloat()), 30);
+		EmergencyPaceCVar->Set(30, TestTempFlags, TestCVarTag);
+
+		// 13. Console override (ECVF_SetByConsole) is respected without clobbering, and GetEffectiveFramePace reflects live pace immediately.
+		Gov.ResetToNominal();
+		Gov.SetTargetFramePace(60);
+		Gov.ApplyLevelForTesting(EThermalGovernorLevel::Emergency);
+		TestEqual(TEXT("Clamped to 30 before console override"), Gov.GetEffectiveFramePace(), 30);
+		MaxFpsCVar->Set(75.0f, ECVF_SetByConsole);
+		TestEqual(TEXT("GetEffectiveFramePace immediately reflects console 75 FPS before tick"), Gov.GetEffectiveFramePace(), 75);
+		Gov.ApplyLevelForTesting(EThermalGovernorLevel::Emergency);
+		TestFalse(TEXT("Console override clears IsFramePaceReduced cleanly"), Gov.IsFramePaceReduced());
+		TestEqual(TEXT("Governor does not overwrite console 75 FPS"), FMath::RoundToInt(MaxFpsCVar->GetFloat()), 75);
+		MaxFpsCVar->Unset(ECVF_SetByConsole);
+
+		// 14. Re-entrant SetTargetFramePace(30) inside OnFramePaceOverrideChanged converges in strict chronological order.
+		Gov.ResetToNominal();
+		Gov.SetTargetFramePace(60);
+		int32 ReentrantTriggerCount = 0;
+		const FDelegateHandle ReentrantHandle = Gov.OnFramePaceOverrideChanged.AddLambda([&](bool bReduced, int32, int32)
+		{
+			if (bReduced && ReentrantTriggerCount == 0)
+			{
+				++ReentrantTriggerCount;
+				Gov.SetTargetFramePace(30);
+			}
+		});
+		Gov.ApplyLevelForTesting(EThermalGovernorLevel::Emergency);
+		Gov.OnFramePaceOverrideChanged.Remove(ReentrantHandle);
+		TestEqual(TEXT("Re-entrant callback fired exactly once"), ReentrantTriggerCount, 1);
+		TestFalse(TEXT("Re-entrant SetTargetFramePace(30) converged to IsFramePaceReduced=false"), Gov.IsFramePaceReduced());
+		TestFalse(TEXT("Earlier-bound OnFramePaceOverrideChanged listener received final bReduced=false"), bLastOverrideReduced);
+		Gov.ResetToNominal();
+		TestEqual(TEXT("Post-reentrant ResetToNominal preserves 30 FPS"), FMath::RoundToInt(MaxFpsCVar->GetFloat()), 30);
+
+		// 15. Re-entrant Gov.SetTargetFramePace(30) & (120) inside Gov.OnLevelChanged never desyncs Subsystem or inverts ordering!
+		if (Subsystem)
+		{
+			Gov.ResetToNominal();
+			Gov.SetTargetFramePace(60);
+			const FDelegateHandle LevelMutate30Handle = Gov.OnLevelChanged.AddLambda([&](EThermalGovernorLevel, EThermalGovernorLevel NewLevel)
+			{
+				if (NewLevel == EThermalGovernorLevel::Emergency)
+				{
+					Gov.SetTargetFramePace(30);
+				}
+			});
+			Gov.ApplyLevelForTesting(EThermalGovernorLevel::Emergency);
+			Gov.OnLevelChanged.Remove(LevelMutate30Handle);
+			TestFalse(TEXT("Gov.SetTargetFramePace(30) inside OnLevelChanged converges Gov to false"), Gov.IsFramePaceReduced());
+			TestFalse(TEXT("Gov.SetTargetFramePace(30) inside OnLevelChanged converges Subsystem HUD to false (no desync)"),
+				LastSubsystemStatus.bIsFramePaceReduced);
+			TestEqual(TEXT("Subsystem live status also reports bIsFramePaceReduced=false"), Subsystem->IsFramePaceReduced(), false);
+
+			Gov.ResetToNominal();
+			Gov.SetTargetFramePace(60);
+			LevelEventSeq = 0;
+			OverrideEventSeq = 0;
+			const FDelegateHandle LevelMutate120Handle = Gov.OnLevelChanged.AddLambda([&](EThermalGovernorLevel, EThermalGovernorLevel NewLevel)
+			{
+				if (NewLevel == EThermalGovernorLevel::Emergency)
+				{
+					Gov.SetTargetFramePace(120);
+				}
+			});
+			Gov.ApplyLevelForTesting(EThermalGovernorLevel::Emergency);
+			Gov.OnLevelChanged.Remove(LevelMutate120Handle);
+			TestTrue(TEXT("Gov.SetTargetFramePace(120) inside OnLevelChanged preserves OnLevelChanged before OnFramePaceOverrideChanged"),
+				LevelEventSeq > 0 && OverrideEventSeq > LevelEventSeq);
+			TestEqual(TEXT("Subsystem converged BaselineFramePace=120"), LastSubsystemStatus.BaselineFramePace, 120);
+		}
+
+		// 16. Subsystem native re-entrancy converges cleanly without stale overwrite.
+		if (Subsystem)
+		{
+			Gov.ResetToNominal();
+			Gov.SetTargetFramePace(60);
+			int32 SubsysReentrantTriggers = 0;
+			const FDelegateHandle SubsysReentrantHandle = Subsystem->OnThermalStatusChangedNative.AddLambda([&](const FAdaptiveThermalStatus& InStatus)
+			{
+				if (InStatus.bIsFramePaceReduced && SubsysReentrantTriggers == 0)
+				{
+					++SubsysReentrantTriggers;
+					Subsystem->SetTargetFramePace(30);
+				}
+			});
+			Gov.ApplyLevelForTesting(EThermalGovernorLevel::Emergency);
+			Subsystem->OnThermalStatusChangedNative.Remove(SubsysReentrantHandle);
+			TestEqual(TEXT("Subsystem re-entrant callback triggered once"), SubsysReentrantTriggers, 1);
+			TestFalse(TEXT("Subsystem converged to bIsFramePaceReduced=false"), Subsystem->IsFramePaceReduced());
+			TestFalse(TEXT("Subsystem last broadcast status converged to bIsFramePaceReduced=false"), LastSubsystemStatus.bIsFramePaceReduced);
+		}
+
+		// 17. ResetToNominal clears stale LastSample so GetThermalStatus does not leak old headroom.
+		Gov.ResetToNominal();
+		if (Subsystem)
+		{
+			const FAdaptiveThermalStatus CleanStatus = Subsystem->GetThermalStatus();
+			TestTrue(TEXT("ResetToNominal resets HeadroomForecast < 0"), CleanStatus.HeadroomForecast < 0.0f);
+			TestFalse(TEXT("ResetToNominal resets bBatteryMode=false"), CleanStatus.bBatteryMode);
+		}
+
+		// 18. Higher-priority ConsoleVariables.ini (0x0A) outranking GameOverride (0x09) must NOT drop an active Emergency clamp!
+		//     And if AllowFramePaceStepDown flips 1->0 before Tick(), SetTargetFramePace immediately clears stale override state.
+		Gov.ResetToNominal();
+		MaxFpsCVar->Set(60.0f, ECVF_SetByConsoleVariablesIni);
+		Gov.ApplyLevelForTesting(EThermalGovernorLevel::Emergency);
+		TestTrue(TEXT("ConsoleVariables.ini 60 FPS still gets clamped to 30 in Emergency"), Gov.IsFramePaceReduced());
+		TestEqual(TEXT("SetTargetFramePace(30) under ConsoleVariables.ini preserves active 30 clamp"), Gov.SetTargetFramePace(30), 30);
+		TestTrue(TEXT("Active Emergency clamp stays intact under ConsoleVariables.ini"), Gov.IsFramePaceReduced());
+		TestEqual(TEXT("t.MaxFPS remains 30 under Emergency clamp"), FMath::RoundToInt(MaxFpsCVar->GetFloat()), 30);
+		if (AllowStepDownCVar)
+		{
+			AllowStepDownCVar->Set(0, TestTempFlags, TestCVarTag);
+			TestEqual(TEXT("Disabling step-down before Tick + SetTargetFramePace immediately restores ConsoleVariables.ini 60 FPS"),
+				Gov.SetTargetFramePace(30), 60);
+			TestFalse(TEXT("Stale IsFramePaceReduced cleared immediately when step-down disabled under ConsoleVariables.ini"),
+				Gov.IsFramePaceReduced());
+			TestEqual(TEXT("Baseline cleared immediately when step-down disabled under ConsoleVariables.ini"),
+				Gov.GetBaselineFramePace(), 0);
+			AllowStepDownCVar->Set(1, TestTempFlags, TestCVarTag);
+		}
+		Gov.ResetToNominal();
+		TestEqual(TEXT("Cooldown restores ConsoleVariables.ini 60 FPS"), FMath::RoundToInt(MaxFpsCVar->GetFloat()), 60);
+		MaxFpsCVar->Unset(ECVF_SetByConsoleVariablesIni);
+
+		// 19. UEngine::SetMaxFPS (called by UGameUserSettings::ApplyNonResolutionSettings) while clamped in Emergency
+		//     must NOT echo an untagged ECVF_SetByTemp entry or brick thermal protection!
+		if (GEngine)
+		{
+			Gov.ResetToNominal();
+			Gov.SetTargetFramePace(60);
+			Gov.ApplyLevelForTesting(EThermalGovernorLevel::Emergency);
+			TestTrue(TEXT("Clamped 60->30 before UEngine::SetMaxFPS test"), Gov.IsFramePaceReduced());
+			GEngine->SetMaxFPS(120.0f);
+			TestTrue(TEXT("GEngine->SetMaxFPS(120) while hot keeps thermal clamp active"), Gov.IsFramePaceReduced());
+			TestEqual(TEXT("GEngine->SetMaxFPS(120) while hot keeps t.MaxFPS=30"), FMath::RoundToInt(MaxFpsCVar->GetFloat()), 30);
+			TestEqual(TEXT("GEngine->SetMaxFPS(120) while hot updates Baseline=120"), Gov.GetBaselineFramePace(), 120);
+			Gov.ApplyLevelForTesting(EThermalGovernorLevel::PreCliff);
+			TestFalse(TEXT("Cooldown after GEngine->SetMaxFPS(120) clears override"), Gov.IsFramePaceReduced());
+			TestEqual(TEXT("Cooldown restores 120 FPS without untagged ECVF_SetByTemp lock"), FMath::RoundToInt(MaxFpsCVar->GetFloat()), 120);
+			TestTrue(TEXT("Post-cooldown t.MaxFPS priority is <= ECVF_SetByGameOverride (not stuck at SetByTemp)"),
+				(MaxFpsCVar->GetFlags() & ECVF_SetByMask) <= ECVF_SetByGameOverride);
+
+			// Also verify GEngine->SetMaxFPS(30) while hot releases override & survives cooldown
+			Gov.SetTargetFramePace(60);
+			Gov.ApplyLevelForTesting(EThermalGovernorLevel::Emergency);
+			GEngine->SetMaxFPS(30.0f);
+			TestFalse(TEXT("GEngine->SetMaxFPS(30) while hot releases thermal override"), Gov.IsFramePaceReduced());
+			Gov.ApplyLevelForTesting(EThermalGovernorLevel::PreCliff);
+			TestEqual(TEXT("Cooldown preserves GEngine->SetMaxFPS(30)"), FMath::RoundToInt(MaxFpsCVar->GetFloat()), 30);
+		}
+
+		// 20. Shutdown() while in Emergency restores actuators silently (0 gameplay/UI delegate broadcasts during engine exit!).
+		Gov.Init();
+		Gov.SetTargetFramePace(60);
+		Gov.ApplyLevelForTesting(EThermalGovernorLevel::Emergency);
+		TestTrue(TEXT("Clamped 60->30 before Shutdown silence test"), Gov.IsFramePaceReduced());
+		const int32 LevelCountBeforeShutdown = LevelChangedCount;
+		const int32 OverrideCountBeforeShutdown = OverrideChangedCount;
+		const int32 SubsysCountBeforeShutdown = SubsystemStatusCount;
+		Gov.Shutdown();
+		TestFalse(TEXT("Shutdown clears IsFramePaceReduced"), Gov.IsFramePaceReduced());
+		TestEqual(TEXT("Shutdown restores t.MaxFPS to 60"), FMath::RoundToInt(MaxFpsCVar->GetFloat()), 60);
+		TestEqual(TEXT("Shutdown emits 0 OnLevelChanged broadcasts"), LevelChangedCount, LevelCountBeforeShutdown);
+		TestEqual(TEXT("Shutdown emits 0 OnFramePaceOverrideChanged broadcasts"), OverrideChangedCount, OverrideCountBeforeShutdown);
+		TestEqual(TEXT("Shutdown emits 0 Subsystem OnThermalStatusChanged broadcasts"), SubsystemStatusCount, SubsysCountBeforeShutdown);
+		Gov.Init();
+		// Re-sync live Editor Subsystem cache cleanly back to Nominal after silent Shutdown test.
+		Gov.ApplyLevelForTesting(EThermalGovernorLevel::EarlyHeadroom);
+		Gov.ResetToNominal();
+	}
+#elif PLATFORM_ANDROID
+	// Android-safe smoke check: never call FPlatformRHIFramePacer::SupportsFramePace(0) directly (Rate % 0 UB).
+	TestEqual(TEXT("Android SetTargetFramePace(0) safely ignored without div-by-zero"), Gov.SetTargetFramePace(0), Gov.GetEffectiveFramePace());
+	if (FAndroidPlatformRHIFramePacer::IsEnabled()
+		&& FPlatformRHIFramePacer::SupportsFramePace(60)
+		&& FPlatformRHIFramePacer::SupportsFramePace(30))
+	{
+		TestEqual(TEXT("Android SetTargetFramePace(60)"), Gov.SetTargetFramePace(60), 60);
+		Gov.ApplyLevelForTesting(EThermalGovernorLevel::Emergency);
+		TestTrue(TEXT("Android Emergency steps down 60->30"), Gov.IsFramePaceReduced());
+		TestEqual(TEXT("Android Emergency Baseline=60"), Gov.GetBaselineFramePace(), 60);
+		TestEqual(TEXT("Android Emergency Active=30"), Gov.GetActiveEmergencyFramePace(), 30);
+		TestEqual(TEXT("Android SetTargetFramePace(30) clears override"), Gov.SetTargetFramePace(30), 30);
+		TestFalse(TEXT("Android explicit 30 clears IsFramePaceReduced"), Gov.IsFramePaceReduced());
+		Gov.ResetToNominal();
+		TestEqual(TEXT("Android cooldown preserves explicit 30 FPS"), FPlatformRHIFramePacer::GetFramePace(), 30);
+	}
+#elif PLATFORM_IOS
+	// iOS-safe smoke check: SetTargetFramePace(0) safely ignored; positive targets drive ios.PreferredFrameRate cleanly.
+	TestEqual(TEXT("iOS SetTargetFramePace(0) safely ignored"), Gov.SetTargetFramePace(0), Gov.GetEffectiveFramePace());
+	if (IosPrefCVar && OrigIosPrefSetBy <= ECVF_SetByGameOverride && FIOSPlatformRHIFramePacer::IsEnabled())
+	{
+		Gov.SetTargetFramePace(60);
+		Gov.ApplyLevelForTesting(EThermalGovernorLevel::Emergency);
+		TestTrue(TEXT("iOS Emergency steps down 60->30 via ios.PreferredFrameRate"), Gov.IsFramePaceReduced());
+		TestEqual(TEXT("iOS Emergency ios.PreferredFrameRate=30"), IosPrefCVar->GetInt(), 30);
+		Gov.ApplyLevelForTesting(EThermalGovernorLevel::PreCliff);
+		TestFalse(TEXT("iOS cooldown clears IsFramePaceReduced"), Gov.IsFramePaceReduced());
+		TestEqual(TEXT("iOS cooldown restores ios.PreferredFrameRate=60"), IosPrefCVar->GetInt(), 60);
+	}
+#endif
+
+	Cleanup();
+#endif // WITH_APPLICATION_CORE
 
 	return true;
 }
