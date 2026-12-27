@@ -377,6 +377,7 @@ namespace UnrealBuildTool.Modes
 			{
 				if (!ForceRebuild && FileReference.Exists(PythonVenvExe))
 				{
+					UpgradeVenvPip(CmdLogger);
 					return SetupPipInstallUtils(CmdLogger);
 				}
 
@@ -642,6 +643,24 @@ namespace UnrealBuildTool.Modes
 			MergedRequirements = RequirementsList;
 
 			return true;
+		}
+
+		// Upgrade pip in an existing venv to the version bundled with its python's ensurepip
+		// NOTE: This must match FPipInstall::UpgradeVenvPip in PipInstall.cpp
+		private void UpgradeVenvPip(IBaseCmdProgressLogger CmdLogger)
+		{
+			// Exit codes: 0 = pip is current, 2 = pip is older than bundled, 1 = check failed (e.g. no ensurepip or packaging): skip
+			string CheckArgs = "-c \"import sys,ensurepip,importlib.metadata;from packaging.version import Version;sys.exit(2 if Version(importlib.metadata.version('pip')) < Version(ensurepip.version()) else 0)\"";
+			if (RunPythonVenv(CheckArgs, CmdLogger) != 2)
+			{
+				return;
+			}
+
+			Logger.LogInformation("PipInstall: Updating pip in {InstallDir} to the bundled ensurepip version", InstallDir);
+			if (RunPythonVenv("-m ensurepip --upgrade", CmdLogger) != 0)
+			{
+				Logger.LogWarning("PipInstall: Unable to update pip in {InstallDir} (continuing with the existing pip)", InstallDir);
+			}
 		}
 
 		public bool CheckPipInstallUtils()

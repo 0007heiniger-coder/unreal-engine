@@ -276,7 +276,6 @@ void FVulkanContextCommon::HandleReservedResourceCommits(TArrayView<const FRHITr
 FVulkanCommandListContext::FVulkanCommandListContext(FVulkanDevice& InDevice, ERHIPipeline InPipeline, bool bInImmediate)
 	: FVulkanContextCommon(InDevice, *InDevice.GetQueue(InPipeline), EVulkanCommandBufferType::Primary)
 	, RHIPipeline(InPipeline)
-	, bSupportsBreadcrumbs(GRHIGlobals.SupportsTimestampRenderQueries)
 	, bImmediate(bInImmediate)
 {
 	// Create Pending state, contains pipeline states such as current shader and etc..
@@ -294,7 +293,6 @@ FVulkanCommandListContext::FVulkanCommandListContext(FVulkanDevice& InDevice, ER
 FVulkanCommandListContext::FVulkanCommandListContext(FVulkanDevice& InDevice, FVulkanParallelRenderPassInfo* InParallelRenderPassInfo)
 	: FVulkanContextCommon(InDevice, *InDevice.GetQueue(ERHIPipeline::Graphics), InDevice.GetOptionalExtensions().HasKHRDynamicRendering ? EVulkanCommandBufferType::Parallel : EVulkanCommandBufferType::Secondary)
 	, RHIPipeline(ERHIPipeline::Graphics)
-	, bSupportsBreadcrumbs(false)
 	, bImmediate(false)
 	, CurrentParallelRenderPassInfo(InParallelRenderPassInfo)
 {
@@ -378,6 +376,7 @@ void FVulkanCommandListContext::FillDynamicRenderingInfo(const FRHIRenderPassInf
 			FVulkanTexture* Texture = ResourceCast(ColorEntry.RenderTarget);
 			check(Texture);
 			const FRHITextureDesc& TextureDesc = Texture->GetDesc();
+			const bool bIsMemoryless = EnumHasAnyFlags(TextureDesc.Flags, TexCreate_Memoryless);
 
 			VkExtent2D& Extent = RenderingInfo.renderArea.extent;
 			const uint32 ExtentWidth = FMath::Max(1, TextureDesc.Extent.X >> ColorEntry.MipIndex);
@@ -391,8 +390,8 @@ void FVulkanCommandListContext::FillDynamicRenderingInfo(const FRHIRenderPassInf
 
 			AttachmentInfo.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 			AttachmentInfo.loadOp = RenderTargetLoadActionToVulkan(GetLoadAction(ColorEntry.Action));
-			AttachmentInfo.storeOp = RenderTargetStoreActionToVulkan(GetStoreAction(ColorEntry.Action));
-			ensure(!EnumHasAnyFlags(TextureDesc.Flags, TexCreate_Memoryless) || (AttachmentInfo.storeOp == VK_ATTACHMENT_STORE_OP_DONT_CARE));
+			AttachmentInfo.storeOp = RenderTargetStoreActionToVulkan(GetStoreAction(ColorEntry.Action), bIsMemoryless);
+			ensure(!bIsMemoryless || (AttachmentInfo.storeOp == VK_ATTACHMENT_STORE_OP_DONT_CARE));
 
 			if (AttachmentInfo.loadOp == VK_ATTACHMENT_LOAD_OP_CLEAR)
 			{
@@ -437,6 +436,7 @@ void FVulkanCommandListContext::FillDynamicRenderingInfo(const FRHIRenderPassInf
 		check(Texture);
 		const FRHITextureDesc& TextureDesc = Texture->GetDesc();
 		check(IsDepthOrStencilFormat(TextureDesc.Format));
+		const bool bIsMemoryless = EnumHasAnyFlags(TextureDesc.Flags, TexCreate_Memoryless);
 
 		OutRenderingInfo.PartialDepthAttachmentView = Texture->PartialView;
 
@@ -463,7 +463,7 @@ void FVulkanCommandListContext::FillDynamicRenderingInfo(const FRHIRenderPassInf
 			{
 				DepthAttachmentInfo.imageLayout = CurrentDepthLayout;
 				DepthAttachmentInfo.loadOp = RenderTargetLoadActionToVulkan(GetLoadAction(GetDepthActions(InRenderPassInfo.DepthStencilRenderTarget.Action)));
-				DepthAttachmentInfo.storeOp = RenderTargetStoreActionToVulkan(GetStoreAction(GetDepthActions(InRenderPassInfo.DepthStencilRenderTarget.Action)));
+				DepthAttachmentInfo.storeOp = RenderTargetStoreActionToVulkan(GetStoreAction(GetDepthActions(InRenderPassInfo.DepthStencilRenderTarget.Action)), bIsMemoryless);
 				if (Device.GetOptionalExtensions().HasEXTLoadStoreOpNone &&
 					!FVulkanPlatform::RequiresDepthStencilFullWrite() &&
 					!FVulkanPlatform::RequiresMergedDepthStencilLayout() &&
@@ -475,7 +475,7 @@ void FVulkanCommandListContext::FillDynamicRenderingInfo(const FRHIRenderPassInf
 				{
 					DepthAttachmentInfo.storeOp = VK_ATTACHMENT_STORE_OP_NONE;
 				}
-				ensure(!EnumHasAnyFlags(TextureDesc.Flags, TexCreate_Memoryless) || (DepthAttachmentInfo.storeOp == VK_ATTACHMENT_STORE_OP_DONT_CARE));
+				ensure(!bIsMemoryless || (DepthAttachmentInfo.storeOp == VK_ATTACHMENT_STORE_OP_DONT_CARE));
 
 				bIsDepthStore = (DepthAttachmentInfo.storeOp == VK_ATTACHMENT_STORE_OP_STORE);
 			}
@@ -505,7 +505,7 @@ void FVulkanCommandListContext::FillDynamicRenderingInfo(const FRHIRenderPassInf
 			{
 				StencilAttachmentInfo.imageLayout = CurrentStencilLayout;
 				StencilAttachmentInfo.loadOp = RenderTargetLoadActionToVulkan(GetLoadAction(GetStencilActions(InRenderPassInfo.DepthStencilRenderTarget.Action)));
-				StencilAttachmentInfo.storeOp = RenderTargetStoreActionToVulkan(GetStoreAction(GetStencilActions(InRenderPassInfo.DepthStencilRenderTarget.Action)));
+				StencilAttachmentInfo.storeOp = RenderTargetStoreActionToVulkan(GetStoreAction(GetStencilActions(InRenderPassInfo.DepthStencilRenderTarget.Action)), bIsMemoryless);
 				if (Device.GetOptionalExtensions().HasEXTLoadStoreOpNone &&
 					!FVulkanPlatform::RequiresDepthStencilFullWrite() &&
 					!FVulkanPlatform::RequiresMergedDepthStencilLayout() &&
@@ -552,16 +552,25 @@ void FVulkanCommandListContext::FillDynamicRenderingInfo(const FRHIRenderPassInf
 		if (GRHISupportsDepthStencilResolve && (Samples > VK_SAMPLE_COUNT_1_BIT) && InRenderPassInfo.DepthStencilRenderTarget.ResolveTarget)
 		{
 			FVulkanTexture* ResolveTexture = ResourceCast(InRenderPassInfo.DepthStencilRenderTarget.ResolveTarget);
+			const bool bSeparateDS = Device.GetOptionalExtensions().HasSeparateDepthStencilLayouts;
+			const VkImageLayout FallbackResolveLayout = Device.SupportsParallelRendering() ? VK_IMAGE_LAYOUT_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
 
 			if (FVulkanView* ResolveView = FVulkanFramebuffer::GetDepthStencilResolveTargetViewDesc(ResolveTexture, MipIndex))
 			{
-				const bool bSeparateDS = Device.GetOptionalExtensions().HasSeparateDepthStencilLayouts;
-				DepthAttachmentInfo.resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
-				DepthAttachmentInfo.resolveImageLayout = bSeparateDS ? VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-				DepthAttachmentInfo.resolveImageView = ResolveView->GetTextureView().View;
-				StencilAttachmentInfo.resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
-				StencilAttachmentInfo.resolveImageLayout = bSeparateDS ? VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL;
-				StencilAttachmentInfo.resolveImageView = ResolveView->GetTextureView().View;
+				// The resolve target is always in a writable layout, even when the multisampled target is bound read-only
+				const VkImageView ResolveImageView = ResolveView->GetTextureView().View;
+				if (RenderingInfo.pDepthAttachment)
+				{
+					DepthAttachmentInfo.resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+					DepthAttachmentInfo.resolveImageLayout = bSeparateDS ? VK_IMAGE_LAYOUT_DEPTH_ATTACHMENT_OPTIMAL : FallbackResolveLayout;
+					DepthAttachmentInfo.resolveImageView = ResolveImageView;
+				}
+				if (RenderingInfo.pStencilAttachment)
+				{
+					StencilAttachmentInfo.resolveMode = VK_RESOLVE_MODE_SAMPLE_ZERO_BIT;
+					StencilAttachmentInfo.resolveImageLayout = bSeparateDS ? VK_IMAGE_LAYOUT_STENCIL_ATTACHMENT_OPTIMAL : FallbackResolveLayout;
+					StencilAttachmentInfo.resolveImageView = ResolveImageView;
+				}
 			}
 		}
 	}
@@ -734,6 +743,29 @@ void FVulkanCommandListContext::Finalize(TArray<FVulkanPayload*>& OutPayloads)
 	}
 
 	FVulkanContextCommon::Finalize(OutPayloads);
+
+	// When the immediate context is finalized but never destroyed, trim its pipeline states to keep them from accumulating
+	if (IsImmediate())
+	{
+		// Trim every 1/5th of the unused frame limit, this doesn't need to be precise given the large values that are used
+		extern int32 GVulkanPSOFreeAfterUnusedFrames;
+		const int32 TrimIntervalFrames = GVulkanPSOFreeAfterUnusedFrames / 5;
+		const uint32 CurrentFrame = GFrameNumberRenderThread;
+		if ((GVulkanPSOFreeAfterUnusedFrames > 0) && ((int32)(CurrentFrame - LastPipelineStateTrimFrame) > TrimIntervalFrames))
+		{
+			LastPipelineStateTrimFrame = CurrentFrame;
+
+			if (PendingGfxState)
+			{
+				PendingGfxState->TrimPipelineStates();
+			}
+
+			if (PendingComputeState)
+			{
+				PendingComputeState->TrimPipelineStates();
+			}
+		}
+	}
 }
 
 FRHIDescriptorHandle FVulkanCommandListContext::AllocateTransientUniformBlockDescriptor(VkDeviceAddress Address, uint32 Size)
@@ -799,8 +831,10 @@ void FVulkanCommandListContext::ApplyShaderBindingLayout()
 	{
 		checkf(Device.GetBindlessDescriptorManager()->IsSupported(), TEXT("Static uniform buffer require bindless."));
 
-		TArray<uint32> UBBindlessIndices;
-		UBBindlessIndices.SetNum(ShaderBindingLayout->GetNumUniformBufferEntries());
+		// Shaders declare the whole block (FVulkanPushConstants::StaticUniformBufferBindings), so unused slots must be set too. They're zero, and
+		// SetStaticUniformBufferPushConstants only sends what differs from the command buffer's copy, so they're pushed once per command buffer.
+		TArray<uint32, TInlineAllocator<FRHIShaderBindingLayout::MaxUniformBufferEntries>> UBBindlessIndices;
+		UBBindlessIndices.SetNumZeroed(FRHIShaderBindingLayout::MaxUniformBufferEntries);
 		for (uint32 Index = 0; Index < ShaderBindingLayout->GetNumUniformBufferEntries(); ++Index)
 		{
 			checkf(StaticUniformBuffers[Index], TEXT("Missing static uniform buffer for shader binding layout (%s)."),

@@ -205,6 +205,9 @@ class FVulkanCombinedChunkCacheFile
 
 	TUniquePtr<FArchive> PSOFileWriter = nullptr;
 
+	// Set once FArchive encounters an error. Appending to the cache file has failed and further appends can never succeed.
+	std::atomic<bool> bAppendDisabled { false };
+
 	static const uint32 CacheFileVersion = 5;
 	constexpr static TCHAR FileName[] = TEXT("VulkanPSOChunks");
 
@@ -306,6 +309,22 @@ public:
 			return false;
 		}
 
+		const int64 FileSize = Archive.TotalSize();
+		if (LastValidOffset < Archive.Tell() || LastValidOffset > FileSize)
+		{
+			UE_LOGF(LogVulkanRHI, Warning, "FVulkanChunkedPipelineCacheManager: invalid last valid offset (%u, header ends at %" INT64_FMT ", file size %" INT64_FMT ")", LastValidOffset, Archive.Tell(), FileSize);
+			return false;
+		}
+		if (LastValidOffset < FileSize)
+		{
+			IPlatformFile& PlatformFile = FPlatformFileManager::Get().GetPlatformFile();
+			TUniquePtr<IFileHandle> CacheFile(PlatformFile.OpenWrite(*FullCachePath, /* bAppend = */ true, /* bAllowRead = */ true));
+			if (!CacheFile || !CacheFile->Truncate(LastValidOffset))
+			{
+				UE_LOGF(LogVulkanRHI, Warning, "FVulkanChunkedPipelineCacheManager: failed to truncate cache file from %" INT64_FMT " to its last valid offset (%u)", FileSize, LastValidOffset);
+				return false;
+			}
+		}
 		if (UE::Vulkan::CanMemoryMapChunkedPSOCache())
 		{
 			FOpenMappedResult Result = FPlatformFileManager::Get().GetPlatformFile().OpenMappedEx(*FullCachePath);
@@ -403,28 +422,50 @@ public:
 		UE_CLOGF(PSOFileWriter == nullptr, LogRHI, Warning, "Failed to open Vulkan binary cache output file. (%ls)", *FullCachePath);
 		UE_CLOGF(PSOFileWriter && (PSOFileWriter->IsError() || PSOFileWriter->IsCriticalError()), LogRHI, Error, "Vulkan binary cache output archive error (%ls, %d,%d)", *FullCachePath, PSOFileWriter->IsError(), PSOFileWriter->IsCriticalError());
 
+		if (PSOFileWriter == nullptr || PSOFileWriter->IsError() || PSOFileWriter->IsCriticalError())
+		{
+			// Do not attempt to append through a handle that failed to open or is already in error.
+			bAppendDisabled = true;
+		}
+
 		return PSOFileWriter != nullptr;
 	}
 
-	FArchive& GetWriter() 
+	// False once a write has failed. Callers must not touch GetWriter or FlushWriteHandle after this goes false.
+	bool CanAppend() const { return !bAppendDisabled.load(std::memory_order_relaxed); }
+
+	FArchive& GetWriter()
 	{
 		check(PSOFileWriter.IsValid());
-		return *PSOFileWriter.Get(); 
+		return *PSOFileWriter.Get();
 	}
 
-	void FlushWriteHandle()
+	bool FlushWriteHandle()
 	{
 		FArchive& Archive = *PSOFileWriter;
 		Archive.Flush();
+		if (Archive.IsError() || Archive.IsCriticalError())
+		{
+			UE_LOGF(LogRHI, Error, "Vulkan binary cache output archive error (%ls, %d,%d)", *GetFullCachePath(), Archive.IsError(), Archive.IsCriticalError());
+			bAppendDisabled = true;
+			return false;
+		}
 
 		uint32 CurrentOffsetPos = Archive.Tell();
 		Archive.Seek(0);
 		WriteFileHeader(Archive, CurrentOffsetPos);
 		Archive.Seek(CurrentOffsetPos);
 		Archive.Flush();
+		if (Archive.IsError() || Archive.IsCriticalError())
+		{
+			UE_LOGF(LogRHI, Error, "Vulkan binary cache output archive error (%ls, %d,%d)", *GetFullCachePath(), Archive.IsError(), Archive.IsCriticalError());
+			bAppendDisabled = true;
+			return false;
+		}
 
 		// Bring the mmap up the new write position.
 		UpdateMapping(CurrentOffsetPos);
+		return true;
 	}
 };
 
@@ -766,9 +807,21 @@ public:
 			FScopeLock Lock(&ArchiveMutex);
 			CacheState = ECacheState::PendingFlush;
 
+			if (!FVulkanCombinedChunkCacheFile::Get().CanAppend())
+			{
+				// Appending has failed before, dont bother with further attempts
+				// chunk stays in PendingFlush and still remains resident and usable for the rest of the session but
+				// further file writes have been abandoned.
+				return;
+			}
+
 			FArchive& Archive = FVulkanCombinedChunkCacheFile::Get().GetWriter();
 			SavePSOCacheInternal(Archive);
-			FVulkanCombinedChunkCacheFile::Get().FlushWriteHandle();
+			if (FVulkanCombinedChunkCacheFile::Get().FlushWriteHandle())
+			{
+				CacheState = ECacheState::Finalized;
+				UE::Vulkan::TotalResidentCacheSize += CacheSize;
+			}
 		}
 		enum class ECacheState
 		{
@@ -874,9 +927,6 @@ public:
 				uint32 HashCount = FlushedPSOHashes.Num();
 				Archive << HashCount;
 				Archive.Serialize(FlushedPSOHashes.GetData(), (int64)FlushedPSOHashes.Num() * FlushedPSOHashes.GetTypeSize());
-				check(!Archive.IsError());
-				CacheState = ECacheState::Finalized;
-				UE::Vulkan::TotalResidentCacheSize += CacheSize;
 			}
 		}
 };

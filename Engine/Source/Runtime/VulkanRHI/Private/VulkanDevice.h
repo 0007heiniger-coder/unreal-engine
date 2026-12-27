@@ -300,6 +300,7 @@ public:
 	void ChooseVariableRateShadingMethod();
 
 	void PrepareForDestroy();
+	void ReleasePendingResources();
 	void Destroy();
 
 	void WaitUntilIdle();

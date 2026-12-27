@@ -378,14 +378,13 @@ void FVulkanViewport::CheckSwapChain()
 
 	if (bPlatformRequestsRecreate || bVsyncChanged)
 	{
-		FVulkanPlatformWindowContext WindowContext(WindowHandle);
-
+		// Capture the context by value. A reference to a local is only valid if the game thread
+		// blocks here until the command has run.
 		ENQUEUE_RENDER_COMMAND(UpdateVsync)(
-			[this, &WindowContext](FRHICommandListImmediate& RHICmdList)
+			[this, WindowContext = FVulkanPlatformWindowContext(WindowHandle)](FRHICommandListImmediate& RHICmdList) mutable
 		{
 			RecreateSwapchainFromRT(RHICmdList, PixelFormat, WindowContext);
 		});
-		FlushRenderingCommands();
 	}
 }
 
@@ -609,9 +608,18 @@ inline static void CopyImageToBackBuffer(FVulkanCommandListContext& Context, FVu
 	const VkImageLayout SrcSurfaceLayout = bNeedsVulkanPreTransform ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
 	const VkImageLayout DstSurfaceLayout = bNeedsVulkanPreTransform ? VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
 
+	// The pre-transform path samples SrcSurface through an RHI command list, so its layout transitions are issued there (visible to the validation RHI) instead of here.
+	// An RHI transition out of Present assumes an acquire semaphore; this memory barrier stands in for it, ordering the frame's writes before that transition.
 	{
 		FVulkanPipelineBarrier Barrier;
-		Barrier.AddImageLayoutTransition(SrcSurface.Image, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, SrcSurfaceLayout, FVulkanPipelineBarrier::MakeSubresourceRange(VK_IMAGE_ASPECT_COLOR_BIT, 0, 1));
+		if (bNeedsVulkanPreTransform)
+		{
+			Barrier.AddMemoryBarrier(VK_ACCESS_MEMORY_WRITE_BIT, 0, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+		}
+		else
+		{
+			Barrier.AddImageLayoutTransition(SrcSurface.Image, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, SrcSurfaceLayout, FVulkanPipelineBarrier::MakeSubresourceRange(VK_IMAGE_ASPECT_COLOR_BIT, 0, 1));
+		}
 		Barrier.AddImageLayoutTransition(DstSurface.Image, VK_IMAGE_LAYOUT_UNDEFINED, DstSurfaceLayout, FVulkanPipelineBarrier::MakeSubresourceRange(VK_IMAGE_ASPECT_COLOR_BIT, 0, 1));
 		Barrier.Execute(CmdBuffer);
 	}
@@ -628,6 +636,8 @@ inline static void CopyImageToBackBuffer(FVulkanCommandListContext& Context, FVu
 		GraphicsPSOInit.DepthStencilState = TStaticDepthStencilState<false, CF_Always>::GetRHI();
 
 		TRHICommandList_RecursiveHazardous<FVulkanCommandListContext> RHICmdList(&Context);
+
+		RHICmdList.Transition(FRHITransitionInfo(&SrcSurface, ERHIAccess::Present, ERHIAccess::SRVGraphicsPixel));
 
 		RHICmdList.BeginRenderPass(FRHIRenderPassInfo(&DstSurface, ERenderTargetActions::DontLoad_Store), TEXT("SurfaceTransform"));
 
@@ -655,6 +665,8 @@ inline static void CopyImageToBackBuffer(FVulkanCommandListContext& Context, FVu
 		RHICmdList.DrawPrimitive(0, 2, 1);
 
 		RHICmdList.EndRenderPass();
+
+		RHICmdList.Transition(FRHITransitionInfo(&SrcSurface, ERHIAccess::SRVGraphicsPixel, ERHIAccess::Present));
 	}
 	else
 	{
@@ -708,7 +720,10 @@ inline static void CopyImageToBackBuffer(FVulkanCommandListContext& Context, FVu
 
 	{
 		FVulkanPipelineBarrier Barrier;
-		Barrier.AddImageLayoutTransition(SrcSurface.Image, SrcSurfaceLayout, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, FVulkanPipelineBarrier::MakeSubresourceRange(VK_IMAGE_ASPECT_COLOR_BIT, 0, 1));
+		if (!bNeedsVulkanPreTransform)
+		{
+			Barrier.AddImageLayoutTransition(SrcSurface.Image, SrcSurfaceLayout, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, FVulkanPipelineBarrier::MakeSubresourceRange(VK_IMAGE_ASPECT_COLOR_BIT, 0, 1));
+		}
 		Barrier.AddImageLayoutTransition(DstSurface.Image, DstSurfaceLayout, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR, FVulkanPipelineBarrier::MakeSubresourceRange(VK_IMAGE_ASPECT_COLOR_BIT, 0, 1));
 		Barrier.Execute(CmdBuffer);
 	}

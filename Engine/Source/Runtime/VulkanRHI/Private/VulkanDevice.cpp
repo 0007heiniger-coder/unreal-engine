@@ -1793,8 +1793,8 @@ void FVulkanDevice::InitGPU()
 	// always look in the saved directory (for the cache from previous run that wasn't moved over to stage directory)
 	CacheFilenames.Add(VulkanRHI::GetPipelineCacheFilename());
 
-	// Compute timestamp render query support before constructing ImmediateContext so its
-	// bSupportsBreadcrumbs flag matches all parallel FVulkanCommandListContext instances.
+	// Compute timestamp render query support before constructing ImmediateContext so timestamp
+	// gating is established consistently for immediate and parallel contexts.
 	{
 		const FVulkanQueue* GfxQueue = GetGraphicsQueue();
 		const bool bHasValidTimestampBits = GfxQueue && QueueFamilyProps.IsValidIndex(GfxQueue->GetFamilyIndex())
@@ -1835,6 +1835,17 @@ void FVulkanDevice::PrepareForDestroy()
 	WaitUntilIdle();
 }
 
+void FVulkanDevice::ReleasePendingResources()
+{
+	ImmediateContext->ReleasePendingState();
+
+	if (TransientHeapCache)
+	{
+		delete TransientHeapCache;
+		TransientHeapCache = nullptr;
+	}
+}
+
 void FVulkanDevice::Destroy()
 {
 #if VULKAN_SUPPORTS_VALIDATION_CACHE
@@ -1848,18 +1859,6 @@ void FVulkanDevice::Destroy()
 		}
 	}
 #endif
-
-	// Release pending state that might hold references to RHI resources before we do final FlushPendingDeletes
-	ImmediateContext->ReleasePendingState();
-
-	if (TransientHeapCache)
-	{
-		delete TransientHeapCache;
-		TransientHeapCache = nullptr;
-	}
-
-	// Flush all pending deletes before destroying the device and any Vulkan context objects.
-	FRHICommandListExecutor::GetImmediateCommandList().ImmediateFlush(EImmediateFlushType::FlushRHIThreadFlushResources);
 
 	delete DescriptorSetCache;
 	DescriptorSetCache = nullptr;

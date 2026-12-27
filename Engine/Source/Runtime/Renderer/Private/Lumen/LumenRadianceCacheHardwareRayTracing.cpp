@@ -648,7 +648,14 @@ void LumenRadianceCache::RenderLumenHardwareRayTracingRadianceCache(
 				CompactedTraceTexelAllocatorArray[IndexInBatch] = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateBufferDesc(sizeof(uint32), 2), TEXT("Lumen.RadianceCache.CompactedTraceTexelAllocator"));;
 				AddClearUAVPass(GraphBuilder, GraphBuilder.CreateUAV(CompactedTraceTexelAllocatorArray[IndexInBatch], PF_R32_UINT), 0, ComputePassFlags);
 
-				const int32 NumCompactedTraceTexelDataElements = TempTraceAtlasResolution.X * TempTraceAtlasResolution.Y;
+				int32 NumCompactedTraceTexelDataElements = 1;
+				if (BatchTracingParameters.RadianceCache[IndexInBatch].FarField != 0)
+				{
+					const FRadianceCacheSetup& Setup = SetupOutputArray[BaseRadianceCacheIndex + IndexInBatch];
+					const FIntPoint TempProbeAtlasSizeInTexels = Setup.UpdateParameters.TempProbeAtlasSizeInProbes * InputArray[BaseRadianceCacheIndex + IndexInBatch].RadianceCacheInputs.RadianceProbeResolution;
+					NumCompactedTraceTexelDataElements = TempProbeAtlasSizeInTexels.X * TempProbeAtlasSizeInTexels.Y;
+				}
+
 				CompactedTraceTexelDataArray[IndexInBatch] = GraphBuilder.CreateBuffer(FRDGBufferDesc::CreateBufferDesc(sizeof(uint32), NumCompactedTraceTexelDataElements), TEXT("Lumen.RadianceCache.CompactedTraceTexelData"));
 			}
 

@@ -364,7 +364,7 @@ static inline VkAttachmentLoadOp RenderTargetLoadActionToVulkan(ERenderTargetLoa
 	return OutLoadAction;
 }
 
-static inline VkAttachmentStoreOp RenderTargetStoreActionToVulkan(ERenderTargetStoreAction InStoreAction)
+static inline VkAttachmentStoreOp RenderTargetStoreActionToVulkan(ERenderTargetStoreAction InStoreAction, bool bIsMemoryless)
 {
 	VkAttachmentStoreOp OutStoreAction = VK_ATTACHMENT_STORE_OP_MAX_ENUM;
 
@@ -374,8 +374,10 @@ static inline VkAttachmentStoreOp RenderTargetStoreActionToVulkan(ERenderTargetS
 		OutStoreAction = VK_ATTACHMENT_STORE_OP_STORE;
 		break;
 	case ERenderTargetStoreAction::ENoAction:
-	case ERenderTargetStoreAction::EMultisampleResolve:
 		OutStoreAction = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+		break;
+	case ERenderTargetStoreAction::EMultisampleResolve:
+		OutStoreAction = bIsMemoryless ? VK_ATTACHMENT_STORE_OP_DONT_CARE : VK_ATTACHMENT_STORE_OP_STORE;
 		break;
 	default:
 		break;

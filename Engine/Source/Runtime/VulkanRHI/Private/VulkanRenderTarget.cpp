@@ -477,12 +477,12 @@ void FVulkanDynamicRHI::RHIRead3DSurfaceFloatData(FRHITexture* TextureRHI, FIntR
 	const uint32 Size = NumPixels * sizeof(FFloat16Color);
 
 	// Allocate the output buffer.
-	OutData.SetNumUninitialized(Size);
+	OutData.SetNumUninitialized(NumPixels);
 
 	if (GIgnoreCPUReads)
 	{
 		// Debug: Fill with CPU
-		FMemory::Memzero(OutData.GetData(), Size * sizeof(FFloat16Color));
+		FMemory::Memzero(OutData.GetData(), Size);
 		return;
 	}
 

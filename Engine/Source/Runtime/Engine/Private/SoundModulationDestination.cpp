@@ -396,10 +396,33 @@ namespace Audio
 			return;
 		}
 
+		UpdateModulatorsInternal(MoveTemp(ProxySettings), TWeakPtr<IAudioModulationManager>(AudioDevice->ModulationInterface));
+	}
+
+	void FModulationDestination::SetModulators(const TSet<TObjectPtr<USoundModulatorBase>>& InModulators, TWeakPtr<IAudioModulationManager> InModulationInterface)
+	{
+		if (!InModulationInterface.IsValid())
+		{
+			return;
+		}
+
+		TArray<TUniquePtr<Audio::IModulatorSettings>> ProxySettings;
+		Algo::TransformIf(
+			InModulators,
+			ProxySettings,
+			[](const USoundModulatorBase* Mod) { return Mod != nullptr; },
+			[](const USoundModulatorBase* Mod) { return Mod->CreateProxySettings(); }
+		);
+
+		UpdateModulatorsInternal(MoveTemp(ProxySettings), MoveTemp(InModulationInterface));
+	}
+
+	void FModulationDestination::UpdateModulatorsInternal(TArray<TUniquePtr<Audio::IModulatorSettings>>&& ProxySettings, TWeakPtr<IAudioModulationManager> InModulationInterface)
+	{
 		FAudioThread::RunCommandOnAudioThread(
 		[
 			DestinationDataPtr = TWeakPtr<FModulationDestinationData>(DestinationData),
-			ModInterfacePtr = TWeakPtr<IAudioModulationManager>(AudioDevice->ModulationInterface),
+			ModInterfacePtr = MoveTemp(InModulationInterface),
 			ModSettings = MoveTemp(ProxySettings)
 		]() mutable
 		{

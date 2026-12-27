@@ -1,0 +1,26 @@
+Live++
+
+Copyright (c) Molecular Matters GmbH. All rights reserved.
+
+Unreal Engine includes Live++, software developed and owned by Molecular
+Matters GmbH that Unreal Engine uses for Live Coding. "Live++" means that
+software in source-code and object-code form, including every file that
+carries a Molecular Matters GmbH copyright notice and any updates to it.
+
+Live++ is Third-Party Software under Section 9(b) of the Unreal Engine End
+User License Agreement (the "EULA"). The additional terms below apply to
+Live++ and take precedence over the EULA where they are inconsistent with
+it. Capitalized terms have the meanings given in the EULA.
+
+1. You may use, reproduce, modify and Distribute Live++ only as an integral
+   part of Unreal Engine.
+
+2. You may not use, reproduce, modify, Distribute, sublicense or otherwise
+   exploit Live++, or any part or modified version of it, on a stand-alone
+   basis or in any other manner than as an integral part of Unreal Engine.
+   For example, you may not extract Live++ from Unreal Engine to use it
+   with, or include it in, other software.
+
+3. No other rights in Live++ are granted to you, and all rights not granted
+   are reserved. Molecular Matters GmbH is an intended third-party
+   beneficiary of these terms.

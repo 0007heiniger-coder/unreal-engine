@@ -99,8 +99,7 @@ float3 GetLastFrameProbeTranslatedWorldPosition(uint3 LastFrameProbeCoord, uint 
 	float CellSize = LastFrameClipmapCornerTWSAndCellSize[ClipmapIndex].w;
 
 	const float3 CornerToProbe = (LastFrameProbeCoord + 0.5) * CellSize;
-	float3 PreViewTranslationOffset = DFFastLocalSubtractDemote(PrimaryView.PreViewTranslation, PrimaryView.PrevPreViewTranslation);
-	return CornerTranslatedWorldSpace + CornerToProbe + PreViewTranslationOffset;
+	return CornerTranslatedWorldSpace + CornerToProbe;
 }
 
 void FreeProbeIndex(uint ProbeIndex)

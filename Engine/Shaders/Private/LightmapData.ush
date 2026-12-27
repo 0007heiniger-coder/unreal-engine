@@ -98,9 +98,11 @@ FLightmapSceneData GetLightmapData(uint LightmapDataIndex, uint DrawInstanceId)
 	#if USE_INSTANCE_CULLING
 		return GetLightmapDataFromUniformBuffer();
 	#else
+		uint PrimitiveSlotIndex = LoadInstanceDataUBO(DrawInstanceId).BatchedPrimitiveSlotIndex;
+
 		FLightmapSceneData LightmapData = (FLightmapSceneData)0;
-		LightmapData.LightMapCoordinateScaleBias = LoadPrimitiveDataElementUBO(DrawInstanceId, 0u);
-		LightmapData.ShadowMapCoordinateScaleBias = LoadPrimitiveDataElementUBO(DrawInstanceId, 1u);
+		LightmapData.LightMapCoordinateScaleBias = LoadPrimitiveDataElementUBO(PrimitiveSlotIndex, 0u);
+		LightmapData.ShadowMapCoordinateScaleBias = LoadPrimitiveDataElementUBO(PrimitiveSlotIndex, 1u);
 		return LightmapData;
 	#endif
 #else	

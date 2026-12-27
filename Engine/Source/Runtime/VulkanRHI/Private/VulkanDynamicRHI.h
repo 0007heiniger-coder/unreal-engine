@@ -362,7 +362,11 @@ protected:
 	void ShutdownSubmissionPipe();
 	bool ProcessSubmissionQueue();
 	bool ProcessInterruptQueue();
-	bool WaitAndProcessInterruptQueue();
+	bool WaitAndProcessInterruptQueue()
+	{
+		return WaitAndProcessInterruptQueue(nullptr);
+	}
+	bool WaitAndProcessInterruptQueue(FGraphEvent* WaitEvent);
 	void KickInterruptThread();
 
 	struct FVulkanTimingArray : public TArray<TUniquePtr<FVulkanTiming>, TInlineAllocator<(int32)EVulkanQueueType::Count>>

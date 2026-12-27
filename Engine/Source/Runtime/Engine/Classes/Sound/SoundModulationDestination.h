@@ -209,11 +209,18 @@ namespace Audio
 			ENGINE_API void SetModulators(const TSet<TObjectPtr<USoundModulatorBase>>& InModulators);
 			ENGINE_API void SetModulators(const TSet<USoundModulatorBase*>& InModulators);
 			ENGINE_API void SetModulators(const TSet<const USoundModulatorBase*>& InModulators);
-		
+
+			/** Updates the set of Modulators on this Destination, using the given modulation interface instead of looking the device
+			 * up through FAudioDeviceManager. Use it from the audio render thread when the caller already has the device's modulation
+			 * interface: the device manager lookup takes DeviceMapCriticalSection, which is held while an audio device is created.
+			 */
+			ENGINE_API void SetModulators(const TSet<TObjectPtr<USoundModulatorBase>>& InModulators, TWeakPtr<IAudioModulationManager> InModulationInterface);
+
 			ENGINE_API void ClearModulators();
 
 	private:
 			ENGINE_API void UpdateModulatorsInternal(TArray<TUniquePtr<Audio::IModulatorSettings>>&& ProxySettings);
+			void UpdateModulatorsInternal(TArray<TUniquePtr<Audio::IModulatorSettings>>&& ProxySettings, TWeakPtr<IAudioModulationManager> InModulationInterface);
 
 			struct FModulationDestinationData
 			{

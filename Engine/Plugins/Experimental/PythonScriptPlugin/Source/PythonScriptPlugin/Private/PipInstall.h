@@ -77,6 +77,7 @@ private:
 	void WriteSitePackagePthFile() const;
 	bool SetupPipInstallUtils(FFeedbackContext* Context) const;
 	bool CheckPipInstallUtils(FFeedbackContext* Context) const;
+	void UpgradeVenvPip(FFeedbackContext* Context) const;
 
 	FString ParseVenvVersion() const;
 	FString SetupPipInstallCmd(const FString& ParsedReqsFile, const TArray<FString>& ExtraUrls) const;

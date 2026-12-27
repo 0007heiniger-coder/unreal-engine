@@ -11,6 +11,7 @@
 #include "Framework/Application/SlateApplication.h"
 #include "Interfaces/IMainFrameModule.h"
 #include "Internationalization/Text.h"
+#include "Misc/App.h"
 #include "Widgets/SWindow.h"
 #include "Widgets/Input/SButton.h"
 #include "Widgets/Layout/SUniformGridPanel.h"
@@ -255,6 +256,13 @@ EPipInstallDialogResult FPipInstallHelper::ShowPipInstallDialog(bool bAllowBackg
 	{
 		UE_LOGF(LogPython, Error, "Unable to initialize Pip Install");
 		return EPipInstallDialogResult::Error;
+	}
+
+	// Don't spawn dialog on unattended/commandlet runs
+	if (FApp::IsUnattended() || IsRunningCommandlet() || !FSlateApplication::IsInitialized())
+	{
+		UE_LOGF(LogPython, Error, "Cannot initialize pip install dialog in unattended session");
+		return EPipInstallDialogResult::Canceled;
 	}
 
 	//if (PipInstall.IsInstalling())

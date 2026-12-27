@@ -1861,7 +1861,7 @@ namespace UE::RHI::GPUProfiler
 
 			void TrimSignals(uint64 CPUTimestamp)
 			{
-				// Remove all signals that occured on the GPU timeline before this frame boundary on the CPU.
+				// Remove all signals that occurred on the GPU timeline before this frame boundary on the CPU.
 				int32 Index = Algo::LowerBoundBy(Signals, CPUTimestamp, [](FResolvedSignal const& Signal) { return Signal.GPUTimestampBOP; });
 				if (Index >= 0)
 				{
@@ -2054,7 +2054,6 @@ namespace UE::RHI::GPUProfiler
 
 				case FEvent::EType::Stats:
 					{
-						check(QueueState.bBusy);
 						QueueState.Stats(Event->Value.Get<FEvent::FStats>());
 					}
 					break;

@@ -33,13 +33,13 @@ static FAutoConsoleVariableRef CVarVulkanMaxBarriersPerBatch(
 	ECVF_Default
 );
 
-int32 GVulkanAllowSplitBarriers = 1;
+int32 GVulkanAllowSplitBarriers = 0;
 static FAutoConsoleVariableRef CVarVulkanAllowSplitBarriers(
 	TEXT("r.Vulkan.AllowSplitBarriers"),
 	GVulkanAllowSplitBarriers,
 	TEXT("Will limit the number of barriers sent per batch\n")
-	TEXT(" 0: Disable split barriers\n")
-	TEXT(" 1: Allow split barriers using Synchronization2 events (default)\n"),
+	TEXT(" 0: Disable split barriers (default)\n")
+	TEXT(" 1: Allow split barriers using Synchronization2 events\n"),
 	ECVF_Default
 );
 

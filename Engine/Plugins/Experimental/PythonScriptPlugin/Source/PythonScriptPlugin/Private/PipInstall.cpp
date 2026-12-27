@@ -434,6 +434,7 @@ bool FPipInstall::SetupPipEnv(FFeedbackContext* Context, bool bForceRebuild /* =
 
 	if (!bForceRebuild && FPaths::FileExists(VenvInterp))
 	{
+		UpgradeVenvPip(Context);
 		return SetupPipInstallUtils(Context);
 	}
 
@@ -729,6 +730,26 @@ bool FPipInstall::SetupPipInstallUtils(FFeedbackContext* Context) const
 	return (RunPythonCmd(VenvInterp, Cmd, Context) == 0);
 }
 
+
+// Upgrade pip in an existing venv to the version bundled with its python's ensurepip
+// NOTE: This must match PipEnv.UpgradeVenvPip in PipInstallMode.cs in order to support UBT functionality
+void FPipInstall::UpgradeVenvPip(FFeedbackContext* Context) const
+{
+	TRACE_CPUPROFILER_EVENT_SCOPE(FPipInstall::UpgradeVenvPip);
+
+	// Exit codes: 0 = pip is current, 2 = pip is older than bundled, 1 = check failed (e.g. no ensurepip or packaging): skip
+	const FString CheckCmd = TEXT("-c \"import sys,ensurepip,importlib.metadata;from packaging.version import Version;sys.exit(2 if Version(importlib.metadata.version('pip')) < Version(ensurepip.version()) else 0)\"");
+	if (RunPythonCmd(VenvInterp, CheckCmd, Context) != 2)
+	{
+		return;
+	}
+
+	UE_LOGF(LogPython, Display, "Updating pip in %ls to the bundled ensurepip version", *PipInstallPath);
+	if (RunPythonCmd(VenvInterp, TEXT("-m ensurepip --upgrade"), Context) != 0)
+	{
+		UE_LOGF(LogPython, Warning, "Unable to update pip in %ls (continuing with the existing pip)", *PipInstallPath);
+	}
+}
 
 bool FPipInstall::CheckPipInstallUtils(FFeedbackContext* Context) const
 {

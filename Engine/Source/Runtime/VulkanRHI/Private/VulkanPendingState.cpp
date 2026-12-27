@@ -20,6 +20,15 @@ static FAutoConsoleVariableRef CVarVulkanNumFramesToWaitForDescriptorDelete(
 	ECVF_ReadOnly
 );
 
+int32 GVulkanPSOFreeAfterUnusedFrames = 0;
+static FAutoConsoleVariableRef GVulkanPSOFreeAfterUnusedFramesCVar(
+	TEXT("r.Vulkan.PSOFreeAfterUnusedFrames"),
+	GVulkanPSOFreeAfterUnusedFrames,
+	TEXT("0: unused PSOs are not removed from the Context's PSO cache.\n")
+	TEXT(">0: The number of frames an unused PSO can remain in the Context's PSO cache. When this is exceeded the PSO is destroyed and memory returned to the system. This can save memory with the risk of increased hitching. (default=0)"), 
+	ECVF_ReadOnly
+);
+
 FVulkanDescriptorPool::FVulkanDescriptorPool(FVulkanDevice* InDevice, const FVulkanDescriptorSetsLayout& InLayout, uint32 MaxSetsAllocations)
 	: Device(InDevice)
 	, MaxDescriptorSets(0)
@@ -336,6 +345,25 @@ FVulkanPendingComputeState::~FVulkanPendingComputeState()
 	}
 }
 
+void FVulkanPendingComputeState::TrimPipelineStates()
+{
+	const int32 MaxUnusedFrames = GVulkanPSOFreeAfterUnusedFrames;
+	if (MaxUnusedFrames > 0)
+	{
+		const uint32 CurrentFrame = GFrameNumberRenderThread;
+		for (auto It = PipelineStates.CreateIterator(); It; ++It)
+		{
+			FVulkanComputePipelineDescriptorState* State = It->Value;
+			if ((State != CurrentState) && ((int32)(CurrentFrame - It->Key->FrameCounter.Get()) > MaxUnusedFrames))
+			{
+				// Remove before deleting, the state may hold the last reference on the pipeline used as key
+				It.RemoveCurrent();
+				delete State;
+			}
+		}
+	}
+}
+
 bool FVulkanPendingComputeState::PrepareForDispatch(FVulkanCommandListContext& Context)
 {
 #if VULKAN_ENABLE_AGGRESSIVE_STATS
@@ -388,6 +416,25 @@ FVulkanPendingGfxState::~FVulkanPendingGfxState()
 	{
 		FVulkanGraphicsPipelineDescriptorState* State = Pair.Value;
 		delete State;
+	}
+}
+
+void FVulkanPendingGfxState::TrimPipelineStates()
+{
+	const int32 MaxUnusedFrames = GVulkanPSOFreeAfterUnusedFrames;
+	if (MaxUnusedFrames > 0)
+	{
+		const uint32 CurrentFrame = GFrameNumberRenderThread;
+		for (auto It = PipelineStates.CreateIterator(); It; ++It)
+		{
+			FVulkanGraphicsPipelineDescriptorState* State = It->Value;
+			if ((State != CurrentState) && ((int32)(CurrentFrame - It->Key->FrameCounter.Get()) > MaxUnusedFrames))
+			{
+				// Remove before deleting, the state may hold the last reference on the pipeline used as key
+				It.RemoveCurrent();
+				delete State;
+			}
+		}
 	}
 }
 
@@ -924,18 +971,27 @@ void FVulkanPendingGfxState::UpdateInputAttachments(FVulkanCommandListContext& C
 			case FVulkanShaderHeader::EAttachmentType::Depth:
 			{
 				const FVulkanView::FTextureView* PartialDepthView = nullptr;
+				VkImageLayout DepthInputLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
 				if (bHasDynamicRendering)
 				{
 					FVulkanDynamicRenderingInfo* DynamicRenderingInfo = GetDynamicRenderingInfo();
 					checkf(DynamicRenderingInfo->PartialDepthAttachmentView, TEXT("Missing PartialDepthAttachmentView for input attachments!"))
 					PartialDepthView = &DynamicRenderingInfo->PartialDepthAttachmentView->GetTextureView();
+
+					// The descriptor must declare the layout the depth aspect is in during the pass, which is not
+					// always DEPTH_STENCIL_READ_ONLY_OPTIMAL: the stencil aspect can be writable while depth is
+					// fetched (e.g. light stencil culling in deferred shading subpasses).
+					if (const VkRenderingAttachmentInfo* DepthAttachment = DynamicRenderingInfo->RenderingInfo.pDepthAttachment)
+					{
+						DepthInputLayout = DepthAttachment->imageLayout;
+					}
 				}
 				else
 				{
 					PartialDepthView = &Context.GetCurrentFramebuffer()->GetPartialDepthTextureView();
 				}
 
-				CurrentState->SetInputAttachment(ShaderStage::Pixel, AttachmentData.BindingIndex, *PartialDepthView, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+				CurrentState->SetInputAttachment(ShaderStage::Pixel, AttachmentData.BindingIndex, *PartialDepthView, DepthInputLayout);
 			}
 			break;
 			default:

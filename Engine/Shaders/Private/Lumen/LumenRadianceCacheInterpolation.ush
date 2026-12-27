@@ -237,11 +237,13 @@ uint EncodeProbeDepth(FProbeDepth ProbeDepth)
 
 FProbeDepth DecodeProbeDepth(uint Encoded)
 {
+	const uint MaxFiniteHalfBits = 0x7BFF;
+
 	FProbeDepth ProbeDepth;
 	ProbeDepth.bHit = Encoded != 0xFFFF;
 	ProbeDepth.bFrontface = (Encoded & 0x8000) != 0;
 	ProbeDepth.bTwoSided = (Encoded & 0x1) != 0;
-	ProbeDepth.HitDistance = ProbeDepth.bHit ? f16tof32(Encoded & 0x7FFE) : 65503.0f;
+	ProbeDepth.HitDistance = f16tof32(min(Encoded & 0x7FFE, MaxFiniteHalfBits));
 	return ProbeDepth;
 }
 

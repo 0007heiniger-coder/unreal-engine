@@ -324,10 +324,14 @@ Buffer<float4> ProbeTraceData;
 void ClearProbePDFs(uint DispatchThreadId : SV_DispatchThreadID)
 {
 	uint ProbeTraceIndex = DispatchThreadId / NUM_RADIANCE_PROBE_PDF_COEFFICIENTS;
-	uint ProbeIndex = GetProbeIndexFromProbeTraceData(ProbeTraceData[ProbeTraceIndex]);
-	uint CoefficientIndex = DispatchThreadId - ProbeTraceIndex * NUM_RADIANCE_PROBE_PDF_COEFFICIENTS;
 
-	RWRadianceProbeSH_PDF[ProbeIndex * NUM_RADIANCE_PROBE_PDF_COEFFICIENTS + CoefficientIndex] = 0;
+	if (ProbeTraceIndex < min(ProbeTraceAllocator[0], MaxProbesToTrace))
+	{
+		uint ProbeIndex = GetProbeIndexFromProbeTraceData(ProbeTraceData[ProbeTraceIndex]);
+		uint CoefficientIndex = DispatchThreadId - ProbeTraceIndex * NUM_RADIANCE_PROBE_PDF_COEFFICIENTS;
+
+		RWRadianceProbeSH_PDF[ProbeIndex * NUM_RADIANCE_PROBE_PDF_COEFFICIENTS + CoefficientIndex] = 0;
+	}
 }
 
 #endif
@@ -1126,10 +1130,11 @@ void FilterProbeRadianceWithGatherCS(
 					{
 						float3 NeighborOcclusionTestPosition = NeighborTranslatedWorldPosition + OcclusionTestOffset * WorldConeDirection;
 						float3 ToNeighborOcclusionPosition = NeighborOcclusionTestPosition - TraceData.ProbeTranslatedWorldCenter;
-						uint2 ProbeTexelCoordForNeighborOcclusionPosition = InverseEquiAreaSphericalMapping(ToNeighborOcclusionPosition) * RadianceProbeResolution;
+						uint2 ProbeTexelCoordForNeighborOcclusionPosition = min(uint2(InverseEquiAreaSphericalMapping(ToNeighborOcclusionPosition) * RadianceProbeResolution), RadianceProbeResolution - 1);
 						float ProbeDepthForNeighborOcclusionPosition = DecodeProbeDepth(DepthProbeAtlasTexture[ProbeTexelCoordForNeighborOcclusionPosition + ProbeAtlasBaseCoord]).HitDistance;
 
-						if (ProbeDepthForNeighborOcclusionPosition * ProbeDepthForNeighborOcclusionPosition < dot(ToNeighborOcclusionPosition, ToNeighborOcclusionPosition))
+						// Small bias for EncodeProbeDepth precision
+						if (Pow2(ProbeDepthForNeighborOcclusionPosition * (1.0f + 1.0f / 256.0f)) < dot(ToNeighborOcclusionPosition, ToNeighborOcclusionPosition))
 						{
 							OcclusionWeight = 0.0f;
 						}
@@ -1139,10 +1144,11 @@ void FilterProbeRadianceWithGatherCS(
 					{
 						float3 OcclusionTestPosition = TraceData.ProbeTranslatedWorldCenter + OcclusionTestOffset * WorldConeDirection;
 						float3 ToOcclusionPosition = OcclusionTestPosition - NeighborTranslatedWorldPosition;
-						uint2 NeighborProbeTexelCoordForOcclusionPosition = InverseEquiAreaSphericalMapping(ToOcclusionPosition) * RadianceProbeResolution;
+						uint2 NeighborProbeTexelCoordForOcclusionPosition = min(uint2(InverseEquiAreaSphericalMapping(ToOcclusionPosition) * RadianceProbeResolution), RadianceProbeResolution - 1);
 						float NeighborProbeDepthForNeighborOcclusionPosition = DecodeProbeDepth(DepthProbeAtlasTexture[NeighborProbeTexelCoordForOcclusionPosition + NeighborProbeAtlasBaseCoord]).HitDistance;
 
-						if (NeighborProbeDepthForNeighborOcclusionPosition * NeighborProbeDepthForNeighborOcclusionPosition < dot(ToOcclusionPosition, ToOcclusionPosition))
+						// Small bias for EncodeProbeDepth precision
+						if (Pow2(NeighborProbeDepthForNeighborOcclusionPosition * (1.0f + 1.0f / 256.0f)) < dot(ToOcclusionPosition, ToOcclusionPosition))
 						{
 							OcclusionWeight = 0.0f;
 						}

@@ -2770,9 +2770,18 @@ namespace Audio
 
 	void FMixerSubmix::UpdateModulationSettings(const TSet<TObjectPtr<USoundModulatorBase>>& InOutputModulators, const TSet<TObjectPtr<USoundModulatorBase>>& InWetLevelModulators, const TSet<TObjectPtr<USoundModulatorBase>>& InDryLevelModulators)
 	{
-		VolumeMod.SetModulators(InOutputModulators);
-		WetLevelMod.SetModulators(InWetLevelModulators);
-		DryLevelMod.SetModulators(InDryLevelModulators);
+		// Pass the device's modulation interface directly. Looking the device up through FAudioDeviceManager takes
+		// DeviceMapCriticalSection, and this runs on the audio render thread, which can start while the game thread holds that lock
+		// to create this device. If device creation then fails and joins the render thread, that lookup deadlocks.
+		if (!MixerDevice->IsModulationPluginEnabled() || !MixerDevice->ModulationInterface.IsValid())
+		{
+			return;
+		}
+
+		const TWeakPtr<IAudioModulationManager> ModulationInterface = MixerDevice->ModulationInterface;
+		VolumeMod.SetModulators(InOutputModulators, ModulationInterface);
+		WetLevelMod.SetModulators(InWetLevelModulators, ModulationInterface);
+		DryLevelMod.SetModulators(InDryLevelModulators, ModulationInterface);
 	}
 
 	void FMixerSubmix::SetModulationBaseLevels(float InVolumeModBaseDb, float InWetModBaseDb, float InDryModBaseDb)

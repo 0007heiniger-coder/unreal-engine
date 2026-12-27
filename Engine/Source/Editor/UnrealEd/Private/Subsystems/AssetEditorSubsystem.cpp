@@ -9,6 +9,7 @@
 #include "AnalyticsEventAttribute.h"
 #include "UObject/Package.h"
 #include "CoreGlobals.h"
+#include "Editor.h"
 #include "AssetToolsModule.h"
 #include "IAssetTools.h"
 #include "IMessageContext.h"
@@ -61,6 +62,19 @@ void UAssetEditorSubsystem::Initialize(FSubsystemCollectionBase& Collection)
 	FCoreUObjectDelegates::OnPackageReloaded.AddUObject(this, &UAssetEditorSubsystem::HandlePackageReloaded);
 
 	GEditor->OnEditorClose().AddUObject(this, &UAssetEditorSubsystem::OnEditorClose);
+
+	// An exit that skips the main frame's shutdown (QUIT_EDITOR, RequestEngineExit) never broadcasts OnEditorClose, so asset
+	// editors are still open when the engine exits. Close them the way a normal quit does, while the world and the editor
+	// subsystems they use still exist. Slate would otherwise destroy them during its own shutdown, after both are gone.
+	FEditorDelegates::OnEditorPreExit.AddWeakLambda(this, [this]()
+	{
+		if (!OpenedEditors.IsEmpty())
+		{
+			UE_LOGF(LogAssetEditorSubsystem, Log, "Closing the asset editors still open at engine exit");
+			OnEditorClose();
+		}
+	});
+
 	FCoreDelegates::OnEnginePreExit.AddUObject(this, &UAssetEditorSubsystem::UnregisterEditorModes);
 	FCoreDelegates::OnAllModuleLoadingPhasesComplete.AddUObject(this, &UAssetEditorSubsystem::RegisterEditorModes);
 
@@ -81,6 +95,7 @@ void UAssetEditorSubsystem::Deinitialize()
 {
 	FCoreUObjectDelegates::OnPackageReloaded.RemoveAll(this);
 	GEditor->OnEditorClose().RemoveAll(this);
+	FEditorDelegates::OnEditorPreExit.RemoveAll(this);
 	FCoreDelegates::OnEnginePreExit.RemoveAll(this);
 	FCoreDelegates::GetOnPostEngineInit().RemoveAll(this);
 	SMInstanceElementDataUtil::OnSMInstanceElementsEnabledChanged().RemoveAll(this);

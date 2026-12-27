@@ -57,6 +57,8 @@ public:
 
 	bool PrepareForDispatch(FVulkanCommandListContext& Context);
 
+	void TrimPipelineStates();
+
 	inline const FVulkanComputeShader* GetCurrentShader() const
 	{
 		return CurrentPipeline ? ResourceCast(CurrentPipeline->GetComputeShader()) : nullptr;
@@ -222,6 +224,8 @@ public:
 	void PrepareForDraw(FVulkanCommandListContext& Context);
 
 	bool SetGfxPipeline(FVulkanGraphicsPipelineState* InGfxPipeline, bool bForceReset);
+
+	void TrimPipelineStates();
 
 	void UpdateDynamicStates(FVulkanCommandBuffer& CommandBuffer);
 

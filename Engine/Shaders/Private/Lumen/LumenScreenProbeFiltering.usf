@@ -26,7 +26,7 @@ RWTexture2D<UNORM float> RWScreenProbeExtraAO;
 Texture2D TraceRadiance;
 float MaxRayIntensity;
 
-groupshared uint SharedAccumulators[THREADGROUP_SIZE * THREADGROUP_SIZE][6];
+groupshared uint SharedAccumulators[6][THREADGROUP_SIZE * THREADGROUP_SIZE];
 
 [numthreads(THREADGROUP_SIZE, THREADGROUP_SIZE, 1)]
 void ScreenProbeCompositeTracesWithScatterCS(
@@ -47,12 +47,12 @@ void ScreenProbeCompositeTracesWithScatterCS(
 			if (all(ProbeTexelCoord < ScreenProbeGatherOctahedronResolution))
 			{
 				uint ThreadIndex = ProbeTexelCoord.y * ScreenProbeGatherOctahedronResolution + ProbeTexelCoord.x;
-				SharedAccumulators[ThreadIndex][0] = 0;
-				SharedAccumulators[ThreadIndex][1] = 0;
-				SharedAccumulators[ThreadIndex][2] = 0;
-				SharedAccumulators[ThreadIndex][3] = 0;
-				SharedAccumulators[ThreadIndex][4] = 0;
-				SharedAccumulators[ThreadIndex][5] = asuint(GetProbeMaxHitDistance());
+				SharedAccumulators[0][ThreadIndex] = 0;
+				SharedAccumulators[1][ThreadIndex] = 0;
+				SharedAccumulators[2][ThreadIndex] = 0;
+				SharedAccumulators[3][ThreadIndex] = 0;
+				SharedAccumulators[4][ThreadIndex] = 0;
+				SharedAccumulators[5][ThreadIndex] = asuint(GetProbeMaxHitDistance());
 			}
 
 			GroupMemoryBarrierWithGroupSync();
@@ -119,17 +119,20 @@ void ScreenProbeCompositeTracesWithScatterCS(
 					float LightingQuantizeScale = MaxValuePerThread / MaxRayIntensity;
 					uint3 QuantizedLighting = Lighting * LightingQuantizeScale;
 
-					InterlockedAdd(SharedAccumulators[ThreadIndex][0], QuantizedLighting.x);
-					InterlockedAdd(SharedAccumulators[ThreadIndex][1], QuantizedLighting.y);
-					InterlockedAdd(SharedAccumulators[ThreadIndex][2], QuantizedLighting.z);
-					// Flag that we have at least 1 valid sample
-					SharedAccumulators[ThreadIndex][3] = 1;
+					InterlockedAdd(SharedAccumulators[0][ThreadIndex], QuantizedLighting.x);
+					InterlockedAdd(SharedAccumulators[1][ThreadIndex], QuantizedLighting.y);
+					InterlockedAdd(SharedAccumulators[2][ThreadIndex], QuantizedLighting.z);
 
 					FProbeRayDistance ProbeRayDistance = DecodeProbeRayDistance(TraceHit.Load(int3(TraceBufferCoord, 0)).x);
 
-					float WeightQuantizeScale = MaxValuePerThread;
-					InterlockedAdd(SharedAccumulators[ThreadIndex][4], (uint)((ProbeRayDistance.bMoving ? 1 : 0) * SampleWeight * WeightQuantizeScale));
-					InterlockedMin(SharedAccumulators[ThreadIndex][5], asuint(ProbeRayDistance.HitDistance));
+					// Max MipSize is 64 because RayTexelCoord.x/y is encoded using 6 bits, hence min SampleWeight is (1/64)^2 = 1/4096. Also, SampleWeight is always 4^-k where k is a non negative integer
+					float WeightQuantizeScale = 4096.0;
+					InterlockedAdd(SharedAccumulators[3][ThreadIndex], uint(SampleWeight * WeightQuantizeScale));
+					if (ProbeRayDistance.bMoving)
+					{
+						InterlockedAdd(SharedAccumulators[4][ThreadIndex], uint(SampleWeight * WeightQuantizeScale));
+					}
+					InterlockedMin(SharedAccumulators[5][ThreadIndex], asuint(ProbeRayDistance.HitDistance));
 				}
 			}
 
@@ -140,20 +143,18 @@ void ScreenProbeCompositeTracesWithScatterCS(
 				float InvMaxValuePerThread = ((float)ScreenProbeTracingOctahedronResolution * ScreenProbeTracingOctahedronResolution) / (float)0xFFFFFFFF;
 				float InvLightingQuantizeScale = MaxRayIntensity * InvMaxValuePerThread;
 				uint ThreadIndex = ProbeTexelCoord.y * ScreenProbeGatherOctahedronResolution + ProbeTexelCoord.x;
-				float3 Lighting = float3(SharedAccumulators[ThreadIndex][0], SharedAccumulators[ThreadIndex][1], SharedAccumulators[ThreadIndex][2]) * InvLightingQuantizeScale;
-				float InvWeightQuantizeScale = InvMaxValuePerThread;
-				bool bAnySampleValid = SharedAccumulators[ThreadIndex][3] > 0;
-				float TexelMoving = SharedAccumulators[ThreadIndex][4] * InvWeightQuantizeScale;
-				float MinHitDistance = asfloat(SharedAccumulators[ThreadIndex][5]);
+				float3 Lighting = float3(SharedAccumulators[0][ThreadIndex], SharedAccumulators[1][ThreadIndex], SharedAccumulators[2][ThreadIndex]) * InvLightingQuantizeScale;
+				float InvWeightQuantizeScale = 1.0 / 4096.0;
+				float WeightSum = SharedAccumulators[3][ThreadIndex] * InvWeightQuantizeScale;
+				bool bAnySampleValid = WeightSum > 0.0;
+				float TexelMoving = SharedAccumulators[4][ThreadIndex] * InvWeightQuantizeScale;
+				float MinHitDistance = asfloat(SharedAccumulators[5][ThreadIndex]);
 
-				if (!bAnySampleValid)
-				{
-					MinHitDistance = -1;
-				}
+				Lighting /= bAnySampleValid ? WeightSum : 1.0;
 
 				uint2 GatherTexelCoord = ScreenProbeAtlasCoord * ScreenProbeGatherOctahedronResolution + ProbeTexelCoord;
 				RWScreenProbeRadiance[GatherTexelCoord] = QuantizeForFloatRenderTarget(Lighting, int3(GatherTexelCoord, View.StateFrameIndexMod8));
-				RWScreenProbeHitDistance[GatherTexelCoord] = EncodeProbeHitDistanceForFiltering(MinHitDistance);
+				RWScreenProbeHitDistance[GatherTexelCoord] = bAnySampleValid ? EncodeProbeHitDistanceForFiltering(MinHitDistance) : 0.0;
 				RWScreenProbeTraceMoving[GatherTexelCoord] = TexelMoving;
 				#if SCREEN_PROBE_EXTRA_AO
 					float AO = 1.0f;

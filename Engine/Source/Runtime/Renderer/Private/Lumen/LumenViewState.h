@@ -220,17 +220,9 @@ public:
 class FRadianceCacheClipmap
 {
 public:
-	/** World space bounds. */
-	FVector Center;
-	float Extent;
-
 	FVector3d CornerWorldSpace;
-	FVector3f CornerTranslatedWorldSpace;
 
 	float ProbeTMin;
-
-	/** Offset applied to UVs so that only new or dirty areas of the volume texture have to be updated. */
-	FVector VolumeUVOffset;
 
 	/* Distance between two probes. */
 	float CellSize;
