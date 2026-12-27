@@ -2510,9 +2510,9 @@ void FAdaptiveThermalGovernor::RestoreAllActuators()
 	RestoreSlot(SavedDrsThrottlingMaxSP);
 	RestoreSlot(SavedWorkerSpinCycles);
 	RestoreSlot(SavedLumenUpdateInterval);
+#if PLATFORM_MAC || PLATFORM_IOS
 	const bool bWasApplePowerEff = SavedApplePowerEfficientQoS.bModified;
 	RestoreSlot(SavedApplePowerEfficientQoS);
-#if PLATFORM_MAC || PLATFORM_IOS
 	if (bWasApplePowerEff && GIsThreadedRendering)
 	{
 		ENQUEUE_RENDER_COMMAND(RestoreAppleRenderThreadQoS)([](FRHICommandListImmediate&)
@@ -2520,8 +2520,6 @@ void FAdaptiveThermalGovernor::RestoreAllActuators()
 			FPlatformProcess::SetupRenderThread();
 		});
 	}
-#else
-	(void)bWasApplePowerEff;
 #endif
 	RestoreSlot(SavedVRSEnable);
 	RestoreSlot(SavedVRSContrastAdaptiveShading);
@@ -2632,6 +2630,7 @@ void FAdaptiveThermalGovernor::ApplyLevel(EThermalGovernorLevel NewLevel)
 	}
 
 	// 4. OS scheduler efficiency hints (Android API 35 ADPF at Level 2+, Apple QoS at Level 3)
+#if PLATFORM_ANDROID || PLATFORM_MAC || PLATFORM_IOS
 	const bool bAllowPowerEff = (CVarThermalGovernorAllowPowerEfficientThreads.GetValueOnGameThread() != 0);
 #if PLATFORM_ANDROID
 	const bool bWantAdpfPowerEff = bAllowPowerEff && (static_cast<uint8>(NewLevel) >= static_cast<uint8>(EThermalGovernorLevel::PreCliff));
@@ -2640,8 +2639,7 @@ void FAdaptiveThermalGovernor::ApplyLevel(EThermalGovernorLevel NewLevel)
 		FAndroidPlatformPerformanceHint::SetPreferPowerEfficiency(bWantAdpfPowerEff);
 		bAppliedAdpfPowerEfficiency = bWantAdpfPowerEff;
 	}
-#endif
-
+#else
 	const bool bPrevApplePowerEff = SavedApplePowerEfficientQoS.bModified;
 	if (bAllowPowerEff && NewLevel == EThermalGovernorLevel::Emergency)
 	{
@@ -2651,7 +2649,6 @@ void FAdaptiveThermalGovernor::ApplyLevel(EThermalGovernorLevel NewLevel)
 	{
 		RestoreSlot(SavedApplePowerEfficientQoS);
 	}
-#if PLATFORM_MAC || PLATFORM_IOS
 	if (SavedApplePowerEfficientQoS.bModified != bPrevApplePowerEff && GIsThreadedRendering)
 	{
 		ENQUEUE_RENDER_COMMAND(UpdateAppleRenderThreadQoS)([](FRHICommandListImmediate&)
@@ -2659,8 +2656,7 @@ void FAdaptiveThermalGovernor::ApplyLevel(EThermalGovernorLevel NewLevel)
 			FPlatformProcess::SetupRenderThread();
 		});
 	}
-#else
-	(void)bPrevApplePowerEff;
+#endif
 #endif
 
 	// 5. Smooth emergency frame-pace step-down (Level 3 only, platform-truthful actuator)
