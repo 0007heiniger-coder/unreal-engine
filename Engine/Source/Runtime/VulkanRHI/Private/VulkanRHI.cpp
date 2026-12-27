@@ -1815,7 +1815,7 @@ void FVulkanDynamicRHI::RHIProcessDeleteQueue()
 {
 	// If there is a frame delay, there is not point in processing the queue multiple times per frame
 	// in RHIProcessDeleteQueue, once per frame in RHIEndFrame is enough.
-	if (GVulkanNumFramesToWaitForResourceDelete == 0)
+	if (GIsRHIInitialized && GVulkanNumFramesToWaitForResourceDelete == 0)
 	{
 		constexpr bool bDeleteImmediately = false;
 		Device->GetDeferredDeletionQueue().ReleaseResources(bDeleteImmediately);
