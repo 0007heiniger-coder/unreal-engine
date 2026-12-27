@@ -3035,7 +3035,8 @@ namespace UnrealBuildTool
 
 			// If module intermediate files are under the project folder we can set UE_PROJECT_NAME and friends.
 			// This makes it possible to create modular builds where you don't have to provide the project name on cmd line
-			if (ProjectDirectory != null && IntermediateDirectory.IsUnderDirectory(ProjectDirectory))
+			bool bProjectOutput = ProjectDirectory != null && IntermediateDirectory.IsUnderDirectory(ProjectDirectory);
+			if (bProjectOutput)
 			{
 				string ProjectName = Target.ProjectFile!.GetFileNameWithoutExtension();
 				Result.Definitions.Add(String.Format("UE_PROJECT_NAME={0}", ProjectName));
@@ -3115,7 +3116,7 @@ namespace UnrealBuildTool
 			}
 
 			// Project root path should only be added if the module needs it, to prevent violating shared environment actions
-			if (ProjectDirectory != null && (!Result.bUseSharedBuildEnvironment || Result.AllIncludePath.Any(x => x.IsUnderDirectory(ProjectDirectory))))
+			if (ProjectDirectory != null && (Target.BuildEnvironment != TargetBuildEnvironment.Shared || bProjectOutput || Result.AllIncludePath.Any(x => x.IsUnderDirectory(ProjectDirectory))))
 			{
 				Result.RootPaths[CppRootPathFolder.Project] = ProjectDirectory;
 			}
