@@ -62,4 +62,14 @@ public class AppleToolChainTests
 		StringAssert.Contains(project.ToString(), "alwaysOutOfDate = 1;");
 		StringAssert.Contains(project.ToString(), "$(CONFIGURATION_BUILD_DIR)/$(CONTENTS_FOLDER_PATH)/UE");
 	}
+
+	[TestMethod]
+	[DataRow("Harbor")]
+	[DataRow("Harbor-Mac-Shipping")]
+	public void MacPostBuildTracksTheBundledExecutable(string name)
+	{
+		FileReference executable = new(System.IO.Path.Combine(System.IO.Path.GetTempPath(), name));
+		FileReference output = ApplePostBuildSyncMode.GetPostBuildOutputFile(executable, "Harbor", UnrealTargetPlatform.Mac).Location;
+		Assert.AreEqual(FileReference.Combine(executable.Directory, name + ".app", "Contents", "MacOS", name), output);
+	}
 }

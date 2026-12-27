@@ -1450,12 +1450,12 @@ namespace UnrealBuildTool
 			Utils.RunLocalProcessAndReturnStdOut("/bin/sh", $"\"{CleanProjectScript.FullName}\"");
 		}
 
-		private static FileItem GetPostBuildOutputFile(FileReference Executable, string TargetName, UnrealTargetPlatform Platform)
+		internal static FileItem GetPostBuildOutputFile(FileReference Executable, string TargetName, UnrealTargetPlatform Platform)
 		{
 			FileReference StagedExe;
 			if (Platform == UnrealTargetPlatform.Mac)
 			{
-				StagedExe = FileReference.Combine(Executable.Directory, Executable.GetFileName() + ".app/Contents/PkgInfo");
+				StagedExe = FileReference.Combine(Executable.Directory, Executable.GetFileName() + ".app", "Contents", "MacOS", Executable.GetFileName());
 			}
 			else
 			{
