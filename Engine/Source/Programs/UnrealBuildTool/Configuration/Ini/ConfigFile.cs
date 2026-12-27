@@ -94,7 +94,8 @@ namespace UnrealBuildTool
 		public override string ToString()
 		{
 			string Prefix = (Action == ConfigLineAction.Add) ? "+" : (Action == ConfigLineAction.RemoveKey) ? "!" : (Action == ConfigLineAction.RemoveKeyValue) ? "-" : "";
-			return String.Format("{0}{1}={2}", Prefix, Key, Value);
+			string FormattedValue = ShouldPreserveValueQuotations ? $"\"{Value}\"" : Value;
+			return $"{Prefix}{Key}={FormattedValue}";
 		}
 	}
 
@@ -524,11 +525,7 @@ namespace UnrealBuildTool
 					Writer.WriteLine("[{0}]", Section.Name);
 					foreach (ConfigLine Line in Section.Lines)
 					{
-						if (Line.ShouldPreserveValueQuotations)
-						{
-							Line.Value = $"\"{Line.Value}\"";
-						}
-						Writer.WriteLine("{0}", Line.ToString());
+						Writer.WriteLine(Line);
 					}
 					Writer.WriteLine();
 				}
