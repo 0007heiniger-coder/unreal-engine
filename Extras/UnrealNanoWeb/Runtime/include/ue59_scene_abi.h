@@ -64,6 +64,7 @@ enum UE59MatFlags : uint32_t
 	UE59_MAT_WATER          = 1u << 9,  // Stylized animated anime water surface (ripples + fresnel + caustics)
 	UE59_MAT_FRONT_CULL     = 1u << 10, // Cull front faces (inverted-hull cel outlines)
 	UE59_MAT_PLANAR_REFL    = 1u << 11, // Sample planar reflection FBO (active when UE59_FEAT_PLANAR_REFL=1)
+	UE59_MAT_PACKED_ALPHA   = 1u << 12, // Side-by-side packed alpha (left half RGB, right half alpha matte)
 };
 
 // Instance flags

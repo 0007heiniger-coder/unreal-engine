@@ -556,9 +556,22 @@ void main() {
 	bool noTonemap     = (u_matFlags & 256) != 0;
 	bool isWater       = (u_matFlags & 512) != 0;
 	bool isPlanarRefl  = (u_matFlags & 2048) != 0;
+	bool isPackedAlpha = (u_matFlags & 4096) != 0;
 
 	vec2 uv = v_uv * u_uvXform.zw + u_uvXform.xy;
-	vec4 texel = (u_hasTex != 0) ? texture(u_albedo, uv) : vec4(1.0);
+	vec4 texel;
+	if (u_hasTex == 0) {
+		texel = vec4(1.0);
+	} else if (isPackedAlpha) {
+		ivec2 tsz = textureSize(u_albedo, 0);
+		float hx = 1.0 / max(float(tsz.x), 2.0);
+		float cx = clamp(uv.x, hx, 1.0 - hx) * 0.5;
+		vec3 pRgb = texture(u_albedo, vec2(cx, uv.y)).rgb;
+		float pMatte = texture(u_albedo, vec2(cx + 0.5, uv.y)).r;
+		texel = vec4(pRgb, smoothstep(0.06, 0.94, pMatte));
+	} else {
+		texel = texture(u_albedo, uv);
+	}
 	float rawAlpha = texel.a * u_baseColor.a * v_instColor.a;
 	if (isAlphaCutout && rawAlpha < u_alphaTest) discard;
 	float outAlpha = (isTranslucent || isAdditive) ? clamp(rawAlpha, 0.0, 1.0) : 1.0;
@@ -2082,18 +2095,30 @@ namespace
 #endif
 
 #if defined(__EMSCRIPTEN__)
-EM_JS(int, ue59s_js_tex_image_2d_dom, (int texId, int flipY), {
+EM_JS(int, ue59s_js_tex_image_2d_dom, (int texId, int flipY, int subUpdate, int expectW, int expectH), {
 	var src = globalThis["__ue59TexSource"];
 	if (!src) return 0;
 	var tex = GL.textures[texId];
-	if (!tex) return 0;
-	GLctx.bindTexture(0x0DE1 /* GL_TEXTURE_2D */, tex);
-	GLctx.pixelStorei(0x0CF5 /* GL_UNPACK_ALIGNMENT */, 1);
-	if (flipY) GLctx.pixelStorei(0x9240 /* UNPACK_FLIP_Y_WEBGL */, 1);
-	GLctx.texImage2D(0x0DE1, 0, 0x8058 /* GL_RGBA8 */, 0x1908 /* GL_RGBA */, 0x1401 /* GL_UNSIGNED_BYTE */, src);
-	if (flipY) GLctx.pixelStorei(0x9240 /* UNPACK_FLIP_Y_WEBGL */, 0);
-	globalThis["__ue59TexSource"] = null;
-	return 1;
+	if (!tex) { globalThis["__ue59TexSource"] = null; return 0; }
+	try {
+		GLctx.bindTexture(0x0DE1 /* GL_TEXTURE_2D */, tex);
+		GLctx.pixelStorei(0x0CF5 /* GL_UNPACK_ALIGNMENT */, 1);
+		if (flipY) GLctx.pixelStorei(0x9240 /* UNPACK_FLIP_Y_WEBGL */, 1);
+		var sw = src.videoWidth || src.naturalWidth || src.width || 0;
+		var sh = src.videoHeight || src.naturalHeight || src.height || 0;
+		if (subUpdate && sw === expectW && sh === expectH) {
+			GLctx.texSubImage2D(0x0DE1, 0, 0, 0, 0x1908 /* GL_RGBA */, 0x1401 /* GL_UNSIGNED_BYTE */, src);
+		} else {
+			GLctx.texImage2D(0x0DE1, 0, 0x8058 /* GL_RGBA8 */, 0x1908 /* GL_RGBA */, 0x1401 /* GL_UNSIGNED_BYTE */, src);
+		}
+		if (flipY) GLctx.pixelStorei(0x9240 /* UNPACK_FLIP_Y_WEBGL */, 0);
+		return 1;
+	} catch (e) {
+		if (flipY) GLctx.pixelStorei(0x9240 /* UNPACK_FLIP_Y_WEBGL */, 0);
+		return 0;
+	} finally {
+		globalThis["__ue59TexSource"] = null;
+	}
 });
 #endif
 
@@ -2657,29 +2682,36 @@ UE59S_API int ue59s_upload_tex(int slot, int width, int height, const uint8_t* r
 	}
 
 	// Always upload as GL_RGBA8 so glGenerateMipmap is 100% legal in WebGL2/GLES3 (sRGB decoded in shader)
-	glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, src);
+	const bool subUpdate = (t.valid && t.w == width && t.h == height);
+	if (subUpdate)
+		glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, src);
+	else
+		glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, width, height, 0, GL_RGBA, GL_UNSIGNED_BYTE, src);
 	if (flipped) free(flipped);
 
-	GLenum wrap = (flags & UE59_TEX_REPEAT) ? GL_REPEAT : GL_CLAMP_TO_EDGE;
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, (GLint)wrap);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, (GLint)wrap);
-	if (flags & UE59_TEX_NEAREST)
+	if (!subUpdate || t.flags != flags || (flags & UE59_TEX_MIPMAP))
 	{
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-	}
-	else if (flags & UE59_TEX_MIPMAP)
-	{
-		glGenerateMipmap(GL_TEXTURE_2D);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-		if (GMaxAniso > 1.0f)
-			glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, GMaxAniso);
-	}
-	else
-	{
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+		GLenum wrap = (flags & UE59_TEX_REPEAT) ? GL_REPEAT : GL_CLAMP_TO_EDGE;
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, (GLint)wrap);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, (GLint)wrap);
+		if (flags & UE59_TEX_NEAREST)
+		{
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		}
+		else if (flags & UE59_TEX_MIPMAP)
+		{
+			glGenerateMipmap(GL_TEXTURE_2D);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+			if (GMaxAniso > 1.0f)
+				glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, GMaxAniso);
+		}
+		else
+		{
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+		}
 	}
 
 	t.w = width; t.h = height; t.flags = flags; t.valid = true;
@@ -2693,28 +2725,32 @@ UE59S_API int ue59s_upload_tex_js(int slot, int width, int height, uint32_t flag
 	if (!EnsureTexCap(slot + 1)) return 0;
 	TexSlot& t = GTextures[slot];
 	if (!t.id) glGenTextures(1, &t.id);
-	if (!ue59s_js_tex_image_2d_dom((int)t.id, (flags & UE59_TEX_FLIP_Y) ? 1 : 0)) return 0;
+	const bool subUpdate = (t.valid && t.w == width && t.h == height);
+	if (!ue59s_js_tex_image_2d_dom((int)t.id, (flags & UE59_TEX_FLIP_Y) ? 1 : 0, subUpdate ? 1 : 0, t.w, t.h)) return 0;
 
-	GLenum wrap = (flags & UE59_TEX_REPEAT) ? GL_REPEAT : GL_CLAMP_TO_EDGE;
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, (GLint)wrap);
-	glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, (GLint)wrap);
-	if (flags & UE59_TEX_NEAREST)
+	if (!subUpdate || t.flags != flags || (flags & UE59_TEX_MIPMAP))
 	{
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
-	}
-	else if (flags & UE59_TEX_MIPMAP)
-	{
-		glGenerateMipmap(GL_TEXTURE_2D);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
-		if (GMaxAniso > 1.0f)
-			glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, GMaxAniso);
-	}
-	else
-	{
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+		GLenum wrap = (flags & UE59_TEX_REPEAT) ? GL_REPEAT : GL_CLAMP_TO_EDGE;
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, (GLint)wrap);
+		glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, (GLint)wrap);
+		if (flags & UE59_TEX_NEAREST)
+		{
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+		}
+		else if (flags & UE59_TEX_MIPMAP)
+		{
+			glGenerateMipmap(GL_TEXTURE_2D);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR_MIPMAP_LINEAR);
+			if (GMaxAniso > 1.0f)
+				glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, GMaxAniso);
+		}
+		else
+		{
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+			glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+		}
 	}
 
 	t.w = width; t.h = height; t.flags = flags; t.valid = true;

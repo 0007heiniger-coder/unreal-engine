@@ -34,6 +34,7 @@ export const MAT_NO_TONEMAP = 1 << 8;
 export const MAT_WATER = 1 << 9;
 export const MAT_FRONT_CULL = 1 << 10;
 export const MAT_PLANAR_REFL = 1 << 11;
+export const MAT_PACKED_ALPHA = 1 << 12;
 
 export const INST_VISIBLE = 1 << 0;
 export const INST_CAST_SHADOW = 1 << 1;
@@ -1015,7 +1016,17 @@ export async function loadHtmlImage(url: string): Promise<HTMLImageElement> {
   return img;
 }
 
-export type UE59TexSource = HTMLCanvasElement | HTMLImageElement | ImageBitmap;
+export type UE59TexSource = HTMLCanvasElement | HTMLImageElement | HTMLVideoElement | ImageBitmap;
+
+function getTexSourceSize(source: UE59TexSource): { w: number; h: number } {
+  if (typeof HTMLVideoElement !== 'undefined' && source instanceof HTMLVideoElement) {
+    return { w: source.videoWidth, h: source.videoHeight };
+  }
+  if (typeof HTMLImageElement !== 'undefined' && source instanceof HTMLImageElement) {
+    return { w: source.naturalWidth || source.width, h: source.naturalHeight || source.height };
+  }
+  return { w: source.width, h: source.height };
+}
 
 function sourceToRgba(source: UE59TexSource): { w: number; h: number; data: Uint8Array } {
   if (source instanceof HTMLCanvasElement) {
@@ -1024,9 +1035,10 @@ function sourceToRgba(source: UE59TexSource): { w: number; h: number; data: Uint
     const img = ctx.getImageData(0, 0, source.width, source.height);
     return { w: img.width, h: img.height, data: new Uint8Array(img.data.buffer) };
   }
+  const { w, h } = getTexSourceSize(source);
   const c = document.createElement('canvas');
-  c.width = source instanceof HTMLImageElement ? (source.naturalWidth || source.width) : source.width;
-  c.height = source instanceof HTMLImageElement ? (source.naturalHeight || source.height) : source.height;
+  c.width = w;
+  c.height = h;
   const ctx = c.getContext('2d');
   if (!ctx) throw new Error('2D canvas context unavailable.');
   ctx.drawImage(source, 0, 0);
@@ -1244,8 +1256,10 @@ export class UE59SceneHost {
   }
 
   uploadTex(slot: number, source: UE59TexSource, flags = TEX_SRGB | TEX_MIPMAP): void {
-    const w = source instanceof HTMLImageElement ? (source.naturalWidth || source.width) : source.width;
-    const h = source instanceof HTMLImageElement ? (source.naturalHeight || source.height) : source.height;
+    if (typeof HTMLVideoElement !== 'undefined' && source instanceof HTMLVideoElement && source.readyState < 2) {
+      return;
+    }
+    const { w, h } = getTexSourceSize(source);
     if (w < 1 || h < 1) return;
     (globalThis as Record<string, unknown>)['__ue59TexSource'] = source;
     const ok = this.core._ue59s_upload_tex_js(slot, w, h, flags);

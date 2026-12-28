@@ -397,6 +397,59 @@ int main(int argc, char** argv) {
         return 1;
     }
 
+    // 6b. Verify GPU UE59_MAT_PACKED_ALPHA (left-half RGB, right-half matte) + in-place texSubImage2D update
+    {
+        uint8_t packedTex[8 * 4 * 4];
+        for (int y = 0; y < 4; ++y) {
+            for (int x = 0; x < 8; ++x) {
+                int o = (y * 8 + x) * 4;
+                if (x < 4) {
+                    // Left half: RGB orange
+                    packedTex[o + 0] = 245; packedTex[o + 1] = 130; packedTex[o + 2] = 20; packedTex[o + 3] = 255;
+                } else {
+                    // Right half: matte opaque on left 2 cols (x=4,5), transparent on right 2 cols (x=6,7)
+                    uint8_t mVal = (x < 6) ? 255 : 0;
+                    packedTex[o + 0] = mVal; packedTex[o + 1] = mVal; packedTex[o + 2] = mVal; packedTex[o + 3] = 255;
+                }
+            }
+        }
+        if (!fn_ue59s_upload_tex(3, 8, 4, packedTex, UE59_TEX_SRGB)) {
+            fprintf(stderr, "FAIL: upload_tex(3) packed-alpha\n"); return 1;
+        }
+        // Second upload at identical dimensions exercises glTexSubImage2D fast path
+        if (!fn_ue59s_upload_tex(3, 8, 4, packedTex, UE59_TEX_SRGB)) {
+            fprintf(stderr, "FAIL: upload_tex(3) sub-update\n"); return 1;
+        }
+        UE59SceneVert quadV[4] = {
+            { -2.0f, -1.5f, 0, 0, 0, 1, 0, 1 },
+            {  2.0f, -1.5f, 0, 0, 0, 1, 1, 1 },
+            {  2.0f,  1.5f, 0, 0, 0, 1, 1, 0 },
+            { -2.0f,  1.5f, 0, 0, 0, 1, 0, 0 },
+        };
+        uint16_t quadI[6] = { 0, 1, 2, 0, 2, 3 };
+        if (!fn_ue59s_upload_mesh(1, quadV, 4, quadI, 6, 0)) {
+            fprintf(stderr, "FAIL: upload_mesh(1) packed-alpha quad\n"); return 1;
+        }
+        fn_ue59s_set_material(5, 3, UE59_MAT_UNLIT | UE59_MAT_TRANSLUCENT | UE59_MAT_NO_TONEMAP | UE59_MAT_PACKED_ALPHA,
+            1, 1, 1, 1, 0, 0, 0, 0, 0, 0);
+        fn_ue59s_clear_instances();
+        Mat4TRS(m, 0, 0, 0, 1.0f, 1.0f, 1.0f);
+        fn_ue59s_set_instance(0, 1, 5, UE59_INST_VISIBLE, m);
+        fn_ue59s_render(0.016f);
+        CheckGL("ue59s_render packed_alpha");
+        glBindFramebuffer(GL_FRAMEBUFFER, fbo);
+        glReadPixels(0, 0, W, H, GL_RGBA, GL_UNSIGNED_BYTE, pixels.data());
+        int leftIdx  = ((H / 2) * W + (W * 3 / 8)) * 4;
+        int rightIdx = ((H / 2) * W + (W * 5 / 8)) * 4;
+        printf("[SceneSmoke] PackedAlpha: left=(%u,%u,%u,%u) right=(%u,%u,%u,%u)\n",
+            pixels[leftIdx], pixels[leftIdx+1], pixels[leftIdx+2], pixels[leftIdx+3],
+            pixels[rightIdx], pixels[rightIdx+1], pixels[rightIdx+2], pixels[rightIdx+3]);
+        if (pixels[leftIdx] < 200 || pixels[leftIdx + 3] < 245 || pixels[rightIdx + 3] > 5) {
+            fprintf(stderr, "FAIL: PackedAlpha matte unpack mismatch!\n");
+            return 1;
+        }
+    }
+
     // 7. Verify native embed metrics callback when EMBED_BRIDGE is compiled in
     if ((featMask & UE59_FEAT_BIT_EMBED_BRIDGE) && fn_ue59s_emit_metrics) {
         fn_ue59s_emit_metrics();
