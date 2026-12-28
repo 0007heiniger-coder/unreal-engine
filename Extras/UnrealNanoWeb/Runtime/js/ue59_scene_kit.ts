@@ -6,6 +6,12 @@
 
 export const UE59_SCENE_ABI_VERSION = 2;
 
+export const UE59_BACKEND_NONE = 0;
+export const UE59_BACKEND_WEBGL2 = 1;
+export const UE59_BACKEND_WEBGPU = 2;
+export type UE59BackendName = 'webgpu' | 'webgl2' | 'none';
+export type UE59RendererPreference = 'auto' | 'webgpu' | 'webgl2';
+
 export const FEAT_BIT_SHADOWS = 1 << 0;
 export const FEAT_BIT_BLOOM = 1 << 1;
 export const FEAT_BIT_MOTES = 1 << 2;
@@ -56,6 +62,9 @@ export interface UE59SceneModule {
   _free(p: number): void;
   _ue59s_get_abi_version?(): number;
   _ue59s_get_feature_mask?(): number;
+  _ue59s_get_backend?(): number;
+  _ue59ValidateWgpu?(): Promise<boolean>;
+  _ue59DestroyDevice?(): void;
   _ue59s_set_default_fbo?(fbo: number): void;
   _ue59s_init(selPtr: number, w: number, h: number, shadowRes: number): number;
   _ue59s_resize(w: number, h: number): void;
@@ -980,7 +989,10 @@ export function buildExtrudePolygon(points: ReadonlyArray<readonly [number, numb
 
 // ---- High-level Scene Host Client ----
 
-type CreateUE59SceneFn = (opts: { locateFile: (path: string) => string }) => Promise<UE59SceneModule>;
+type CreateUE59SceneFn = (opts: {
+  locateFile: (path: string) => string;
+  renderer?: UE59RendererPreference;
+}) => Promise<UE59SceneModule>;
 
 let cachedCoreFactory: Promise<CreateUE59SceneFn> | null = null;
 let nextCanvasSeq = 1;
@@ -1071,17 +1083,48 @@ export class UE59SceneHost {
     this.statsPtr = core._malloc(12);
   }
 
-  static async create(canvas: HTMLCanvasElement, width: number, height: number, shadowRes = 1024): Promise<UE59SceneHost> {
+  /**
+   * Create and initialize a Tier 1 Scene Core host (WebGPU default with automatic WebGL2 fallback).
+   * Listen on `canvas` for `ue59contextlost` (WebGPU `device.lost`, `detail: { reason, message, backend }`)
+   * alongside `webglcontextlost` (WebGL2), and call `host.onContextLost()` to release host state.
+   */
+  static async create(
+    canvas: HTMLCanvasElement,
+    width: number,
+    height: number,
+    shadowRes = 1024,
+    renderer: UE59RendererPreference = 'auto',
+  ): Promise<UE59SceneHost> {
     if (!canvas.id) canvas.id = `ue59-scene-canvas-${nextCanvasSeq++}`;
     canvas.width = Math.max(1, Math.round(width));
     canvas.height = Math.max(1, Math.round(height));
     const factory = await loadUE59CoreFactory();
-    const core = await factory({ locateFile: (p) => ue59NanoUrl(p) });
+    const moduleOpts: Parameters<CreateUE59SceneFn>[0] = renderer !== 'auto'
+      ? { locateFile: (p) => ue59NanoUrl(p), renderer }
+      : { locateFile: (p) => ue59NanoUrl(p) };
+    const core = await factory(moduleOpts);
+    if (typeof core._ue59ValidateWgpu === 'function') {
+      await core._ue59ValidateWgpu();
+    }
     const selPtr = core.stringToNewUTF8(`#${canvas.id}`);
     const rc = core._ue59s_init(selPtr, canvas.width, canvas.height, shadowRes);
     core._free(selPtr);
-    if (rc < 0) throw new Error(`UE 5.9 WebGL2 context init failed (${rc}).`);
+    if (rc < 0) {
+      core._ue59DestroyDevice?.();
+      throw new Error(`UE 5.9 graphics context init failed (WebGPU/WebGL2, rc=${rc}).`);
+    }
     return new UE59SceneHost(core, canvas);
+  }
+
+  getBackend(): UE59BackendName {
+    const id = this.core._ue59s_get_backend?.() ?? UE59_BACKEND_WEBGL2;
+    if (id === UE59_BACKEND_WEBGPU) return 'webgpu';
+    if (id === UE59_BACKEND_WEBGL2) return 'webgl2';
+    return 'none';
+  }
+
+  isWebGPU(): boolean {
+    return this.getBackend() === 'webgpu';
   }
 
   getAbiVersion(): number {
@@ -1256,13 +1299,19 @@ export class UE59SceneHost {
   }
 
   uploadTex(slot: number, source: UE59TexSource, flags = TEX_SRGB | TEX_MIPMAP): void {
+    if (this.disposed || this.core._ue59s_get_backend?.() === UE59_BACKEND_NONE) return;
     if (typeof HTMLVideoElement !== 'undefined' && source instanceof HTMLVideoElement && source.readyState < 2) {
       return;
     }
     const { w, h } = getTexSourceSize(source);
     if (w < 1 || h < 1) return;
     (globalThis as Record<string, unknown>)['__ue59TexSource'] = source;
-    const ok = this.core._ue59s_upload_tex_js(slot, w, h, flags);
+    let ok = 0;
+    try {
+      ok = this.core._ue59s_upload_tex_js(slot, w, h, flags);
+    } finally {
+      (globalThis as Record<string, unknown>)['__ue59TexSource'] = null;
+    }
     if (!ok) {
       const { data } = sourceToRgba(source);
       const ptr = this.core._malloc(data.byteLength);
@@ -1423,6 +1472,7 @@ export class UE59SceneHost {
   onContextLost(): void {
     this.disposed = true;
     this.core._ue59s_on_context_lost?.();
+    this.core._ue59DestroyDevice?.();
   }
 
   emitMetrics(): void {
@@ -1440,5 +1490,6 @@ export class UE59SceneHost {
     if (this.vfxGlowPtr) this.core._free(this.vfxGlowPtr);
     if (this.vfxPaperPtr) this.core._free(this.vfxPaperPtr);
     this.core._ue59s_dispose();
+    this.core._ue59DestroyDevice?.();
   }
 }

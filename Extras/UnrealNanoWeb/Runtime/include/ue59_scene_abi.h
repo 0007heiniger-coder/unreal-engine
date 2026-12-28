@@ -25,6 +25,14 @@
 extern "C" {
 #endif
 
+// Active graphics backend returned by ue59s_get_backend()
+enum UE59SceneBackend : int32_t
+{
+	UE59_BACKEND_NONE   = 0,
+	UE59_BACKEND_WEBGL2 = 1, // WebGL2 (Web), GLES 3.0 (Android/iOS), OpenGL 3.3 Core (macOS)
+	UE59_BACKEND_WEBGPU = 2, // WebGPU (Web default when available)
+};
+
 // Compiled-in feature mask returned by ue59s_get_feature_mask()
 enum UE59SceneFeatureBits : uint32_t
 {
@@ -113,6 +121,7 @@ struct UE59VfxBillboard
 // ABI & capability introspection
 UE59S_API int      ue59s_get_abi_version(void);
 UE59S_API uint32_t ue59s_get_feature_mask(void);
+UE59S_API int      ue59s_get_backend(void);
 
 // Core lifecycle & native FBO/context management
 UE59S_API void ue59s_set_default_fbo(uint32_t fbo);

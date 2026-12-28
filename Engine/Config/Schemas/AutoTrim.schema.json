@@ -125,6 +125,12 @@
       "default": "pbr",
       "description": "Tier 1 UnrealNano core runtime: 'pbr' (character showcase core) or 'scene' (generic instanced 3D mini-game scene renderer)."
     },
+    "WebBackend": {
+      "type": "string",
+      "enum": ["auto", "webgpu", "webgl2"],
+      "default": "auto",
+      "description": "Tier 1 scene Web graphics backend: 'auto' (WebGPU default with automatic WebGL2 fallback), 'webgpu' (WebGPU only), or 'webgl2' (WebGL2 only)."
+    },
     "ExtraAndroidPermissions": {
       "type": "array",
       "default": [],

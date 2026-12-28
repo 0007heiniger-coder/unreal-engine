@@ -62,6 +62,7 @@ VALID_MODES = ("standalone", "shared-core", "off")
 VALID_TARGETS = ("wasm", "android", "macos", "ios", "linux")
 VALID_UBT_PLATFORMS = ("Wasm", "Android", "IOS", "Mac", "Win64", "Linux")
 VALID_TIER1_RUNTIMES = ("pbr", "scene")
+VALID_WEB_BACKENDS = ("auto", "webgpu", "webgl2")
 
 ALLOWED_CONFIG_KEYS = {
     "$schema",
@@ -76,6 +77,7 @@ ALLOWED_CONFIG_KEYS = {
     "AllowTier1Nano",
     "Tier1ShowcaseOverride",
     "Tier1Runtime",
+    "WebBackend",
     "ExtraAndroidPermissions",
     "BaseProfiles",
     "TrackABaseProfile",
@@ -710,6 +712,7 @@ def load_project_config(
         "AllowTier1Nano": False,
         "Tier1ShowcaseOverride": False,
         "Tier1Runtime": "pbr",
+        "WebBackend": "auto",
         "ExtraAndroidPermissions": [],
         "BaseProfiles": dict(DEFAULT_BASE_PROFILES),
         "TrackABaseProfile": DEFAULT_BASE_PROFILES.get(platform, "WebLowSpecAndroid"),
@@ -753,6 +756,9 @@ def load_project_config(
     if not isinstance(cfg["Tier1Runtime"], str) or cfg["Tier1Runtime"].strip().lower() not in VALID_TIER1_RUNTIMES:
         fail_config(f"Invalid 'Tier1Runtime': {cfg['Tier1Runtime']!r}. Valid runtimes: {', '.join(VALID_TIER1_RUNTIMES)}")
     cfg["Tier1Runtime"] = cfg["Tier1Runtime"].strip().lower()
+    if not isinstance(cfg["WebBackend"], str) or cfg["WebBackend"].strip().lower() not in VALID_WEB_BACKENDS:
+        fail_config(f"Invalid 'WebBackend': {cfg['WebBackend']!r}. Valid backends: {', '.join(VALID_WEB_BACKENDS)}")
+    cfg["WebBackend"] = cfg["WebBackend"].strip().lower()
     if not isinstance(cfg["TrackABaseProfile"], str) or not re.fullmatch(r'[A-Za-z0-9_.-]+', cfg["TrackABaseProfile"]):
         fail_config(f"Invalid 'TrackABaseProfile': {cfg['TrackABaseProfile']!r} (must be a plain profile name, no path separators)")
     for lkey in ("ForceInclude", "ForceStrip", "ForceIncludePlugins", "ForceStripPlugins", "ExtraAndroidPermissions"):
@@ -2084,15 +2090,29 @@ def resolve_tier1_side_module(feat: str, runtime: str, proj_dir: Optional[Path] 
     return wasm_name, src_path
 
 
-def compile_core_wasm(cd: dict, out_dir: Path, runtime: str = "pbr"):
+def compile_core_wasm(cd: dict, out_dir: Path, runtime: str = "pbr", web_backend: str = "auto"):
     emxx, _, wasm_opt = find_emsdk()
+    extra_backend_flags: List[str] = []
+    use_gl2_flags = True
     if runtime == "scene":
         src_cpp = RUNTIME_CORE / "ue59_scene_core.cpp"
         out_js = out_dir / "ue59_scene_core.js"
         out_wasm = out_dir / "ue59_scene_core.wasm"
         export_name = "CreateUE59Scene"
+        wb = (web_backend or "auto").strip().lower()
+        if wb not in VALID_WEB_BACKENDS:
+            fail_config(f"Invalid --web-backend '{web_backend}'. Valid: {', '.join(VALID_WEB_BACKENDS)}")
+        want_wgpu = 1 if wb in ("auto", "webgpu") else 0
+        want_gl2 = 1 if wb in ("auto", "webgl2") else 0
+        use_gl2_flags = bool(want_gl2)
+        extra_backend_flags = [
+            f"-DUE59_WEB_BACKEND_WGPU={want_wgpu}",
+            f"-DUE59_WEB_BACKEND_GL2={want_gl2}",
+        ]
+        if want_wgpu:
+            extra_backend_flags += ["--js-library", str(RUNTIME_JS / "ue59_wgpu_library.js")]
         exported = [
-            "_ue59s_get_abi_version", "_ue59s_get_feature_mask",
+            "_ue59s_get_abi_version", "_ue59s_get_feature_mask", "_ue59s_get_backend",
             "_ue59s_set_default_fbo", "_ue59s_init", "_ue59s_resize", "_ue59s_on_context_lost", "_ue59s_dispose",
             "_ue59s_upload_mesh", "_ue59s_upload_mesh_u32", "_ue59s_upload_mesh_colors", "_ue59s_update_mesh_verts", "_ue59s_upload_tex", "_ue59s_upload_tex_js",
             "_ue59s_set_material", "_ue59s_set_material_ext", "_ue59s_set_material_maps", "_ue59s_set_material_order",
@@ -2104,6 +2124,8 @@ def compile_core_wasm(cd: dict, out_dir: Path, runtime: str = "pbr"):
             "_ue59s_render", "_ue59s_get_stats",
             "_malloc", "_free",
         ]
+        if want_wgpu:
+            exported += ["_ue59s_wgpu_prepare_shaders"]
         if cd.get("UE59_FEAT_MOTES"):
             exported += ["_ue59s_set_vfx_buffers"]
         if cd.get("UE59_FEAT_SKINNING"):
@@ -2155,13 +2177,16 @@ def compile_core_wasm(cd: dict, out_dir: Path, runtime: str = "pbr"):
 
     define_flags = [f"-D{k}={v}" for k, v in cd.items()]
 
+    gl2_flags = ["-sMIN_WEBGL_VERSION=2", "-sMAX_WEBGL_VERSION=2", "-sUSE_WEBGL2=1"] if use_gl2_flags else []
+
     cmd = [
         str(emxx), str(src_cpp), "-o", str(out_js),
         "-std=c++20", "-Oz", "-flto", "-fno-exceptions", "-fno-rtti", "-fno-math-errno",
         "-mbulk-memory", "-mnontrapping-fptoint", "-msign-ext",
         *define_flags,
+        *extra_backend_flags,
         "-sWASM=1", "-sFILESYSTEM=0", "-sSUPPORT_LONGJMP=0", "-sNO_EXIT_RUNTIME=1",
-        "-sMALLOC=emmalloc", "-sMIN_WEBGL_VERSION=2", "-sMAX_WEBGL_VERSION=2", "-sUSE_WEBGL2=1",
+        "-sMALLOC=emmalloc", *gl2_flags,
         "-sINITIAL_MEMORY=16777216", "-sALLOW_MEMORY_GROWTH=1", "-sMAXIMUM_MEMORY=134217728",
         "-sSTACK_SIZE=65536", "-sENVIRONMENT=web", "-sMODULARIZE=1",
         f"-sEXPORT_NAME={export_name}", "-sABORTING_MALLOC=0", "-sASSERTIONS=0",
@@ -2648,12 +2673,13 @@ def _build_into_dir(
     ubt_plat = TARGET_TO_UBT_PLATFORM[target]
     profile_stem = auto_profile_name_for_platform(ubt_plat)
     runtime = analysis["config"].get("Tier1Runtime", "pbr")
+    web_backend = analysis["config"].get("WebBackend", "auto")
     proj_dir = Path(analysis["uproject"]).parent
     library_artifacts: List[dict] = []
 
     if target == "wasm":
         _, clangxx, wasm_opt = find_emsdk()
-        compile_core_wasm(cd, out_dir, runtime=runtime)
+        compile_core_wasm(cd, out_dir, runtime=runtime, web_backend=web_backend)
 
         for feat in analysis["sideModules"]:
             rule = FEATURE_RULES[feat]
@@ -2758,6 +2784,7 @@ def _build_into_dir(
         "project": analysis["project"],
         "target": target,
         "tier1Runtime": runtime,
+        **({"webBackend": web_backend} if (target == "wasm" and runtime == "scene") else {}),
         "buildAsLibrary": build_as_library,
         "ubtPlatform": ubt_plat,
         "autoTreeShaken": analysis["mode"] != "off",
@@ -2784,7 +2811,7 @@ def _build_into_dir(
     return report
 
 
-def verify_core_ifdef_matrix(target: str = "wasm", runtime: str = "pbr"):
+def verify_core_ifdef_matrix(target: str = "wasm", runtime: str = "pbr", web_backend: str = "auto"):
     """
     Built-in CI combinatorial verifier (mitigates #ifdef bitrot across core feature gates!).
     Compiles all-OFF, all-ON, every single-gate-OFF, AND every single-gate-ON combo (16 builds total)
@@ -2801,19 +2828,21 @@ def verify_core_ifdef_matrix(target: str = "wasm", runtime: str = "pbr"):
         c_on = {k: 0 for k in gates}; c_on[g] = 1
         cases.append((f"only_{g.replace('UE59_FEAT_', '').lower()}_on", c_on))
 
-    print(f"=== Verifying Core #ifdef Matrix [{target} / runtime={runtime}] ({len(cases)} builds: all_off, all_on, {len(gates)}x 1-off, {len(gates)}x 1-on) ===")
+    wb_tag = f" / backend={web_backend}" if (target == "wasm" and runtime == "scene") else ""
+    print(f"=== Verifying Core #ifdef Matrix [{target} / runtime={runtime}{wb_tag}] ({len(cases)} builds: all_off, all_on, {len(gates)}x 1-off, {len(gates)}x 1-on) ===")
     with tempfile.TemporaryDirectory(prefix=f"ue59_matrix_{target}_{runtime}_") as td:
         for label, cd in cases:
             out_dir = Path(td) / label
             out_dir.mkdir(parents=True, exist_ok=True)
             if target == "wasm":
-                bin_p, _ = compile_core_wasm(cd, out_dir, runtime=runtime)
+                bin_p, js_p = compile_core_wasm(cd, out_dir, runtime=runtime, web_backend=web_backend)
                 br = brotli_size(bin_p)
-                print(f"  [PASS] {label:<28} {bin_p.stat().st_size/1024:>6.2f} KB raw  /  {br/1024:>5.2f} KB Br-11")
+                js_br = brotli_size(js_p)
+                print(f"  [PASS] {label:<28} {bin_p.stat().st_size/1024:>6.2f} KB wasm ({br/1024:>5.2f} KB Br) + {js_p.stat().st_size/1024:>5.2f} KB js ({js_br/1024:>4.2f} KB Br)")
             else:
                 bin_p = compile_core_native(cd, out_dir, target, runtime=runtime)
                 print(f"  [PASS] {label:<28} {bin_p.stat().st_size/1024:>6.2f} KB native ({bin_p.name})")
-    print(f"=== All {len(cases)} matrix combinations [{target} / runtime={runtime}] compiled cleanly! ===")
+    print(f"=== All {len(cases)} matrix combinations [{target} / runtime={runtime}{wb_tag}] compiled cleanly! ===")
 
 
 def print_audit(analysis: dict, build: Optional[dict] = None):
@@ -2831,6 +2860,11 @@ def print_audit(analysis: dict, build: Optional[dict] = None):
         else f"TIER_2_FULL_UE_SHAKEN (escalated to full UE C++ via {prof_name}.json due to: {', '.join(analysis['tier2EscalationReasons'])})"
     )
     print(f"Tier   : {tier_note}")
+    t1_rt = analysis["config"].get("Tier1Runtime", "pbr")
+    t1_wb = analysis["config"].get("WebBackend", "auto")
+    if analysis["recommendedTier"] == "TIER_1_NANO_GROWN":
+        wb_note = f", webBackend={t1_wb}" if (plat == "Wasm" and t1_rt == "scene") else ""
+        print(f"Runtime: Tier1Runtime={t1_rt}{wb_note}")
     print(f"{'Capability':<18} {'Layer':<11} {'Decision':<20} {'Provenance / Proof'}")
     print("-" * 96)
     for feat, rule in FEATURE_RULES.items():
@@ -3451,6 +3485,7 @@ def main():
     ap.add_argument("--receipt", help="UBT build receipt (*.target) or -Mode=JsonExport JSON used with --verify-cooked")
     ap.add_argument("--verify-matrix", action="store_true", help="CI check: compile all-off, all-on, 7x 1-off, and 7x 1-on core #ifdef combinations (16 builds) for --target")
     ap.add_argument("--runtime", choices=(*VALID_TIER1_RUNTIMES, "all"), default=None, help="Tier 1 core runtime: pbr | scene (or 'all' with --verify-matrix; defaults to Config Tier1Runtime or 'pbr')")
+    ap.add_argument("--web-backend", choices=(*VALID_WEB_BACKENDS, "all"), default=None, help="Tier 1 scene Web graphics backend: auto (WebGPU default + WebGL2 fallback) | webgpu | webgl2 (or 'all' with --verify-matrix; default: auto)")
     ap.add_argument("--interactive", action="store_true", help="Opt-in interactive review prompt before Tier 1 builds (numbered choices; exits 3 on abort)")
     ap.add_argument("-y", "--yes", action="store_true", help="Non-interactive confirmation (default behavior unless --interactive is passed)")
     ap.add_argument("--non-interactive", action="store_true", help="Force non-interactive mode (overrides --interactive; used by UBT/UAT/CI)")
@@ -3464,9 +3499,12 @@ def main():
 
     if args.verify_matrix:
         rt_sel = args.runtime or "pbr"
+        wb_sel = args.web_backend or "auto"
         rts = VALID_TIER1_RUNTIMES if rt_sel == "all" else (rt_sel,)
         for rt in rts:
-            verify_core_ifdef_matrix(target=args.target, runtime=rt)
+            wbs = VALID_WEB_BACKENDS if (wb_sel == "all" and args.target == "wasm" and rt == "scene") else (wb_sel if wb_sel != "all" else "auto",)
+            for wb in wbs:
+                verify_core_ifdef_matrix(target=args.target, runtime=rt, web_backend=wb)
         return
 
     if args.explain and not args.uproject:
@@ -3545,6 +3583,10 @@ def main():
         analysis["config"]["Tier1Runtime"] = args.runtime
     elif args.runtime == "all":
         fail_config("--runtime all is only valid with --verify-matrix; choose --runtime pbr or --runtime scene.")
+    if args.web_backend in VALID_WEB_BACKENDS:
+        analysis["config"]["WebBackend"] = args.web_backend
+    elif args.web_backend == "all":
+        fail_config("--web-backend all is only valid with --verify-matrix; choose --web-backend auto, webgpu, or webgl2.")
 
     if args.explain:
         sys.exit(cmd_explain_capability(args.explain, analysis, json_output=args.json_output))
@@ -3632,6 +3674,8 @@ def main():
         preview = {
             "dryRun": True,
             "target": args.target,
+            "tier1Runtime": analysis["config"].get("Tier1Runtime", "pbr"),
+            **({"webBackend": analysis["config"].get("WebBackend", "auto")} if (args.target == "wasm" and analysis["config"].get("Tier1Runtime") == "scene") else {}),
             "buildAsLibrary": bool(args.build_as_library or analysis.get("buildAsLibrary")),
             "outDir": str(out_path),
             "outAction": action,
@@ -3642,7 +3686,8 @@ def main():
         if args.json_output:
             print(json.dumps(preview, indent=2))
         else:
-            print(f"[UE59 AutoTrim DRY-RUN] target={args.target} library={preview['buildAsLibrary']} out={out_path} action={action}")
+            wb_str = f" webBackend={preview['webBackend']}" if "webBackend" in preview else ""
+            print(f"[UE59 AutoTrim DRY-RUN] target={args.target} runtime={preview['tier1Runtime']}{wb_str} library={preview['buildAsLibrary']} out={out_path} action={action}")
             print(f"  Core defines : {analysis['coreDefines']}")
             print(f"  Side modules : {analysis['sideModules'] or 'NONE (0 B)'}")
             print(f"  Permissions  : {analysis['androidPermissions'] or 'NONE (0 perms)'}")
@@ -3665,6 +3710,10 @@ def main():
                 cli_force_include_plugins=pin_plugins,
                 cli_build_as_library=bool(args.build_as_library),
             )
+            if args.runtime in VALID_TIER1_RUNTIMES:
+                analysis["config"]["Tier1Runtime"] = args.runtime
+            if args.web_backend in VALID_WEB_BACKENDS:
+                analysis["config"]["WebBackend"] = args.web_backend
     else:
         if not args.json_output:
             print_developer_awareness_notice(analysis)

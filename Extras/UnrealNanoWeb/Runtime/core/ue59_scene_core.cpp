@@ -38,10 +38,27 @@
 #define UE59_FEAT_LOD 0
 #endif
 
+// Web graphics backend selection (native Android/iOS/macOS/Linux always compile GLES3/GL33 only).
 #if defined(__EMSCRIPTEN__)
-#include <GLES3/gl3.h>
+#ifndef UE59_WEB_BACKEND_WGPU
+#define UE59_WEB_BACKEND_WGPU 1
+#endif
+#ifndef UE59_WEB_BACKEND_GL2
+#define UE59_WEB_BACKEND_GL2 1
+#endif
+#else
+#undef UE59_WEB_BACKEND_WGPU
+#define UE59_WEB_BACKEND_WGPU 0
+#undef UE59_WEB_BACKEND_GL2
+#define UE59_WEB_BACKEND_GL2 1
+#endif
+
+#if defined(__EMSCRIPTEN__)
 #include <emscripten/emscripten.h>
+#if UE59_WEB_BACKEND_GL2
+#include <GLES3/gl3.h>
 #include <emscripten/html5.h>
+#endif
 #elif defined(__ANDROID__)
 #include <GLES3/gl3.h>
 #include <android/log.h>
@@ -71,6 +88,14 @@
 #endif
 #ifndef GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT
 #define GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT 0x84FF
+#endif
+
+#if defined(__EMSCRIPTEN__) && UE59_WEB_BACKEND_WGPU
+extern "C"
+{
+	extern int  ue59w_create_buffer(int usageBits, const void* dataPtr, int byteLen);
+	extern void ue59w_update_buffer(int handle, int dstOff, const void* dataPtr, int byteLen);
+}
 #endif
 
 namespace
@@ -172,6 +197,7 @@ namespace
 		     + m[8] * (m[1] * m[6]  - m[5] * m[2]);
 	}
 
+#if UE59_WEB_BACKEND_GL2
 	static void LogError(const char* tag, const char* msg)
 	{
 #if defined(__EMSCRIPTEN__)
@@ -912,19 +938,20 @@ void main() {
 		fragColor = vec4(clamp(srgbPremul + bloomSrgb, 0.0, 1.0), a);
 	}
 })";
-#endif
+#endif // UE59_FEAT_BLOOM
+#endif // UE59_WEB_BACKEND_GL2
 
 	// ---- Runtime State (Dynamically Growable POD Tables — Zero Arbitrary Caps, Zero STL) ----
 
 	struct MeshLod
 	{
-		GLuint vao;
-		GLuint vbo;
-		GLuint ibo;
-		GLuint colorVbo;
+		uint32_t vao;
+		uint32_t vbo;
+		uint32_t ibo;
+		uint32_t colorVbo;
 		int vertCount;
 		int indexCount;
-		GLenum indexType;
+		bool isU32;
 		int dynamicVerts;
 		int colorDynamic;
 		bool valid;
@@ -944,7 +971,7 @@ void main() {
 
 	struct TexSlot
 	{
-		GLuint id;
+		uint32_t id;
 		int w, h;
 		uint32_t flags;
 		bool valid;
@@ -1002,6 +1029,7 @@ void main() {
 	struct PointLight { float pos[3], range, col[3], intensity; };
 	struct SpotLight  { float pos[3], range, dir[3], cosOuter, col[3], intensity, cosInner; };
 
+#if UE59_WEB_BACKEND_GL2
 	struct SceneUniforms
 	{
 		GLint viewProj, lightVP, shadowMap, shadowTexel;
@@ -1014,16 +1042,32 @@ void main() {
 		GLint ptPosRange, ptColInt, spPosRange, spDirCosO, spColInt, spCosI;
 		GLint bones;
 	};
+#endif
 
+	static int  GActiveBackend = UE59_BACKEND_NONE;
+	static bool GInited = false;
+	static int  GWidth = 1, GHeight = 1;
+	static float GElapsedTime = 0.0f;
+
+#if UE59_WEB_BACKEND_GL2
 #if defined(__EMSCRIPTEN__)
 	static EMSCRIPTEN_WEBGL_CONTEXT_HANDLE GWebGL = 0;
 #endif
-	static bool GInited = false;
 	static GLuint GDefaultFbo = 0;
 	static GLuint GDummyWhiteTex = 0;
-	static int GWidth = 1, GHeight = 1;
-	static float GMaxAniso = 1.0f;
-	static float GElapsedTime = 0.0f;
+	static float  GMaxAniso = 1.0f;
+	static GLuint GInstMatVBO = 0;
+	static GLuint GInstColorVBO = 0;
+	static GLuint GProgSky = 0, GProgBackdrop = 0, GProgScene = 0;
+	static GLuint GEmptyVAO = 0;
+	static struct {
+		GLint camFwd, camRight, camUp, tanHalfFov, aspect, zenith, horizon;
+	} U_Sky;
+	static struct {
+		GLint viewProj, camPos, texA, texB, blendB, hasB;
+	} U_Bd;
+	static SceneUniforms U_Sc;
+#endif
 
 	// Dynamic POD slot tables
 	static MeshSlot*     GMeshes = nullptr;     static int GMeshCap = 0;
@@ -1031,9 +1075,7 @@ void main() {
 	static MatSlot*      GMats = nullptr;       static int GMatCap = 0;
 	static InstanceSlot* GInstances = nullptr;  static int GInstCap = 0;
 
-	// Shared instanced transform/color VBOs & dynamic staging buffers
-	static GLuint    GInstMatVBO = 0;
-	static GLuint    GInstColorVBO = 0;
+	// Shared CPU instanced staging buffers
 	static float*    GInstStaging = nullptr;
 	static float*    GInstColorStaging = nullptr;
 	static int*      GInstBatchIdx = nullptr;
@@ -1042,34 +1084,25 @@ void main() {
 	static BatchKey* GBatches = nullptr;
 	static int       GWorkCap = 0;
 
-	// Sky, Clear, Fog & Backdrop
-	static GLuint GProgSky = 0, GProgBackdrop = 0, GProgScene = 0;
-	static GLuint GEmptyVAO = 0;
-	static GLuint GBackdropVAO = 0, GBackdropVBO = 0, GBackdropIBO = 0;
-	static int    GBackdropIndices = 0;
-	static float  GBackdropArc = 0.0f, GBackdropRadius = 0.0f, GBackdropHorizonV = 0.0f;
-	static int    GBackdropTexA = -1, GBackdropTexB = -1;
-	static float  GBackdropBlendB = 0.0f;
-	static Vec3   GSkyZenith = { 0.247f, 0.498f, 0.816f };
-	static Vec3   GSkyHorizon = { 0.624f, 0.769f, 0.925f };
-	static float  GClearColor[4] = { 0.624f, 0.769f, 0.925f, 1.0f };
-	static bool   GUseCustomClear = false;
-	static bool   GDrawSky = true;
-	static float  GFogColorMode[4] = { 0.7f, 0.78f, 0.88f, 0.0f };
-	static float  GFogParams[3] = { 20.0f, 120.0f, 0.0f };
-
-	// Cached uniform locations (zero per-frame glGetUniformLocation string hashing!)
-	static struct {
-		GLint camFwd, camRight, camUp, tanHalfFov, aspect, zenith, horizon;
-	} U_Sky;
-	static struct {
-		GLint viewProj, camPos, texA, texB, blendB, hasB;
-	} U_Bd;
-	static SceneUniforms U_Sc;
+	// Sky, Clear, Fog & Backdrop (shared GPU buffer handle IDs)
+	static uint32_t GBackdropVAO = 0, GBackdropVBO = 0, GBackdropIBO = 0;
+	static int      GBackdropIndices = 0;
+	static float    GBackdropArc = 0.0f, GBackdropRadius = 0.0f, GBackdropHorizonV = 0.0f;
+	static int      GBackdropTexA = -1, GBackdropTexB = -1;
+	static float    GBackdropBlendB = 0.0f;
+	static Vec3     GSkyZenith = { 0.247f, 0.498f, 0.816f };
+	static Vec3     GSkyHorizon = { 0.624f, 0.769f, 0.925f };
+	static float    GClearColor[4] = { 0.624f, 0.769f, 0.925f, 1.0f };
+	static bool     GUseCustomClear = false;
+	static bool     GDrawSky = true;
+	static float    GFogColorMode[4] = { 0.7f, 0.78f, 0.88f, 0.0f };
+	static float    GFogParams[3] = { 20.0f, 120.0f, 0.0f };
 
 #if UE59_FEAT_SKINNING
+#if UE59_WEB_BACKEND_GL2
 	static GLuint GProgSceneSkin = 0;
 	static SceneUniforms U_ScSkin;
+#endif
 	static SkinPalette* GSkinPalettes = nullptr;
 	static int GSkinCap = 0;
 #endif
@@ -1080,44 +1113,52 @@ void main() {
 #endif
 
 #if UE59_FEAT_SHADOWS
+#if UE59_WEB_BACKEND_GL2
 	static GLuint GProgShadow = 0;
 	static GLuint GShadowFBO = 0, GShadowTex = 0;
-	static int    GShadowRes = 1024;
-	static Vec3   GShadowTarget = { 0.0f, 0.0f, 3.0f };
-	static float  GShadowHalf = 15.0f, GShadowDist = 45.0f, GShadowNear = 1.0f, GShadowFar = 90.0f;
 	static GLint  U_ShLightVP = -1, U_ShAlbedo = -1, U_ShAlphaTest = -1;
 #if UE59_FEAT_SKINNING
 	static GLuint GProgShadowSkin = 0;
 	static GLint  U_ShSkinLightVP = -1, U_ShSkinAlbedo = -1, U_ShSkinAlphaTest = -1, U_ShSkinBones = -1;
 #endif
 #endif
+	static int    GShadowRes = 1024;
+	static Vec3   GShadowTarget = { 0.0f, 0.0f, 3.0f };
+	static float  GShadowHalf = 15.0f, GShadowDist = 45.0f, GShadowNear = 1.0f, GShadowFar = 90.0f;
+#endif
 
 #if UE59_FEAT_PLANAR_REFL
+#if UE59_WEB_BACKEND_GL2
 	static GLuint GReflFBO = 0, GReflColorTex = 0, GReflDepthRB = 0;
 	static int    GReflW = 1, GReflH = 1;
+#endif
 	static bool   GReflEnabled = false;
 	static float  GReflPlaneY = 0.0f, GReflStrength = 0.65f;
 	static float  GReflTint[3] = { 1.0f, 1.0f, 1.0f };
 #endif
 
 #if UE59_FEAT_MOTES
+#if UE59_WEB_BACKEND_GL2
 	static GLuint GProgVfx = 0, GVfxVAO = 0, GVfxQuadVBO = 0, GVfxInstVBO = 0;
+	static GLint  U_VfxVP = -1, U_VfxRight = -1, U_VfxUp = -1, U_VfxMode = -1;
+#endif
 	static UE59VfxBillboard* GGlowBuf = nullptr;  static int GGlowCap = 0;
 	static UE59VfxBillboard* GPaperBuf = nullptr; static int GPaperCap = 0;
 	static int GGlowCount = 0, GPaperCount = 0;
-	static GLint U_VfxVP = -1, U_VfxRight = -1, U_VfxUp = -1, U_VfxMode = -1;
 #endif
 
 #if UE59_FEAT_BLOOM
+#if UE59_WEB_BACKEND_GL2
 	static GLuint GProgBloomDown = 0, GProgBloomUp = 0, GProgComp = 0;
 	static GLuint GSceneFBO = 0, GSceneColorTex = 0, GSceneDepthRB = 0;
 	static GLuint GBloomFBO[4] = {}, GBloomTex[4] = {};
 	static int    GBloomW[4] = {}, GBloomH[4] = {};
 	static bool   GHdr16F = false;
-	static float  GBloomThreshold = 0.92f, GBloomIntensity = 0.22f;
 	static GLint  U_BD_Tex = -1, U_BD_Texel = -1, U_BD_First = -1, U_BD_Thresh = -1;
 	static GLint  U_BU_Tex = -1, U_BU_Texel = -1;
 	static GLint  U_Comp_Scene = -1, U_Comp_Bloom = -1, U_Comp_Intensity = -1;
+#endif
+	static float  GBloomThreshold = 0.92f, GBloomIntensity = 0.22f;
 #endif
 
 	// Lighting state
@@ -1327,6 +1368,7 @@ void main() {
 	}
 
 	// ---- Shader Compiler (with automatic Desktop GL 3.3 Core patching + feature defines) ----
+#if UE59_WEB_BACKEND_GL2
 
 	static char* AppendStr(char* dst, const char* s)
 	{
@@ -1410,6 +1452,7 @@ void main() {
 		}
 		return prog;
 	}
+#endif // UE59_WEB_BACKEND_GL2
 
 	static void UpdateCameraMatrices()
 	{
@@ -1430,7 +1473,7 @@ void main() {
 
 	static void RebuildBackdropCylinder(float arcDeg, float radius, float horizonV)
 	{
-		if (GBackdropVAO && fabsf(arcDeg - GBackdropArc) < 0.01f &&
+		if ((GBackdropVAO || GBackdropVBO) && fabsf(arcDeg - GBackdropArc) < 0.01f &&
 			fabsf(radius - GBackdropRadius) < 0.01f && fabsf(horizonV - GBackdropHorizonV) < 0.001f)
 		{
 			return;
@@ -1469,6 +1512,17 @@ void main() {
 		}
 		GBackdropIndices = idx;
 
+#if defined(__EMSCRIPTEN__) && UE59_WEB_BACKEND_WGPU
+		if (GActiveBackend == UE59_BACKEND_WEBGPU)
+		{
+			if (GBackdropVBO) ::ue59w_update_buffer((int)GBackdropVBO, 0, verts, (int)sizeof(verts));
+			else GBackdropVBO = (uint32_t)::ue59w_create_buffer(1, verts, (int)sizeof(verts));
+			if (GBackdropIBO) ::ue59w_update_buffer((int)GBackdropIBO, 0, indices, (int)sizeof(indices));
+			else GBackdropIBO = (uint32_t)::ue59w_create_buffer(2, indices, (int)sizeof(indices));
+			return;
+		}
+#endif
+#if UE59_WEB_BACKEND_GL2
 		if (!GBackdropVAO) glGenVertexArrays(1, &GBackdropVAO);
 		if (!GBackdropVBO) glGenBuffers(1, &GBackdropVBO);
 		if (!GBackdropIBO) glGenBuffers(1, &GBackdropIBO);
@@ -1482,8 +1536,10 @@ void main() {
 		glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, GBackdropIBO);
 		glBufferData(GL_ELEMENT_ARRAY_BUFFER, sizeof(indices), indices, GL_STATIC_DRAW);
 		glBindVertexArray(0);
+#endif
 	}
 
+#if UE59_WEB_BACKEND_GL2
 #if UE59_FEAT_SHADOWS
 	static void InitShadowTarget(int res)
 	{
@@ -1597,6 +1653,7 @@ void main() {
 		glBindFramebuffer(GL_FRAMEBUFFER, GDefaultFbo);
 	}
 #endif
+#endif // UE59_WEB_BACKEND_GL2
 
 	static inline bool IsInstanceNegDet(const InstanceSlot& inst)
 	{
@@ -1664,9 +1721,10 @@ void main() {
 		return na - nb;
 	}
 
-	// Packs visible instances filtered by pass into GInstStaging / GInstColorStaging and emits grouped draw batches
-	static int GatherBatches(bool shadowPass, bool translucentPass, bool skipPlanarRefl, Vec3 refCamPos)
+	// Packs visible instances filtered by pass into GInstStaging / GInstColorStaging and emits grouped draw batches (CPU-only, shared across WebGPU & WebGL2)
+	static int GatherBatchesCpu(bool shadowPass, bool translucentPass, bool skipPlanarRefl, Vec3 refCamPos, int* outInstCount)
 	{
+		if (outInstCount) *outInstCount = 0;
 		if (GInstCap <= 0 || !EnsureWorkCap(GInstCap)) return 0;
 
 		int count = 0;
@@ -1734,7 +1792,16 @@ void main() {
 				GBatches[batchCount++] = { inst.meshSlot, lod, inst.matSlot, i, 1, sSlot, negDet };
 			}
 		}
+		if (outInstCount) *outInstCount = count;
+		return batchCount;
+	}
 
+#if UE59_WEB_BACKEND_GL2
+	static int GatherBatches(bool shadowPass, bool translucentPass, bool skipPlanarRefl, Vec3 refCamPos)
+	{
+		int count = 0;
+		int batchCount = GatherBatchesCpu(shadowPass, translucentPass, skipPlanarRefl, refCamPos, &count);
+		if (batchCount <= 0) return 0;
 		glBindBuffer(GL_ARRAY_BUFFER, GInstMatVBO);
 		glBufferData(GL_ARRAY_BUFFER, (GLsizeiptr)(count * 64), GInstStaging, GL_STREAM_DRAW);
 		glBindBuffer(GL_ARRAY_BUFFER, GInstColorVBO);
@@ -1937,6 +2004,19 @@ void main() {
 		if (!EnsureMeshCap(slot + 1)) return 0;
 
 		MeshSlot& m = GMeshes[slot];
+#if UE59_FEAT_LOD
+		if (lodLevel == 0 && m.valid)
+		{
+			for (int l = 1; l < MAX_LOD_LEVELS; ++l)
+			{
+				if (m.lods[l].vao) glDeleteVertexArrays(1, &m.lods[l].vao);
+				if (m.lods[l].vbo) glDeleteBuffers(1, &m.lods[l].vbo);
+				if (m.lods[l].ibo) glDeleteBuffers(1, &m.lods[l].ibo);
+				if (m.lods[l].colorVbo) glDeleteBuffers(1, &m.lods[l].colorVbo);
+				m.lods[l] = {};
+			}
+		}
+#endif
 		MeshLod& lod = m.lods[lodLevel];
 		if (!lod.vao) glGenVertexArrays(1, &lod.vao);
 		if (!lod.vbo) glGenBuffers(1, &lod.vbo);
@@ -1994,7 +2074,7 @@ void main() {
 
 		lod.vertCount = vertCount;
 		lod.indexCount = indexCount;
-		lod.indexType = indexType;
+		lod.isU32 = (indexType == GL_UNSIGNED_INT);
 		lod.dynamicVerts = dynamicVerts;
 		lod.valid = true;
 		if (lodLevel == 0)
@@ -2049,10 +2129,15 @@ void main() {
 		lod.colorDynamic = dynamic ? 1 : 0;
 		return 1;
 	}
+#endif // UE59_WEB_BACKEND_GL2
 }
 
+#if defined(__EMSCRIPTEN__) && UE59_WEB_BACKEND_WGPU
+#include "ue59_scene_wgpu_backend.inl"
+#endif
+
 #if UE59_FEAT_EMBED_BRIDGE && defined(__EMSCRIPTEN__)
-EM_JS(void, ue59s_js_emit_metrics, (float fps, float avgMs, int draws, int tris, int insts, int shadowRes), {
+EM_JS(void, ue59s_js_emit_metrics, (float fps, float avgMs, int draws, int tris, int insts, int shadowRes, int backend), {
 	var m = {
 		"fps": Number(fps.toFixed(1)),
 		"avgMs": Number(avgMs.toFixed(2)),
@@ -2060,6 +2145,7 @@ EM_JS(void, ue59s_js_emit_metrics, (float fps, float avgMs, int draws, int tris,
 		"triangles": tris,
 		"instances": insts,
 		"shadowRes": shadowRes,
+		"gpu": backend === 2 ? "WebGPU" : (backend === 1 ? "WebGL2" : "None"),
 		"wasmHeapBytes": HEAPU8.buffer.byteLength
 	};
 	globalThis["__ue59SceneMetrics"] = m;
@@ -2081,20 +2167,28 @@ namespace
 #endif
 		if (GHostCb)
 		{
+			const char* gpuName =
+#if defined(__EMSCRIPTEN__)
+				(GActiveBackend == UE59_BACKEND_WEBGPU) ? "WebGPU" : (GActiveBackend == UE59_BACKEND_WEBGL2 ? "WebGL2" : "None");
+#elif defined(UE59_DESKTOP_GL33)
+				"GL33";
+#else
+				"GLES3";
+#endif
 			char json[256];
 			snprintf(json, sizeof(json),
-				"{\"fps\":%.1f,\"avgMs\":%.2f,\"drawCalls\":%d,\"triangles\":%d,\"instances\":%d,\"shadowRes\":%d}",
-				(double)fps, (double)avgMs, GStatDraws, GStatTris, GStatInstances, shRes);
+				"{\"fps\":%.1f,\"avgMs\":%.2f,\"drawCalls\":%d,\"triangles\":%d,\"instances\":%d,\"shadowRes\":%d,\"gpu\":\"%s\"}",
+				(double)fps, (double)avgMs, GStatDraws, GStatTris, GStatInstances, shRes, gpuName);
 			GHostCb("__embed", "metrics", json, GHostUser);
 		}
 #if defined(__EMSCRIPTEN__)
-		ue59s_js_emit_metrics(fps, avgMs, GStatDraws, GStatTris, GStatInstances, shRes);
+		ue59s_js_emit_metrics(fps, avgMs, GStatDraws, GStatTris, GStatInstances, shRes, GActiveBackend);
 #endif
 	}
 }
 #endif
 
-#if defined(__EMSCRIPTEN__)
+#if defined(__EMSCRIPTEN__) && UE59_WEB_BACKEND_GL2
 EM_JS(int, ue59s_js_tex_image_2d_dom, (int texId, int flipY, int subUpdate, int expectW, int expectH), {
 	var src = globalThis["__ue59TexSource"];
 	if (!src) return 0;
@@ -2156,14 +2250,34 @@ UE59S_API uint32_t ue59s_get_feature_mask(void)
 	return mask;
 }
 
+UE59S_API int ue59s_get_backend(void)
+{
+#if defined(__EMSCRIPTEN__) && UE59_WEB_BACKEND_WGPU
+	if (GActiveBackend == UE59_BACKEND_WEBGPU && ue59w_is_lost())
+		return UE59_BACKEND_NONE;
+#endif
+	return GActiveBackend;
+}
+
+#if defined(__EMSCRIPTEN__) && UE59_WEB_BACKEND_WGPU
+UE59S_API int ue59s_wgpu_prepare_shaders(void)
+{
+	return WgpuInitShaders() ? 1 : 0;
+}
+#endif
+
 UE59S_API void ue59s_set_default_fbo(uint32_t fbo)
 {
+#if UE59_WEB_BACKEND_GL2
 	GDefaultFbo = (GLuint)fbo;
+#else
+	(void)fbo;
+#endif
 }
 
 UE59S_API void ue59s_on_context_lost(void)
 {
-	// Zero all GL object handles WITHOUT calling glDelete* on a lost EGL/WebGL context.
+	// Zero all GPU object handles WITHOUT calling delete APIs on a lost context/device.
 	if (GMeshes)
 	{
 #if UE59_FEAT_LOD
@@ -2181,12 +2295,20 @@ UE59S_API void ue59s_on_context_lost(void)
 	{
 		for (int i = 0; i < GTexCap; ++i) GTextures[i] = {};
 	}
+	GBackdropVAO = 0; GBackdropVBO = 0; GBackdropIBO = 0;
+	GBackdropArc = 0.0f; GBackdropRadius = 0.0f; GBackdropHorizonV = 0.0f;
+#if defined(__EMSCRIPTEN__) && UE59_WEB_BACKEND_WGPU
+	if (GActiveBackend == UE59_BACKEND_WEBGPU)
+	{
+		ue59w_dispose(1);
+		WgpuFreeStaging();
+	}
+#endif
+#if UE59_WEB_BACKEND_GL2
 	GDummyWhiteTex = 0;
 	GInstMatVBO = 0;
 	GInstColorVBO = 0;
 	GEmptyVAO = 0;
-	GBackdropVAO = 0; GBackdropVBO = 0; GBackdropIBO = 0;
-	GBackdropArc = 0.0f; GBackdropRadius = 0.0f; GBackdropHorizonV = 0.0f;
 	GProgSky = 0; GProgBackdrop = 0; GProgScene = 0;
 #if UE59_FEAT_SKINNING
 	GProgSceneSkin = 0;
@@ -2212,7 +2334,9 @@ UE59S_API void ue59s_on_context_lost(void)
 #if defined(__EMSCRIPTEN__)
 	GWebGL = 0;
 #endif
+#endif
 	FreeHostTables();
+	GActiveBackend = UE59_BACKEND_NONE;
 	GInited = false;
 }
 
@@ -2222,7 +2346,83 @@ UE59S_API int ue59s_init(const char* canvasSelector, int width, int height, int 
 
 	GWidth = width > 0 ? width : 1;
 	GHeight = height > 0 ? height : 1;
+	GActiveBackend = UE59_BACKEND_NONE;
 
+	// Reset shared host state before backend selection
+	FreeHostTables();
+	memset(GPointLights, 0, sizeof(GPointLights));
+	memset(GSpotLights, 0, sizeof(GSpotLights));
+	GElapsedTime = 0.0f;
+	GUseCustomClear = false;
+	GDrawSky = true;
+	GFogColorMode[3] = 0.0f;
+	GBackdropTexA = -1;
+	GBackdropTexB = -1;
+	GBackdropBlendB = 0.0f;
+	GCamUp = { 0.0f, 1.0f, 0.0f };
+	GFrustumOffX = 0.0f;
+	GFrustumOffY = 0.0f;
+	GCamOrtho = false;
+#if UE59_FEAT_LOD
+	GLodDistScale = 1.0f;
+	GForcedLod = -1;
+#endif
+#if UE59_FEAT_PLANAR_REFL
+	GReflEnabled = false;
+	GReflPlaneY = 0.0f;
+	GReflStrength = 0.65f;
+	GReflTint[0] = GReflTint[1] = GReflTint[2] = 1.0f;
+#endif
+#if UE59_FEAT_BLOOM
+	GBloomThreshold = 0.92f;
+	GBloomIntensity = 0.22f;
+#endif
+#if UE59_FEAT_MOTES
+	GGlowCount = 0;
+	GPaperCount = 0;
+#endif
+#if UE59_FEAT_SHADOWS
+	int effShadowRes = shadowRes > 0 ? shadowRes : 1024;
+	if (effShadowRes < 256) effShadowRes = 512;
+	if (effShadowRes > 2048) effShadowRes = 2048;
+	GShadowRes = effShadowRes;
+#else
+	(void)shadowRes;
+#endif
+
+	// 1. Try WebGPU first (Web default when available & healthy; falls back cleanly to WebGL2)
+	//    Create all device layouts/targets/shaders BEFORE calling canvas.getContext('webgpu') so any
+	//    initialization failure leaves the real <canvas> untouched for immediate WebGL2 fallback.
+#if defined(__EMSCRIPTEN__) && UE59_WEB_BACKEND_WGPU
+	{
+		const int shArg =
+#if UE59_FEAT_SHADOWS
+			GShadowRes;
+#else
+			0;
+#endif
+		int align = ue59w_init(GWidth, GHeight, shArg, (int)ue59s_get_feature_mask());
+		if (align > 0)
+		{
+			GWgpuUniformAlign = align;
+			if (WgpuInitShaders() && ue59w_attach_canvas(canvasSelector))
+			{
+#if UE59_FEAT_SKINNING
+				EnsureSkinCap(8);
+#endif
+				GActiveBackend = UE59_BACKEND_WEBGPU;
+				GInited = true;
+				RebuildBackdropCylinder(180.0f, 60.0f, 0.215f);
+				UpdateCameraMatrices();
+				return 1;
+			}
+			ue59w_dispose(0);
+		}
+	}
+#endif
+
+	// 2. WebGL2 fallback (Web) or native GLES 3.0 / OpenGL 3.3 Core (Android/iOS/macOS/Linux)
+#if UE59_WEB_BACKEND_GL2
 #if defined(__EMSCRIPTEN__)
 	EmscriptenWebGLContextAttributes attrs;
 	emscripten_webgl_init_context_attributes(&attrs);
@@ -2265,31 +2465,6 @@ UE59S_API int ue59s_init(const char* canvasSelector, int width, int height, int 
 			break;
 		}
 	}
-#endif
-
-	FreeHostTables();
-	memset(GPointLights, 0, sizeof(GPointLights));
-	memset(GSpotLights, 0, sizeof(GSpotLights));
-	GElapsedTime = 0.0f;
-	GUseCustomClear = false;
-	GDrawSky = true;
-	GFogColorMode[3] = 0.0f;
-	GBackdropTexA = -1;
-	GBackdropTexB = -1;
-	GBackdropBlendB = 0.0f;
-	GCamUp = { 0.0f, 1.0f, 0.0f };
-	GFrustumOffX = 0.0f;
-	GFrustumOffY = 0.0f;
-	GCamOrtho = false;
-#if UE59_FEAT_LOD
-	GLodDistScale = 1.0f;
-	GForcedLod = -1;
-#endif
-#if UE59_FEAT_PLANAR_REFL
-	GReflEnabled = false;
-	GReflPlaneY = 0.0f;
-	GReflStrength = 0.65f;
-	GReflTint[0] = GReflTint[1] = GReflTint[2] = 1.0f;
 #endif
 
 	// 1x1 white dummy texture so all sampler2D units always reference a complete texture object
@@ -2361,9 +2536,7 @@ UE59S_API int ue59s_init(const char* canvasSelector, int width, int height, int 
 	glUseProgram(GProgShadowSkin);
 	glUniform1i(U_ShSkinAlbedo, 0);
 #endif
-	InitShadowTarget(shadowRes > 0 ? shadowRes : 1024);
-#else
-	(void)shadowRes;
+	InitShadowTarget(GShadowRes);
 #endif
 
 	glGenVertexArrays(1, &GEmptyVAO);
@@ -2403,8 +2576,6 @@ UE59S_API int ue59s_init(const char* canvasSelector, int width, int height, int 
 	glVertexAttribPointer(3, 4, GL_FLOAT, GL_FALSE, sizeof(UE59VfxBillboard), (void*)24);
 	glVertexAttribDivisor(3, 1);
 	glBindVertexArray(0);
-	GGlowCount = 0;
-	GPaperCount = 0;
 #endif
 
 #if UE59_FEAT_BLOOM
@@ -2421,8 +2592,6 @@ UE59S_API int ue59s_init(const char* canvasSelector, int width, int height, int 
 	U_Comp_Scene     = glGetUniformLocation(GProgComp, "u_scene");
 	U_Comp_Bloom     = glGetUniformLocation(GProgComp, "u_bloom");
 	U_Comp_Intensity = glGetUniformLocation(GProgComp, "u_intensity");
-	GBloomThreshold = 0.92f;
-	GBloomIntensity = 0.22f;
 	ResizeBloomTargets(GWidth, GHeight);
 #endif
 
@@ -2430,6 +2599,7 @@ UE59S_API int ue59s_init(const char* canvasSelector, int width, int height, int 
 	ResizeReflTarget(GWidth, GHeight);
 #endif
 
+	GActiveBackend = UE59_BACKEND_WEBGL2;
 	RebuildBackdropCylinder(180.0f, 60.0f, 0.215f);
 	UpdateCameraMatrices();
 
@@ -2443,6 +2613,9 @@ UE59S_API int ue59s_init(const char* canvasSelector, int width, int height, int 
 
 	GInited = true;
 	return 1;
+#else
+	return -1;
+#endif
 }
 
 UE59S_API void ue59s_resize(int width, int height)
@@ -2452,11 +2625,21 @@ UE59S_API void ue59s_resize(int width, int height)
 	GWidth = width;
 	GHeight = height;
 	if (!GInited) return;
+#if defined(__EMSCRIPTEN__) && UE59_WEB_BACKEND_WGPU
+	if (GActiveBackend == UE59_BACKEND_WEBGPU)
+	{
+		ue59w_resize(GWidth, GHeight);
+		UpdateCameraMatrices();
+		return;
+	}
+#endif
+#if UE59_WEB_BACKEND_GL2
 #if UE59_FEAT_BLOOM
 	ResizeBloomTargets(GWidth, GHeight);
 #endif
 #if UE59_FEAT_PLANAR_REFL
 	ResizeReflTarget(GWidth, GHeight);
+#endif
 #endif
 	UpdateCameraMatrices();
 }
@@ -2464,6 +2647,20 @@ UE59S_API void ue59s_resize(int width, int height)
 UE59S_API void ue59s_dispose(void)
 {
 	if (!GInited) return;
+#if defined(__EMSCRIPTEN__) && UE59_WEB_BACKEND_WGPU
+	if (GActiveBackend == UE59_BACKEND_WEBGPU)
+	{
+		ue59w_dispose(0);
+		WgpuFreeStaging();
+		GBackdropVAO = 0; GBackdropVBO = 0; GBackdropIBO = 0;
+		GBackdropArc = 0.0f; GBackdropRadius = 0.0f; GBackdropHorizonV = 0.0f;
+		FreeHostTables();
+		GActiveBackend = UE59_BACKEND_NONE;
+		GInited = false;
+		return;
+	}
+#endif
+#if UE59_WEB_BACKEND_GL2
 	if (GMeshes)
 	{
 #if UE59_FEAT_LOD
@@ -2538,42 +2735,76 @@ UE59S_API void ue59s_dispose(void)
 #if defined(__EMSCRIPTEN__)
 	if (GWebGL > 0) { emscripten_webgl_destroy_context(GWebGL); GWebGL = 0; }
 #endif
+#endif // UE59_WEB_BACKEND_GL2
 	FreeHostTables();
+	GActiveBackend = UE59_BACKEND_NONE;
 	GInited = false;
+}
+
+static int DispatchUploadMeshLod(int slot, int lodLevel,
+	const void* verts, int vertCount, int vertStride, bool skinned,
+	const void* indices, int indexCount, bool isU32, int dynamicVerts)
+{
+#if defined(__EMSCRIPTEN__) && UE59_WEB_BACKEND_WGPU
+	if (GActiveBackend == UE59_BACKEND_WEBGPU)
+		return WgpuUploadMeshLod(slot, lodLevel, verts, vertCount, vertStride, skinned, indices, indexCount, isU32, dynamicVerts);
+#endif
+#if UE59_WEB_BACKEND_GL2
+	return UploadMeshLodInternal(slot, lodLevel, verts, vertCount, vertStride, skinned,
+		indices, indexCount, isU32 ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT, dynamicVerts);
+#else
+	(void)slot; (void)lodLevel; (void)verts; (void)vertCount; (void)vertStride;
+	(void)skinned; (void)indices; (void)indexCount; (void)isU32; (void)dynamicVerts;
+	return 0;
+#endif
+}
+
+static int DispatchUploadMeshColors(int slot, int lodLevel, const float* rgba, int vertCount, int dynamic)
+{
+#if defined(__EMSCRIPTEN__) && UE59_WEB_BACKEND_WGPU
+	if (GActiveBackend == UE59_BACKEND_WEBGPU)
+		return WgpuUploadMeshColors(slot, lodLevel, rgba, vertCount, dynamic);
+#endif
+#if UE59_WEB_BACKEND_GL2
+	return UploadMeshColorsInternal(slot, lodLevel, rgba, vertCount, dynamic);
+#else
+	(void)slot; (void)lodLevel; (void)rgba; (void)vertCount; (void)dynamic;
+	return 0;
+#endif
 }
 
 UE59S_API int ue59s_upload_mesh(int slot, const UE59SceneVert* verts, int vertCount,
                                 const uint16_t* indices, int indexCount, int dynamicVerts)
 {
-	return UploadMeshLodInternal(slot, 0, verts, vertCount, (int)sizeof(UE59SceneVert), false,
-		indices, indexCount, GL_UNSIGNED_SHORT, dynamicVerts);
+	return DispatchUploadMeshLod(slot, 0, verts, vertCount, (int)sizeof(UE59SceneVert), false,
+		indices, indexCount, false, dynamicVerts);
 }
 
 UE59S_API int ue59s_upload_mesh_u32(int slot, const UE59SceneVert* verts, int vertCount,
                                     const uint32_t* indices, int indexCount, int dynamicVerts)
 {
-	return UploadMeshLodInternal(slot, 0, verts, vertCount, (int)sizeof(UE59SceneVert), false,
-		indices, indexCount, GL_UNSIGNED_INT, dynamicVerts);
+	return DispatchUploadMeshLod(slot, 0, verts, vertCount, (int)sizeof(UE59SceneVert), false,
+		indices, indexCount, true, dynamicVerts);
 }
 
 UE59S_API int ue59s_upload_mesh_colors(int slot, const float* rgba, int vertCount, int dynamic)
 {
-	return UploadMeshColorsInternal(slot, 0, rgba, vertCount, dynamic);
+	return DispatchUploadMeshColors(slot, 0, rgba, vertCount, dynamic);
 }
 
 #if UE59_FEAT_SKINNING
 UE59S_API int ue59s_upload_skinned_mesh(int slot, const UE59SkinnedVert* verts, int vertCount,
                                         const uint16_t* indices, int indexCount)
 {
-	return UploadMeshLodInternal(slot, 0, verts, vertCount, (int)sizeof(UE59SkinnedVert), true,
-		indices, indexCount, GL_UNSIGNED_SHORT, 0);
+	return DispatchUploadMeshLod(slot, 0, verts, vertCount, (int)sizeof(UE59SkinnedVert), true,
+		indices, indexCount, false, 0);
 }
 
 UE59S_API int ue59s_upload_skinned_mesh_u32(int slot, const UE59SkinnedVert* verts, int vertCount,
                                             const uint32_t* indices, int indexCount)
 {
-	return UploadMeshLodInternal(slot, 0, verts, vertCount, (int)sizeof(UE59SkinnedVert), true,
-		indices, indexCount, GL_UNSIGNED_INT, 0);
+	return DispatchUploadMeshLod(slot, 0, verts, vertCount, (int)sizeof(UE59SkinnedVert), true,
+		indices, indexCount, true, 0);
 }
 
 UE59S_API void ue59s_set_skin_palette(int paletteSlot, const float* boneMat4ColMajor, int boneCount)
@@ -2605,28 +2836,28 @@ UE59S_API void ue59s_set_instance_skin(int id, int paletteSlot)
 UE59S_API int ue59s_upload_mesh_lod(int slot, int lodLevel, const UE59SceneVert* verts, int vertCount,
                                     const uint16_t* indices, int indexCount)
 {
-	return UploadMeshLodInternal(slot, lodLevel, verts, vertCount, (int)sizeof(UE59SceneVert), false,
-		indices, indexCount, GL_UNSIGNED_SHORT, 0);
+	return DispatchUploadMeshLod(slot, lodLevel, verts, vertCount, (int)sizeof(UE59SceneVert), false,
+		indices, indexCount, false, 0);
 }
 
 UE59S_API int ue59s_upload_mesh_lod_u32(int slot, int lodLevel, const UE59SceneVert* verts, int vertCount,
                                         const uint32_t* indices, int indexCount)
 {
-	return UploadMeshLodInternal(slot, lodLevel, verts, vertCount, (int)sizeof(UE59SceneVert), false,
-		indices, indexCount, GL_UNSIGNED_INT, 0);
+	return DispatchUploadMeshLod(slot, lodLevel, verts, vertCount, (int)sizeof(UE59SceneVert), false,
+		indices, indexCount, true, 0);
 }
 
 UE59S_API int ue59s_upload_mesh_lod_colors(int slot, int lodLevel, const float* rgba, int vertCount, int dynamic)
 {
-	return UploadMeshColorsInternal(slot, lodLevel, rgba, vertCount, dynamic);
+	return DispatchUploadMeshColors(slot, lodLevel, rgba, vertCount, dynamic);
 }
 
 #if UE59_FEAT_SKINNING
 UE59S_API int ue59s_upload_skinned_mesh_lod(int slot, int lodLevel, const UE59SkinnedVert* verts, int vertCount,
                                             const uint16_t* indices, int indexCount)
 {
-	return UploadMeshLodInternal(slot, lodLevel, verts, vertCount, (int)sizeof(UE59SkinnedVert), true,
-		indices, indexCount, GL_UNSIGNED_SHORT, 0);
+	return DispatchUploadMeshLod(slot, lodLevel, verts, vertCount, (int)sizeof(UE59SkinnedVert), true,
+		indices, indexCount, false, 0);
 }
 #endif
 
@@ -2654,8 +2885,17 @@ UE59S_API void ue59s_update_mesh_verts(int slot, const UE59SceneVert* verts, int
 	MeshLod& lod = GMeshes[slot].lods[0];
 	if (!lod.valid || !lod.vbo) return;
 	int n = vertCount < lod.vertCount ? vertCount : lod.vertCount;
+#if defined(__EMSCRIPTEN__) && UE59_WEB_BACKEND_WGPU
+	if (GActiveBackend == UE59_BACKEND_WEBGPU)
+	{
+		ue59w_update_buffer((int)lod.vbo, 0, verts, n * (int)sizeof(UE59SceneVert));
+		return;
+	}
+#endif
+#if UE59_WEB_BACKEND_GL2
 	glBindBuffer(GL_ARRAY_BUFFER, lod.vbo);
 	glBufferSubData(GL_ARRAY_BUFFER, 0, (GLsizeiptr)(n * (int)sizeof(UE59SceneVert)), verts);
+#endif
 }
 
 UE59S_API int ue59s_upload_tex(int slot, int width, int height, const uint8_t* rgba, uint32_t flags)
@@ -2663,9 +2903,6 @@ UE59S_API int ue59s_upload_tex(int slot, int width, int height, const uint8_t* r
 	if (!GInited || slot < 0 || width <= 0 || height <= 0 || !rgba) return 0;
 	if (!EnsureTexCap(slot + 1)) return 0;
 	TexSlot& t = GTextures[slot];
-	if (!t.id) glGenTextures(1, &t.id);
-	glBindTexture(GL_TEXTURE_2D, t.id);
-	glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
 
 	const uint8_t* src = rgba;
 	uint8_t* flipped = nullptr;
@@ -2680,6 +2917,21 @@ UE59S_API int ue59s_upload_tex(int slot, int width, int height, const uint8_t* r
 			src = flipped;
 		}
 	}
+
+#if defined(__EMSCRIPTEN__) && UE59_WEB_BACKEND_WGPU
+	if (GActiveBackend == UE59_BACKEND_WEBGPU)
+	{
+		int id = ue59w_upload_tex((int)t.id, width, height, src, flags);
+		if (flipped) free(flipped);
+		if (!id) return 0;
+		t.id = (uint32_t)id; t.w = width; t.h = height; t.flags = flags; t.valid = true;
+		return 1;
+	}
+#endif
+#if UE59_WEB_BACKEND_GL2
+	if (!t.id) glGenTextures(1, &t.id);
+	glBindTexture(GL_TEXTURE_2D, t.id);
+	glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
 
 	// Always upload as GL_RGBA8 so glGenerateMipmap is 100% legal in WebGL2/GLES3 (sRGB decoded in shader)
 	const bool subUpdate = (t.valid && t.w == width && t.h == height);
@@ -2716,6 +2968,10 @@ UE59S_API int ue59s_upload_tex(int slot, int width, int height, const uint8_t* r
 
 	t.w = width; t.h = height; t.flags = flags; t.valid = true;
 	return 1;
+#else
+	if (flipped) free(flipped);
+	return 0;
+#endif
 }
 
 #if defined(__EMSCRIPTEN__)
@@ -2724,6 +2980,16 @@ UE59S_API int ue59s_upload_tex_js(int slot, int width, int height, uint32_t flag
 	if (!GInited || slot < 0 || width <= 0 || height <= 0) return 0;
 	if (!EnsureTexCap(slot + 1)) return 0;
 	TexSlot& t = GTextures[slot];
+#if UE59_WEB_BACKEND_WGPU
+	if (GActiveBackend == UE59_BACKEND_WEBGPU)
+	{
+		int id = ue59w_upload_tex_dom((int)t.id, width, height, flags);
+		if (!id) return 0;
+		t.id = (uint32_t)id; t.w = width; t.h = height; t.flags = flags; t.valid = true;
+		return 1;
+	}
+#endif
+#if UE59_WEB_BACKEND_GL2
 	if (!t.id) glGenTextures(1, &t.id);
 	const bool subUpdate = (t.valid && t.w == width && t.h == height);
 	if (!ue59s_js_tex_image_2d_dom((int)t.id, (flags & UE59_TEX_FLIP_Y) ? 1 : 0, subUpdate ? 1 : 0, t.w, t.h)) return 0;
@@ -2755,6 +3021,9 @@ UE59S_API int ue59s_upload_tex_js(int slot, int width, int height, uint32_t flag
 
 	t.w = width; t.h = height; t.flags = flags; t.valid = true;
 	return 1;
+#else
+	return 0;
+#endif
 }
 #endif
 
@@ -2951,6 +3220,7 @@ UE59S_API void ue59s_set_spot_light(int idx, float x, float y, float z,
                                     float range, float cosOuter, float cosInner)
 {
 	if (idx < 0 || idx >= MAX_SPOT_LIGHTS) return;
+	if (cosInner < cosOuter + 1e-4f) cosInner = cosOuter + 1e-4f;
 	Vec3 d = V3Norm(V3(dirX, dirY, dirZ));
 	GSpotLights[idx] = { { x, y, z }, range, { d.x, d.y, d.z }, cosOuter, { r, g, b }, intensity, cosInner };
 }
@@ -3091,6 +3361,45 @@ UE59S_API void ue59s_render(float dtSeconds)
 	GStatDraws = 0;
 	GStatTris = 0;
 	GStatInstances = 0;
+
+	// Pack light uniform arrays and camera basis once (shared across WebGPU & WebGL2)
+	float ptPR[MAX_POINT_LIGHTS * 4], ptCI[MAX_POINT_LIGHTS * 4];
+	for (int i = 0; i < MAX_POINT_LIGHTS; ++i)
+	{
+		ptPR[i * 4 + 0] = GPointLights[i].pos[0]; ptPR[i * 4 + 1] = GPointLights[i].pos[1];
+		ptPR[i * 4 + 2] = GPointLights[i].pos[2]; ptPR[i * 4 + 3] = GPointLights[i].range;
+		ptCI[i * 4 + 0] = GPointLights[i].col[0]; ptCI[i * 4 + 1] = GPointLights[i].col[1];
+		ptCI[i * 4 + 2] = GPointLights[i].col[2]; ptCI[i * 4 + 3] = GPointLights[i].intensity;
+	}
+	float spPR[MAX_SPOT_LIGHTS * 4], spDC[MAX_SPOT_LIGHTS * 4], spCI[MAX_SPOT_LIGHTS * 4], spI[MAX_SPOT_LIGHTS];
+	for (int i = 0; i < MAX_SPOT_LIGHTS; ++i)
+	{
+		spPR[i * 4 + 0] = GSpotLights[i].pos[0]; spPR[i * 4 + 1] = GSpotLights[i].pos[1];
+		spPR[i * 4 + 2] = GSpotLights[i].pos[2]; spPR[i * 4 + 3] = GSpotLights[i].range;
+		spDC[i * 4 + 0] = GSpotLights[i].dir[0]; spDC[i * 4 + 1] = GSpotLights[i].dir[1];
+		spDC[i * 4 + 2] = GSpotLights[i].dir[2]; spDC[i * 4 + 3] = GSpotLights[i].cosOuter;
+		spCI[i * 4 + 0] = GSpotLights[i].col[0]; spCI[i * 4 + 1] = GSpotLights[i].col[1];
+		spCI[i * 4 + 2] = GSpotLights[i].col[2]; spCI[i * 4 + 3] = GSpotLights[i].intensity;
+		spI[i] = GSpotLights[i].cosInner;
+	}
+
+	Vec3 camFwd = V3Norm(V3Sub(GCamTgt, GCamEye));
+	Vec3 camUpIn = V3Norm(GCamUp);
+	if (fabsf(V3Dot(camFwd, camUpIn)) > 0.998f)
+		camUpIn = (fabsf(camFwd.z) < 0.9f) ? V3(0.0f, 0.0f, -1.0f) : V3(1.0f, 0.0f, 0.0f);
+	Vec3 camRight = V3Norm(V3Cross(camFwd, camUpIn));
+	Vec3 camUp = V3Cross(camRight, camFwd);
+	float aspect = (GHeight > 0) ? ((float)GWidth / (float)GHeight) : 1.0f;
+
+#if defined(__EMSCRIPTEN__) && UE59_WEB_BACKEND_WGPU
+	if (GActiveBackend == UE59_BACKEND_WEBGPU)
+	{
+		WgpuRenderFrame(ptPR, ptCI, spPR, spDC, spCI, spI, camFwd, camRight, camUp, aspect);
+	}
+	else
+#endif
+	{
+#if UE59_WEB_BACKEND_GL2
 	glVertexAttrib4f(10, 1.0f, 1.0f, 1.0f, 1.0f);
 
 	// ---- Pass 1: Directional Sun Hardware PCF Shadow Map ----
@@ -3163,7 +3472,7 @@ UE59S_API void ue59s_render(float dtSeconds)
 			}
 			glBindVertexArray(lod.vao);
 			BindInstanceMatOffset(bk.offset, false);
-			glDrawElementsInstanced(GL_TRIANGLES, lod.indexCount, lod.indexType, 0, bk.count);
+			glDrawElementsInstanced(GL_TRIANGLES, lod.indexCount, lod.isU32 ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT, 0, bk.count);
 			GStatDraws++;
 			GStatTris += (lod.indexCount / 3) * bk.count;
 		}
@@ -3174,33 +3483,12 @@ UE59S_API void ue59s_render(float dtSeconds)
 	}
 #endif
 
-	// Pack light uniform arrays once for reflection + main passes
-	float ptPR[MAX_POINT_LIGHTS * 4], ptCI[MAX_POINT_LIGHTS * 4];
-	for (int i = 0; i < MAX_POINT_LIGHTS; ++i)
-	{
-		ptPR[i * 4 + 0] = GPointLights[i].pos[0]; ptPR[i * 4 + 1] = GPointLights[i].pos[1];
-		ptPR[i * 4 + 2] = GPointLights[i].pos[2]; ptPR[i * 4 + 3] = GPointLights[i].range;
-		ptCI[i * 4 + 0] = GPointLights[i].col[0]; ptCI[i * 4 + 1] = GPointLights[i].col[1];
-		ptCI[i * 4 + 2] = GPointLights[i].col[2]; ptCI[i * 4 + 3] = GPointLights[i].intensity;
-	}
-	float spPR[MAX_SPOT_LIGHTS * 4], spDC[MAX_SPOT_LIGHTS * 4], spCI[MAX_SPOT_LIGHTS * 4], spI[MAX_SPOT_LIGHTS];
-	for (int i = 0; i < MAX_SPOT_LIGHTS; ++i)
-	{
-		spPR[i * 4 + 0] = GSpotLights[i].pos[0]; spPR[i * 4 + 1] = GSpotLights[i].pos[1];
-		spPR[i * 4 + 2] = GSpotLights[i].pos[2]; spPR[i * 4 + 3] = GSpotLights[i].range;
-		spDC[i * 4 + 0] = GSpotLights[i].dir[0]; spDC[i * 4 + 1] = GSpotLights[i].dir[1];
-		spDC[i * 4 + 2] = GSpotLights[i].dir[2]; spDC[i * 4 + 3] = GSpotLights[i].cosOuter;
-		spCI[i * 4 + 0] = GSpotLights[i].col[0]; spCI[i * 4 + 1] = GSpotLights[i].col[1];
-		spCI[i * 4 + 2] = GSpotLights[i].col[2]; spCI[i * 4 + 3] = GSpotLights[i].intensity;
-		spI[i] = GSpotLights[i].cosInner;
-	}
-
 #if UE59_FEAT_SHADOWS
 	glActiveTexture(GL_TEXTURE1);
 	glBindTexture(GL_TEXTURE_2D, GShadowTex);
 #endif
 
-	auto drawSkyAndBackdrop = [&](const Mat4& vp, Vec3 eye, Vec3 fwd, Vec3 right, Vec3 up, float aspect) {
+	auto drawSkyAndBackdrop = [&](const Mat4& vp, Vec3 eye, Vec3 fwd, Vec3 right, Vec3 up, float asp) {
 		if (GDrawSky)
 		{
 			glDisable(GL_DEPTH_TEST);
@@ -3212,7 +3500,7 @@ UE59S_API void ue59s_render(float dtSeconds)
 			glUniform3f(U_Sky.camRight, right.x, right.y, right.z);
 			glUniform3f(U_Sky.camUp, up.x, up.y, up.z);
 			glUniform1f(U_Sky.tanHalfFov, tanf(GCamFov * 0.5f * DEG2RAD));
-			glUniform1f(U_Sky.aspect, aspect);
+			glUniform1f(U_Sky.aspect, asp);
 			glUniform3f(U_Sky.zenith, GSkyZenith.x, GSkyZenith.y, GSkyZenith.z);
 			glUniform3f(U_Sky.horizon, GSkyHorizon.x, GSkyHorizon.y, GSkyHorizon.z);
 			glBindVertexArray(GEmptyVAO);
@@ -3334,7 +3622,7 @@ UE59S_API void ue59s_render(float dtSeconds)
 			const MeshLod& lod = GMeshes[bk.meshSlot].lods[bk.lodLevel];
 			glBindVertexArray(lod.vao);
 			BindInstanceMatOffset(bk.offset, true);
-			glDrawElementsInstanced(GL_TRIANGLES, lod.indexCount, lod.indexType, 0, bk.count);
+			glDrawElementsInstanced(GL_TRIANGLES, lod.indexCount, lod.isU32 ? GL_UNSIGNED_INT : GL_UNSIGNED_SHORT, 0, bk.count);
 			GStatDraws++;
 			GStatTris += (lod.indexCount / 3) * bk.count;
 			GStatInstances += bk.count;
@@ -3343,14 +3631,6 @@ UE59S_API void ue59s_render(float dtSeconds)
 		glCullFace(GL_BACK);
 		glDisable(GL_POLYGON_OFFSET_FILL);
 	};
-
-	Vec3 camFwd = V3Norm(V3Sub(GCamTgt, GCamEye));
-	Vec3 camUpIn = V3Norm(GCamUp);
-	if (fabsf(V3Dot(camFwd, camUpIn)) > 0.998f)
-		camUpIn = (fabsf(camFwd.z) < 0.9f) ? V3(0.0f, 0.0f, -1.0f) : V3(1.0f, 0.0f, 0.0f);
-	Vec3 camRight = V3Norm(V3Cross(camFwd, camUpIn));
-	Vec3 camUp = V3Cross(camRight, camFwd);
-	float aspect = (GHeight > 0) ? ((float)GWidth / (float)GHeight) : 1.0f;
 
 	// ---- Pass 1.5: Optional Half-Res Mirrored Planar Reflection Pass (0 B when unused) ----
 #if UE59_FEAT_PLANAR_REFL
@@ -3516,6 +3796,8 @@ UE59S_API void ue59s_render(float dtSeconds)
 #endif
 
 	glBindVertexArray(0);
+#endif // UE59_WEB_BACKEND_GL2
+	}
 
 #if UE59_FEAT_EMBED_BRIDGE
 	GStatAccumTime += dtSeconds;
