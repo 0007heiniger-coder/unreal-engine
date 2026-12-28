@@ -7952,7 +7952,12 @@ Trace.endSection();
 		boolean bAirplaneMode = isAirplaneModeOn(getApplicationContext());
 
 		ConnectivityManager cm = (ConnectivityManager)getSystemService(Context.CONNECTIVITY_SERVICE);
-		NetworkInfo activeNetwork = cm.getActiveNetworkInfo();
+		NetworkInfo activeNetwork = null;
+		try {
+			activeNetwork = (cm != null) ? cm.getActiveNetworkInfo() : null;
+		} catch (SecurityException e) {
+			return bAirplaneMode ? "AirplaneMode" : "None";
+		}
 
 		boolean isConnected = (activeNetwork != null && activeNetwork.isAvailable() && activeNetwork.isConnectedOrConnecting());
 		if (isConnected)
@@ -7977,7 +7982,12 @@ Trace.endSection();
 		boolean bAirplaneMode = isAirplaneModeOn(getApplicationContext());
 
 		ConnectivityManager cm = (ConnectivityManager)getSystemService(Context.CONNECTIVITY_SERVICE);
-		NetworkInfo activeNetwork = cm.getActiveNetworkInfo();
+		NetworkInfo activeNetwork = null;
+		try {
+			activeNetwork = (cm != null) ? cm.getActiveNetworkInfo() : null;
+		} catch (SecurityException e) {
+			return bAirplaneMode ? CONNECTION_TYPE_AIRPLANEMODE : CONNECTION_TYPE_NONE;
+		}
 
 		boolean isConnected = (activeNetwork != null && activeNetwork.isAvailable() && activeNetwork.isConnectedOrConnecting());
 		if (isConnected)
@@ -8112,6 +8122,19 @@ Trace.endSection();
 	private android.view.Display GetEmbeddedSafeDefaultDisplay()
 	{
 		Context ctx = (isEmbedded && activityContext != null) ? activityContext : this;
+		if (android.os.Build.VERSION.SDK_INT >= 17)
+		{
+			android.hardware.display.DisplayManager dm =
+				(android.hardware.display.DisplayManager)ctx.getSystemService(Context.DISPLAY_SERVICE);
+			if (dm != null)
+			{
+				android.view.Display d = dm.getDisplay(android.view.Display.DEFAULT_DISPLAY);
+				if (d != null)
+				{
+					return d;
+				}
+			}
+		}
 		WindowManager windowManager = (WindowManager)ctx.getSystemService(WINDOW_SERVICE);
 		if (windowManager == null)
 		{
@@ -8166,13 +8189,29 @@ Trace.endSection();
 
 	private Display GetDefaultDisplay()
 	{
+		if (isEmbedded)
+		{
+			return GetEmbeddedSafeDefaultDisplay();
+		}
 		if (android.os.Build.VERSION.SDK_INT >= 31)
 		{
-			return getDisplay();
+			try
+			{
+				Display d = getDisplay();
+				if (d != null)
+				{
+					return d;
+				}
+			}
+			catch (UnsupportedOperationException ignored)
+			{
+			}
+			return GetEmbeddedSafeDefaultDisplay();
 		}
 		else
 		{
-			return getWindowManager().getDefaultDisplay();
+			WindowManager wm = getWindowManager();
+			return wm != null ? wm.getDefaultDisplay() : GetEmbeddedSafeDefaultDisplay();
 		}
 	}
 
@@ -8181,17 +8220,31 @@ Trace.endSection();
 		DisplayMetrics metrics = new DisplayMetrics();
 		if (android.os.Build.VERSION.SDK_INT >= 31)
 		{
-			metrics = getResources().getDisplayMetrics();
+			Context ctx = (isEmbedded && activityContext != null) ? activityContext : this;
+			metrics = ctx.getResources().getDisplayMetrics();
 		}
 		else
 		if (android.os.Build.VERSION.SDK_INT >= 17)
 		{
-			getWindowManager().getDefaultDisplay().getRealMetrics(metrics);
+			Display display = GetDefaultDisplay();
+			if (display != null)
+			{
+				display.getRealMetrics(metrics);
+			}
+			else
+			{
+				Context ctx = (isEmbedded && activityContext != null) ? activityContext : this;
+				metrics = ctx.getResources().getDisplayMetrics();
+			}
 		}
 		else
 		{
 			// note: not available so get what we can
-			getWindowManager().getDefaultDisplay().getMetrics(metrics);
+			Display display = GetDefaultDisplay();
+			if (display != null)
+			{
+				display.getMetrics(metrics);
+			}
 		}
 		return metrics;
 	}
@@ -8315,13 +8368,19 @@ Trace.endSection();
 			case "unreal.display":
 			{
 				Display displayobj = GetDefaultDisplay();
-				String Info = ExtractFieldsToKVString(displayobj, ";", true);
-				if(!Info.isEmpty())
+				if (displayobj == null)
 				{
-					android.graphics.Point displaySize = new android.graphics.Point();
-					displayobj.getRealSize(displaySize);
-					Info += ";realWidth;"+displaySize.x+";realHeight;"+displaySize.y;
+					DisplayMetrics metrics = GetDefaultDisplayMetrics();
+					return "realWidth;" + metrics.widthPixels + ";realHeight;" + metrics.heightPixels;
 				}
+				String Info = ExtractFieldsToKVString(displayobj, ";", true);
+				android.graphics.Point displaySize = new android.graphics.Point();
+				displayobj.getRealSize(displaySize);
+				if (!Info.isEmpty())
+				{
+					Info += ";";
+				}
+				Info += "realWidth;" + displaySize.x + ";realHeight;" + displaySize.y;
 				return Info;
 			}
 			case "unreal.displaysafezone":

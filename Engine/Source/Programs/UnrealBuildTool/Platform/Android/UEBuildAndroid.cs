@@ -76,6 +76,14 @@ namespace UnrealBuildTool
 		[ConfigFile(ConfigHierarchyType.Engine, "/Script/AndroidSingleInstanceServiceEditor.AndroidSingleInstanceServiceRuntimeSettings")]
 		public bool bEnableASISPlugin = false;
 
+		/// <summary>
+		/// Build an embeddable Android Library (.aar) instead of a standalone APK/AAB (Unreal-as-a-Library).
+		/// </summary>
+		[ConfigFile(ConfigHierarchyType.Engine, "/Script/AndroidRuntimeSettings.AndroidRuntimeSettings", "bBuildAsLibrary")]
+		[CommandLine("-BuildAsLibrary")]
+		[CommandLine("-build-as-library")]
+		public bool bBuildAsLibrary = false;
+
 	}
 
 	/// <summary>
@@ -122,6 +130,8 @@ namespace UnrealBuildTool
 		public bool bSupportsVulkanSM5 => Inner.bSupportsVulkanSM5;
 
 		public bool bEnableASISPlugin => Inner.bEnableASISPlugin;
+
+		public bool bBuildAsLibrary => Inner.bBuildAsLibrary;
 
 		public AndroidTargetRules TargetRules => Inner;
 

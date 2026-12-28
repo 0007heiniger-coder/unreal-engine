@@ -123,9 +123,20 @@ namespace UnrealBuildTool
 		/// Build an embeddable Android Library (.aar) instead of a standalone APK/AAB.
 		/// </summary>
 		[CommandLine("-BuildAsLibrary", Value = "true")]
+		[CommandLine("-build-as-library", Value = "true")]
 		public bool bBuildAsLibraryFlag = false;
 
 		protected bool bBuildAsLibrary = false;
+
+		// AutoTrim compile switches propagated from TargetReceipt (default true to preserve stock behavior)
+		private bool bAutoTrimCompileNetworking = true;
+		private bool bAutoTrimCompileAudio = true;
+
+		public void SetAutoTrimCompileFlags(bool bInCompileNetworking, bool bInCompileAudio)
+		{
+			bAutoTrimCompileNetworking = bInCompileNetworking;
+			bAutoTrimCompileAudio = bInCompileAudio;
+		}
 
 		public UEDeployAndroid(FileReference? InProjectFile, bool InForcePackageData, ILogger InLogger)
 			: base(InLogger)
@@ -2359,6 +2370,8 @@ LD_HWASAN=1 exec $cmd";
 			CurrentSettings.AppendLine(String.Format("bMakeSeparateApks={0}", bMakeSeparateApks));
 			CurrentSettings.AppendLine(String.Format("bPackageDataInsideApk={0}", bPackageDataInsideApk));
 			CurrentSettings.AppendLine(String.Format("bBuildAsLibrary={0}", bBuildAsLibrary));
+			CurrentSettings.AppendLine(String.Format("bAutoTrimCompileNetworking={0}", bAutoTrimCompileNetworking));
+			CurrentSettings.AppendLine(String.Format("bAutoTrimCompileAudio={0}", bAutoTrimCompileAudio));
 			CurrentSettings.AppendLine(String.Format("bDisableVerifyOBBOnStartUp={0}", bDisableVerifyOBBOnStartUp));
 			CurrentSettings.AppendLine(String.Format("bUseExternalFilesDir={0}", bUseExternalFilesDir));
 			CurrentSettings.AppendLine(String.Format("UPLHashCode={0}", UPLHashCode));
@@ -3494,14 +3507,25 @@ LD_HWASAN=1 exec $cmd";
 					Text.AppendLine("\t<uses-feature android:name=\"com.oculus.feature.PASSTHROUGH\" android:required=\"false\" />");
 				}
 
+				bool bOmitOfflineNetPerms = Configuration == "Shipping" && !bAutoTrimCompileNetworking;
+				bool bOmitSilentAudioPerms = bBuildAsLibrary && Configuration == "Shipping" && !bAutoTrimCompileAudio;
+
 				Text.AppendLine("\t<uses-feature android:glEsVersion=\"" + AndroidToolChain.GetGLESVersion(bBuildForES31) + "\" android:required=\"true\" />");
-				Text.AppendLine("\t<uses-permission android:name=\"android.permission.INTERNET\"/>");
-				Text.AppendLine("\t<uses-permission android:name=\"android.permission.ACCESS_NETWORK_STATE\"/>");
-				if (!bBuildAsLibrary && !bPackageForMetaQuest)
+				if (!bOmitOfflineNetPerms)
 				{
-					Text.AppendLine("\t<uses-permission android:name=\"com.android.vending.CHECK_LICENSE\"/>");
+					Text.AppendLine("\t<uses-permission android:name=\"android.permission.INTERNET\"/>");
+					Text.AppendLine("\t<uses-permission android:name=\"android.permission.ACCESS_NETWORK_STATE\"/>");
+					if (!bBuildAsLibrary && !bPackageForMetaQuest)
+					{
+						Text.AppendLine("\t<uses-permission android:name=\"com.android.vending.CHECK_LICENSE\"/>");
+					}
+					Text.AppendLine("\t<uses-permission android:name=\"android.permission.ACCESS_WIFI_STATE\"/>");
 				}
-				Text.AppendLine("\t<uses-permission android:name=\"android.permission.ACCESS_WIFI_STATE\"/>");
+				else
+				{
+					Logger?.LogInformation("[UE59 AutoTrim] AndroidManifest ({Mode}): bCompileNetworking=false in Shipping — omitted INTERNET / ACCESS_NETWORK_STATE / ACCESS_WIFI_STATE permissions.",
+						bBuildAsLibrary ? "LibraryAAR" : "Standalone");
+				}
 
 				if (bEnableMulticastSupport)
 				{
@@ -3527,7 +3551,14 @@ LD_HWASAN=1 exec $cmd";
 					}
 					Text.AppendLine("\t<uses-permission android:name=\"android.permission.WAKE_LOCK\"/>");
 					//Text.AppendLine("\t<uses-permission android:name=\"android.permission.READ_PHONE_STATE\"/>");
-					Text.AppendLine("\t<uses-permission android:name=\"android.permission.MODIFY_AUDIO_SETTINGS\"/>");
+					if (!bOmitSilentAudioPerms)
+					{
+						Text.AppendLine("\t<uses-permission android:name=\"android.permission.MODIFY_AUDIO_SETTINGS\"/>");
+					}
+					else
+					{
+						Logger?.LogInformation("[UE59 AutoTrim] AndroidManifest (LibraryAAR): bCompileAudio=false in Shipping — omitted MODIFY_AUDIO_SETTINGS permission.");
+					}
 					Text.AppendLine("\t<uses-permission android:name=\"android.permission.VIBRATE\"/>");
 				}
 
@@ -6662,6 +6693,9 @@ popd
 			AndroidToolChain ToolChain = (AndroidToolChain)((AndroidPlatform)UEBuildPlatform.GetBuildPlatform(Receipt.Platform)).CreateTempToolChainForProject(ProjectFile);
 
 			// get the receipt
+			SetAutoTrimCompileFlags(
+				!Receipt.HasValueForAdditionalProperty("AutoTrim.bCompileNetworking", "false"),
+				!Receipt.HasValueForAdditionalProperty("AutoTrim.bCompileAudio", "false"));
 			SetAndroidPluginData(Receipt.Architectures, CollectPluginDataPaths(Receipt));
 
 			bool bShouldCompileAsDll = Receipt.HasValueForAdditionalProperty("CompileAsDll", "true");

@@ -301,6 +301,21 @@ namespace IOS.Automation
 			Logger.LogInformation("IOSLibraryPackager: Packaging {FrameworkName} ({Config}, Slice={Slice}, MinOS={MinOS}) from {Binary}",
 				FrameworkName, Config, ArchSlice, MinOSVersion, BuiltDylib);
 
+			ReceiptProperty LinkedModsProp = Receipt.AdditionalProperties.FirstOrDefault(p => p.Name == "AutoTrim.LinkedModules");
+			if (LinkedModsProp != null)
+			{
+				int ModCount = string.IsNullOrWhiteSpace(LinkedModsProp.Value)
+					? 0
+					: LinkedModsProp.Value.Split(',', StringSplitOptions.RemoveEmptyEntries).Length;
+				List<string> StrippedFlags = Receipt.AdditionalProperties
+					.Where(p => p.Name.StartsWith("AutoTrim.bCompile", StringComparison.Ordinal)
+						&& string.Equals(p.Value, "false", StringComparison.OrdinalIgnoreCase))
+					.Select(p => p.Name.Substring("AutoTrim.".Length))
+					.ToList();
+				Logger.LogInformation("[UE59 AutoTrim] IOSLibraryPackager: shaken framework links {Count} modules; stripped switches=[{Stripped}]",
+					ModCount, StrippedFlags.Count > 0 ? string.Join(", ", StrippedFlags) : "none");
+			}
+
 			DirectoryReference BaseRoot = SC.IsCodeBasedProject ? SC.ProjectRoot : SC.EngineRoot;
 			DirectoryReference ConfigStagingRoot = DirectoryReference.Combine(
 				BaseRoot, "Intermediate", "IOS", "LibraryPackage", Config.ToString());
@@ -453,8 +468,9 @@ namespace IOS.Automation
 				FileReference.Copy(StagedCmdLine, FileReference.Combine(FrameworkDir, "uecommandline.txt"), true);
 			}
 
+			bool bAutoTrimAudioStripped = Receipt.HasValueForAdditionalProperty("AutoTrim.bCompileAudio", "false");
 			FileReference StagedMuteCaf = FileReference.Combine(SC.StageDirectory, "mute.caf");
-			if (FileReference.Exists(StagedMuteCaf))
+			if (!bAutoTrimAudioStripped && FileReference.Exists(StagedMuteCaf))
 			{
 				FileReference.Copy(StagedMuteCaf, FileReference.Combine(FrameworkDir, "mute.caf"), true);
 			}

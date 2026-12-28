@@ -1237,6 +1237,41 @@ public class AndroidPlatform : Platform
 		public Int64 OverflowObbSize { get; set; }
 	}
 
+	public override void PreBuildAgenda(UnrealBuild Build, UnrealBuild.BuildAgenda Agenda, ProjectParams Params)
+	{
+		base.PreBuildAgenda(Build, Agenda, Params);
+
+		IAndroidDeploy Deploy = AndroidExports.CreateDeploymentHandler(Params.RawProjectPath, Params.ForcePackageData);
+		if (Deploy.GetBuildAsLibrary())
+		{
+			foreach (UnrealBuild.BuildTarget Target in Agenda.Targets)
+			{
+				if (Target.Platform == UnrealTargetPlatform.Android)
+				{
+					string Args = Target.UBTArgs ?? "";
+					if (!Args.Contains("-BuildAsLibrary", StringComparison.OrdinalIgnoreCase) &&
+						!Args.Contains("-build-as-library", StringComparison.OrdinalIgnoreCase))
+					{
+						Args += " -BuildAsLibrary";
+					}
+					Target.UBTArgs = Args;
+				}
+			}
+		}
+	}
+
+	private static void ApplyAutoTrimFlagsFromContext(IAndroidDeploy Deploy, DeploymentContext SC)
+	{
+		if (SC == null || SC.StageTargets == null || SC.StageTargets.Count == 0 || SC.StageTargets[0].Receipt == null)
+		{
+			return;
+		}
+		TargetReceipt Receipt = SC.StageTargets[0].Receipt;
+		bool bCompileNetworking = !Receipt.HasValueForAdditionalProperty("AutoTrim.bCompileNetworking", "false");
+		bool bCompileAudio = !Receipt.HasValueForAdditionalProperty("AutoTrim.bCompileAudio", "false");
+		Deploy.SetAutoTrimCompileFlags(bCompileNetworking, bCompileAudio);
+	}
+
 	public override void Package(ProjectParams Params, DeploymentContext SC, int WorkingCL)
 	{
 		if (SC.StageTargetConfigurations.Count != 1)
@@ -1493,6 +1528,7 @@ public class AndroidPlatform : Platform
 		}
 
 		// collect plugin extra data paths from target receipts
+		ApplyAutoTrimFlagsFromContext(Deploy, SC);
 		Deploy.SetAndroidPluginData(Architectures, CollectPluginDataPaths(SC));
 
 		ConfigHierarchy Ini = ConfigCache.ReadHierarchy(ConfigHierarchyType.Engine, DirectoryReference.FromFile(Params.RawProjectPath), UnrealTargetPlatform.Android);
@@ -2805,6 +2841,7 @@ public class AndroidPlatform : Platform
 			{
 				string CookFlavor = SC.FinalCookPlatform.IndexOf("_") > 0 ? SC.FinalCookPlatform.Substring(SC.FinalCookPlatform.IndexOf("_")) : "";
 				string SOName = GetSONameWithoutArchitecture(Params, SC.StageExecutables[0]);
+				ApplyAutoTrimFlagsFromContext(Deploy, SC);
 				Deploy.SetAndroidPluginData(GetDeploymentArchitectures(Params, SC), CollectPluginDataPaths(SC));
 				Deploy.PrepForUATPackageOrDeploy(Params.RawProjectPath, Params.ShortProjectName, SC.ProjectRoot, SOName, SC.LocalRoot + "/Engine", Params.Distribution, CookFlavor, SC.StageTargets[0].Receipt.Configuration, !SC.Archive && !Params.SkipStage, !SC.Archive, false, SC.Archive);
 			}
@@ -3452,6 +3489,7 @@ public class AndroidPlatform : Platform
             {
                 string CookFlavor = SC.FinalCookPlatform.IndexOf("_") > 0 ? SC.FinalCookPlatform.Substring(SC.FinalCookPlatform.IndexOf("_")) : "";
 				string SOName = GetSONameWithoutArchitecture(Params, SC.StageExecutables[0]);
+				ApplyAutoTrimFlagsFromContext(Deploy, SC);
 				Deploy.SetAndroidPluginData(GetDeploymentArchitectures(Params, SC), CollectPluginDataPaths(SC));
 				Deploy.PrepForUATPackageOrDeploy(Params.RawProjectPath, Params.ShortProjectName, SC.ProjectRoot, SOName, SC.LocalRoot + "/Engine", Params.Distribution, CookFlavor, SC.StageTargets[0].Receipt.Configuration, !SC.Archive && !Params.SkipStage, !SC.Archive, false, SC.Archive);
             }

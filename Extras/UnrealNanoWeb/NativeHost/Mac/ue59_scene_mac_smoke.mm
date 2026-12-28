@@ -99,6 +99,7 @@ int main(int argc, char** argv) {
     LOAD_REQ(ue59s_dispose, void(*)(void));
     LOAD_REQ(ue59s_upload_mesh, int(*)(int, const UE59SceneVert*, int, const uint16_t*, int, int));
     LOAD_REQ(ue59s_upload_mesh_u32, int(*)(int, const UE59SceneVert*, int, const uint32_t*, int, int));
+    LOAD_REQ(ue59s_upload_mesh_colors, int(*)(int, const float*, int, int));
     LOAD_REQ(ue59s_update_mesh_verts, void(*)(int, const UE59SceneVert*, int));
     LOAD_REQ(ue59s_upload_tex, int(*)(int, int, int, const uint8_t*, uint32_t));
     LOAD_REQ(ue59s_set_material, void(*)(int, int, uint32_t, float, float, float, float, float, float, float, float, float, float));
@@ -206,6 +207,25 @@ int main(int argc, char** argv) {
     if (!fn_ue59s_upload_mesh_u32(64, cubeV.data(), (int)cubeV.size(), cubeI32.data(), (int)cubeI32.size(), 0)) {
         fprintf(stderr, "FAIL: upload_mesh_u32(64) dynamic mesh cap growth\n"); return 1;
     }
+    // Exercise GPU per-vertex colors (dynamic upload, in-place sub-update, and reset to default white)
+    std::vector<float> vcols(cubeV.size() * 4, 1.0f);
+    for (size_t i = 0; i < cubeV.size(); ++i) {
+        vcols[i * 4 + 0] = 0.85f;
+        vcols[i * 4 + 1] = 0.65f + 0.35f * (float)(i & 1);
+        vcols[i * 4 + 2] = 0.95f;
+        vcols[i * 4 + 3] = 1.0f;
+    }
+    if (!fn_ue59s_upload_mesh_colors(64, vcols.data(), (int)cubeV.size(), 1)) {
+        fprintf(stderr, "FAIL: upload_mesh_colors(64)\n"); return 1;
+    }
+    vcols[0] = 1.4f; // HDR glow value
+    if (!fn_ue59s_upload_mesh_colors(64, vcols.data(), (int)cubeV.size(), 1)) {
+        fprintf(stderr, "FAIL: upload_mesh_colors(64) dynamic update\n"); return 1;
+    }
+    if (!fn_ue59s_upload_mesh_colors(0, nullptr, 0, 0)) {
+        fprintf(stderr, "FAIL: upload_mesh_colors(0) clear\n"); return 1;
+    }
+    CheckGL("upload_mesh_colors");
 
     // Textures: albedo + normal + MR + emissive (testing SRGB, FLIP_Y, MIPMAP, NEAREST)
     uint8_t checker[16 * 16 * 4];

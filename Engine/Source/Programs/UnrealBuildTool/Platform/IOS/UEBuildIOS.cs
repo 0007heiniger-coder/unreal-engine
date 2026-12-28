@@ -736,11 +736,11 @@ namespace UnrealBuildTool
 
 				Target.GlobalDefinitions.Add("BUILD_EMBEDDED_APP=1");
 
+				// Monolithic DLL / dynamic framework library targets cannot disable static destructors
+				Target.bNoStaticDestructors = false;
+
 				if (Target.IOSPlatform.bBuildAsLibrary)
 				{
-					// Monolithic DLL / dynamic library framework targets cannot disable static destructors
-					Target.bNoStaticDestructors = false;
-
 					int PrevLibDef = Target.GlobalDefinitions.FindIndex(s => s.Contains("UE_BUILD_IOS_LIBRARY", StringComparison.Ordinal));
 					if (PrevLibDef >= 0)
 					{

@@ -84,7 +84,11 @@ public final class NetworkChangedManager implements NetworkConnectivityClient {
 			Log.error("Unable to start connectivityManager");
 			return;
 		}
-		connectivityManager.registerDefaultNetworkCallback(connectivityListener);
+		try {
+			connectivityManager.registerDefaultNetworkCallback(connectivityListener);
+		} catch (SecurityException e) {
+			Log.debug("initNetworkCallback skipped (missing ACCESS_NETWORK_STATE permission, offline build): " + e.getMessage());
+		}
 	}
 
 	private ConnectivityManager.NetworkCallback connectivityListener = new ConnectivityManager.NetworkCallback() {

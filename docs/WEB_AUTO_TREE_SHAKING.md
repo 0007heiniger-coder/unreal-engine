@@ -16,8 +16,8 @@ Every platform shares the exact same 5-layer static project analyzer: [`Engine/E
 | Platform | Tier 1 (`TIER_1_NANO_GROWN` — Start Minimal & Grow) | Tier 2 (`TIER_2_FULL_UE_SHAKEN` — Full UE C++ UBT) |
 |---|---|---|
 | **Web (`Wasm`)** | `ue59_core.wasm` + grown `nano_*.wasm` (`36.6–49.6 KB` raw / `15.5–19.7 KB` Br-11 core; `0` Wasm imports on side-modules; `auto_loader.js` + `UnrealNanoGuard`) | `AutoWebMinimal.json` extending `WebLowSpecAndroid` (`37.68 MiB` raw / `8.31 MiB` Br-11 vs `75.34 MiB` baseline) |
-| **Android (`Android`)** | **Pure-native ARM64** (`libue59_core.so` **`39.4–53.6 KB`** + grown `libnano_*.so` `4.8–6.4 KB`, **zero WebView, zero `libc++_shared.so`**, drop-in `NanoBridge` auto-loads `.so`, Android 15+ 16 KB page-aligned uncompressed `.so` APK + library-only `.aar` with `proguard.txt`, `0` permissions offline) via Angelo Clang 24 + `ld.lld` | `AutoAndroidMinimal.json` extending `AndroidLowSpec2021` (or `MobileHighEnd` / `MetaQuest3`); auto-strips unused `Niagara`, `AndroidMedia`, `AndroidMoviePlayer`, `Sequencer`, `VR`, `Media`, `Audio`, `Networking`, `Recast`, preserves all transitive `.uplugin` deps, keeps `I18N_ICU` ON for `CMP_Regex`/HarfBuzz safety, + enables `bCompileMobileForwardOnlyRenderer` only on forward-only projects |
-| **iOS (`IOS`)** | Real ARM64 Mach-O static library `libue59_core.a` + grown `libnano_*.a` (no bitcode) | `AutoIOSMinimal.json` extending `MobileHighEnd`; auto-strips unused `AvfMedia`, `AppleMoviePlayer`, and modular C++ switches while preserving transitive plugins & ICU |
+| **Android (`Android`)** | **Pure-native ARM64** (`libue59_core.so` **`39.4–53.6 KB`** + grown `libnano_*.so` `4.8–6.4 KB`, **zero WebView, zero `libc++_shared.so`**, Android 15+ 16 KB page-aligned APK or `--library` drop-in UEAL `.aar` [`44–50 KB`] + `.dependencies.gradle` exposing `UnrealEmbedHost` / `UnrealEmbedView`, `0` permissions offline) via Angelo Clang 24 + `ld.lld` | `AutoAndroidMinimal.json` extending `AndroidLowSpec2021` (or `MobileHighEnd` / `MetaQuest3`); supports `-BuildAsLibrary` (blocks `AndroidFileServer`, omits `INTERNET` / `ACCESS_NETWORK_STATE` / `ACCESS_WIFI_STATE` when `bCompileNetworking=false` and `MODIFY_AUDIO_SETTINGS` when `bCompileAudio=false` in Shipping AARs) |
+| **iOS (`IOS`)** | Real ARM64 Mach-O static library `libue59_core.a` + grown `libnano_*.a`, or `--library` drop-in dual-slice UEAL `UnrealEngine.xcframework` (`ios-arm64` + `ios-arm64-simulator`, `~125–142 KB/slice`, zero `libc++`, `PrivacyInfo.xcprivacy`) + `UnrealEngine.podspec` | `AutoIOSMinimal.json` extending `MobileHighEnd`; supports `-BuildAsLibrary` (clears `bNoStaticDestructors` on DLL/framework targets, blocks `AndroidFileServer`, skips `mute.caf` when `bCompileAudio=false`, preserves transitive plugins & ICU) |
 | **macOS (`Mac`)** | Native ARM64 `libue59_core.dylib` (**`52.9–69.9 KB`**, zero `libc++`, OpenGL 3.3 Core) + grown `libnano_*.dylib` via Angelo Clang 24 + `ld64.lld` | `AutoMacMinimal.json` extending `DesktopMinimal`; adds `bNoStaticDestructors` (when Angelo LLVM is active & not disabled), `bIdenticalCodeFolding`, ThinLTO, `MobileColdFiles.txt`, + prunes unused `AvfMedia`/`AppleMoviePlayer`/`GameplayStateTree` & modular switches |
 | **Windows / Linux (`Win64` / `Linux`)** | Native Linux `libue59_core.so` + grown side-modules *(Tier 1 native `Win64` is not implemented — use Tier 2 `AutoWin64Minimal.json`)* | `AutoWin64Minimal.json` / `AutoLinuxMinimal.json` extending `DesktopMinimal`; trims `ISPCTargetsX64` to `["avx2","sse4"]`, adds ICF/cold-files (plus ThinLTO + `bNoStaticDestructors` on Linux Angelo Clang) & prunes unused `WmfMedia` & modular switches |
 
@@ -87,6 +87,16 @@ python3 Engine/Extras/AgentTools/ue59_auto_trim.py \
 # 2d. Pure-Native iOS ARM64 static library (real Mach-O .a):
 python3 Engine/Extras/AgentTools/ue59_auto_trim.py \
   LowSpecBench/LowSpecBench.uproject --target ios --tier1-showcase --out /tmp/auto_ios
+
+# 2e. Drop-in Unreal-as-a-Library (UEAL) Tier 1 packages (100% expo-unreal-embed & native host compatible!):
+#     - Android: emits <Project>-Nano-Android-arm64.aar (~44-50 KB) + .dependencies.gradle
+#     - iOS    : emits dual-slice UnrealEngine.xcframework (~125-142 KB/slice) + UnrealEngine.podspec
+python3 Engine/Extras/AgentTools/ue59_auto_trim.py \
+  LowSpecBench/LowSpecBench.uproject --target android --library --tier1-showcase --runtime pbr \
+  --out /tmp/auto_android_lib
+python3 Engine/Extras/AgentTools/ue59_auto_trim.py \
+  LowSpecBench/LowSpecBench.uproject --target ios --library --tier1-showcase --runtime pbr \
+  --library-framework-name UnrealEngine --out /tmp/auto_ios_lib
 
 # 3. Post-Cook Dependency Soundness Gate (exits 4 if any verified cooked /Script/<Mod> is missing from receipt):
 python3 Engine/Extras/AgentTools/ue59_auto_trim.py \
@@ -185,7 +195,7 @@ Run `python3 Engine/Extras/AgentTools/ue59_auto_trim.py --list-capabilities` (or
 | `SHADOWS` | `core_define` | `-DUE59_FEAT_SHADOWS=1` (soft PCF shadow pass) | **No Tier 2 UBT effect** (controlled by CVars/DeviceProfiles) |
 | `PLANAR_REFL` | `core_define` | `-DUE59_FEAT_PLANAR_REFL=1` (half-res wet-floor planar reflections) | **No Tier 2 UBT effect** (controlled by `r.SupportGlobalClipPlane`) |
 | `BLOOM` | `core_define` | `-DUE59_FEAT_BLOOM=1` (4-mip Dual-Kawase HDR bloom) | **No Tier 2 UBT effect** (controlled by `r.DefaultFeature.Bloom`) |
-| `EMBED_BRIDGE` | `core_define` | `-DUE59_FEAT_EMBED_BRIDGE=1` (host messaging & telemetry bridge) | Enables/disables `UnrealEmbed` plugin when pinned/referenced |
+| `EMBED_BRIDGE` | `core_define` | `-DUE59_FEAT_EMBED_BRIDGE=1` (host messaging & telemetry bridge; auto-included by `--library`) | Core Engine runtime module (`Engine/Source/Runtime/UnrealEmbed`, not a `.uplugin`); auto-pinned in `-BuildAsLibrary` mode and blocks `ForceStrip` when `--build-as-library` is active |
 | `CHAOS_PHYSICS` | `side_module` | Bundles `nano_physics.{wasm,so,dylib,a}` (`2.5 KB` Wasm / `6.2 KB` ARM64) | **No Tier 2 UBT flag** (Chaos core is in Engine; use `ForceIncludePlugins` for `ChaosVehiclesPlugin` / `Fracture`) |
 | `NIAGARA_VFX` | `side_module` | Bundles `nano_particles.*` + sets `-DUE59_FEAT_MOTES=1` | Enables/disables `Niagara` plugin |
 | `NETWORKING` | `side_module` | Bundles `nano_net.*` (+ JS transport) + `android.permission.INTERNET` | Toggles `bCompileNetworking` + `OnlineSubsystem` / `OnlineSubsystemUtils` |

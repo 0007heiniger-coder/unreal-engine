@@ -62,6 +62,7 @@ export interface UE59SceneModule {
   _ue59s_dispose(): void;
   _ue59s_upload_mesh(slot: number, vPtr: number, vCnt: number, iPtr: number, iCnt: number, dyn: number): number;
   _ue59s_upload_mesh_u32?(slot: number, vPtr: number, vCnt: number, iPtr: number, iCnt: number, dyn: number): number;
+  _ue59s_upload_mesh_colors?(slot: number, rgbaPtr: number, vCnt: number, dyn: number): number;
   _ue59s_update_mesh_verts(slot: number, vPtr: number, vCnt: number): void;
   _ue59s_upload_tex(slot: number, w: number, h: number, rgbaPtr: number, flags: number): number;
   _ue59s_upload_tex_js(slot: number, w: number, h: number, flags: number): number;
@@ -71,6 +72,7 @@ export interface UE59SceneModule {
   _ue59s_set_instance_skin?(id: number, paletteSlot: number): void;
   _ue59s_upload_mesh_lod?(slot: number, lod: number, vPtr: number, vCnt: number, iPtr: number, iCnt: number): number;
   _ue59s_upload_mesh_lod_u32?(slot: number, lod: number, vPtr: number, vCnt: number, iPtr: number, iCnt: number): number;
+  _ue59s_upload_mesh_lod_colors?(slot: number, lod: number, rgbaPtr: number, vCnt: number, dyn: number): number;
   _ue59s_upload_skinned_mesh_lod?(slot: number, lod: number, vPtr: number, vCnt: number, iPtr: number, iCnt: number): number;
   _ue59s_set_mesh_lod_distances?(slot: number, d1: number, d2: number, d3: number): void;
   _ue59s_set_lod_bias?(distScale: number, forcedLod: number): void;
@@ -149,6 +151,8 @@ export interface PackedMesh {
   indices: Uint16Array | Uint32Array;
   vertCount: number;
   indexCount: number;
+  /** Optional linear per-vertex RGBA colors (4 floats/vert; supports HDR > 1.0 for bloom). */
+  colors?: Float32Array;
 }
 
 export interface PackedSkinnedMesh {
@@ -156,6 +160,8 @@ export interface PackedSkinnedMesh {
   indices: Uint16Array | Uint32Array;
   vertCount: number;
   indexCount: number;
+  /** Optional linear per-vertex RGBA colors (4 floats/vert; supports HDR > 1.0 for bloom). */
+  colors?: Float32Array;
 }
 
 export interface RGB { r: number; g: number; b: number; }
@@ -406,37 +412,57 @@ export function transformPackedMesh(mesh: PackedMesh, m: Float32Array): PackedMe
     out[o + 6] = mesh.verts[o + 6]!;
     out[o + 7] = mesh.verts[o + 7]!;
   }
-  let indices: Uint16Array;
+  let indices: Uint16Array | Uint32Array;
+  const useU32 = mesh.indices instanceof Uint32Array || mesh.vertCount > 65535;
   if (det < 0) {
-    indices = new Uint16Array(mesh.indices.length);
+    indices = useU32 ? new Uint32Array(mesh.indices.length) : new Uint16Array(mesh.indices.length);
     for (let i = 0; i < mesh.indices.length; i += 3) {
       indices[i] = mesh.indices[i]!;
       indices[i + 1] = mesh.indices[i + 2]!;
       indices[i + 2] = mesh.indices[i + 1]!;
     }
   } else {
-    indices = new Uint16Array(mesh.indices);
+    indices = useU32 ? new Uint32Array(mesh.indices) : new Uint16Array(mesh.indices);
   }
-  return { verts: out, indices, vertCount: mesh.vertCount, indexCount: mesh.indexCount };
+  return {
+    verts: out,
+    indices,
+    vertCount: mesh.vertCount,
+    indexCount: mesh.indexCount,
+    ...(mesh.colors ? { colors: new Float32Array(mesh.colors) } : {}),
+  };
 }
 
 export function mergePackedMeshes(meshes: PackedMesh[]): PackedMesh {
   let totalVerts = 0;
   let totalIndices = 0;
-  for (const m of meshes) { totalVerts += m.vertCount; totalIndices += m.indexCount; }
+  let anyColors = false;
+  for (const m of meshes) {
+    totalVerts += m.vertCount;
+    totalIndices += m.indexCount;
+    if (m.colors) anyColors = true;
+  }
   const verts = new Float32Array(totalVerts * 8);
-  const indices = new Uint16Array(totalIndices);
+  const indices = totalVerts > 65535 ? new Uint32Array(totalIndices) : new Uint16Array(totalIndices);
+  const colors = anyColors ? new Float32Array(totalVerts * 4) : undefined;
   let vOff = 0;
   let iOff = 0;
   for (const m of meshes) {
     verts.set(m.verts, vOff * 8);
+    if (colors) {
+      if (m.colors) {
+        colors.set(m.colors.subarray(0, m.vertCount * 4), vOff * 4);
+      } else {
+        colors.fill(1, vOff * 4, (vOff + m.vertCount) * 4);
+      }
+    }
     for (let i = 0; i < m.indexCount; i += 1) {
       indices[iOff + i] = m.indices[i]! + vOff;
     }
     vOff += m.vertCount;
     iOff += m.indexCount;
   }
-  return { verts, indices, vertCount: totalVerts, indexCount: totalIndices };
+  return { verts, indices, vertCount: totalVerts, indexCount: totalIndices, ...(colors ? { colors } : {}) };
 }
 
 /** Paint a solid UV coordinate onto all vertices of a mesh (for palette-textured vertex coloring). */
@@ -446,7 +472,25 @@ export function setMeshSolidUv(mesh: PackedMesh, u: number, v = 0.5): PackedMesh
     verts[i * 8 + 6] = u;
     verts[i * 8 + 7] = v;
   }
-  return { verts, indices: new Uint16Array(mesh.indices), vertCount: mesh.vertCount, indexCount: mesh.indexCount };
+  const indices = mesh.indices instanceof Uint32Array ? new Uint32Array(mesh.indices) : new Uint16Array(mesh.indices);
+  return {
+    verts,
+    indices,
+    vertCount: mesh.vertCount,
+    indexCount: mesh.indexCount,
+    ...(mesh.colors ? { colors: new Float32Array(mesh.colors) } : {}),
+  };
+}
+
+/** Paint a uniform linear RGBA per-vertex color onto a packed mesh (for vertex-colored batches). */
+export function setMeshVertexColor(mesh: PackedMesh, r: number, g: number, b: number, a = 1): PackedMesh {
+  const colors = new Float32Array(mesh.vertCount * 4);
+  for (let i = 0; i < mesh.vertCount; i += 1) {
+    const o = i * 4;
+    colors[o] = r; colors[o + 1] = g; colors[o + 2] = b; colors[o + 3] = a;
+  }
+  const indices = mesh.indices instanceof Uint32Array ? new Uint32Array(mesh.indices) : new Uint16Array(mesh.indices);
+  return { verts: new Float32Array(mesh.verts), indices, vertCount: mesh.vertCount, indexCount: mesh.indexCount, colors };
 }
 
 /** Build an inverted-hull outline mesh extruded along vertex normals (for cel-shaded ink lines). */
@@ -464,7 +508,9 @@ export function buildInvertedHull(mesh: PackedMesh, thickness: number): PackedMe
     verts[o + 6] = mesh.verts[o + 6]!;
     verts[o + 7] = mesh.verts[o + 7]!;
   }
-  const indices = new Uint16Array(mesh.indices.length);
+  const indices = mesh.indices instanceof Uint32Array
+    ? new Uint32Array(mesh.indices.length)
+    : new Uint16Array(mesh.indices.length);
   for (let i = 0; i < mesh.indices.length; i += 3) {
     indices[i] = mesh.indices[i]!;
     indices[i + 1] = mesh.indices[i + 2]!;
@@ -969,7 +1015,9 @@ export async function loadHtmlImage(url: string): Promise<HTMLImageElement> {
   return img;
 }
 
-function sourceToRgba(source: HTMLCanvasElement | HTMLImageElement): { w: number; h: number; data: Uint8Array } {
+export type UE59TexSource = HTMLCanvasElement | HTMLImageElement | ImageBitmap;
+
+function sourceToRgba(source: UE59TexSource): { w: number; h: number; data: Uint8Array } {
   if (source instanceof HTMLCanvasElement) {
     const ctx = source.getContext('2d');
     if (!ctx) throw new Error('2D canvas context unavailable.');
@@ -977,8 +1025,8 @@ function sourceToRgba(source: HTMLCanvasElement | HTMLImageElement): { w: number
     return { w: img.width, h: img.height, data: new Uint8Array(img.data.buffer) };
   }
   const c = document.createElement('canvas');
-  c.width = source.naturalWidth || source.width;
-  c.height = source.naturalHeight || source.height;
+  c.width = source instanceof HTMLImageElement ? (source.naturalWidth || source.width) : source.width;
+  c.height = source instanceof HTMLImageElement ? (source.naturalHeight || source.height) : source.height;
   const ctx = c.getContext('2d');
   if (!ctx) throw new Error('2D canvas context unavailable.');
   ctx.drawImage(source, 0, 0);
@@ -1045,6 +1093,7 @@ export class UE59SceneHost {
   uploadMesh(slot: number, mesh: PackedMesh, dynamicVerts = false): void {
     if (mesh.indices instanceof Uint32Array) {
       this.uploadMeshU32(slot, mesh.verts, mesh.vertCount, mesh.indices, dynamicVerts);
+      if (mesh.colors) this.uploadMeshColors(slot, mesh.colors, dynamicVerts);
       return;
     }
     const vPtr = this.core._malloc(mesh.verts.byteLength);
@@ -1056,6 +1105,22 @@ export class UE59SceneHost {
     this.core._free(vPtr);
     this.core._free(iPtr);
     if (!ok) throw new Error(`UE59 failed to upload mesh slot ${slot}.`);
+    if (mesh.colors) this.uploadMeshColors(slot, mesh.colors, dynamicVerts);
+  }
+
+  uploadMeshColors(slot: number, rgba: Float32Array | null, dynamic = false): void {
+    if (!this.core._ue59s_upload_mesh_colors) return;
+    if (!rgba || rgba.length === 0) {
+      this.core._ue59s_upload_mesh_colors(slot, 0, 0, 0);
+      return;
+    }
+    const vertCount = Math.floor(rgba.length / 4);
+    const cPtr = this.core._malloc(vertCount * 16);
+    if (!cPtr) throw new Error('UE59 Wasm OOM uploading mesh colors.');
+    this.core.HEAPF32.set(rgba.subarray(0, vertCount * 4), cPtr >> 2);
+    const ok = this.core._ue59s_upload_mesh_colors(slot, cPtr, vertCount, dynamic ? 1 : 0);
+    this.core._free(cPtr);
+    if (!ok) throw new Error(`UE59 failed to upload mesh colors for slot ${slot}.`);
   }
 
   uploadMeshU32(slot: number, verts: Float32Array, vertCount: number, indices: Uint32Array, dynamicVerts = false): void {
@@ -1088,15 +1153,23 @@ export class UE59SceneHost {
     this.core.HEAPF32.set(mesh.verts, vPtr >> 2);
     let ok = 0;
     if (isU32) {
-      this.core.HEAPU32!.set(mesh.indices as Uint32Array, iPtr >> 2);
+      this.core.HEAPU32!.set(mesh.indices, iPtr >> 2);
       ok = this.core._ue59s_upload_mesh_lod_u32!(slot, lodLevel, vPtr, mesh.vertCount, iPtr, mesh.indexCount);
     } else {
-      this.core.HEAPU16.set(mesh.indices as Uint16Array, iPtr >> 1);
+      this.core.HEAPU16.set(mesh.indices, iPtr >> 1);
       ok = this.core._ue59s_upload_mesh_lod!(slot, lodLevel, vPtr, mesh.vertCount, iPtr, mesh.indexCount);
     }
     this.core._free(vPtr);
     this.core._free(iPtr);
     if (!ok) throw new Error(`UE59 failed to upload mesh slot ${slot} LOD ${lodLevel}.`);
+    if (mesh.colors && this.core._ue59s_upload_mesh_lod_colors) {
+      const cPtr = this.core._malloc(mesh.vertCount * 16);
+      if (cPtr) {
+        this.core.HEAPF32.set(mesh.colors.subarray(0, mesh.vertCount * 4), cPtr >> 2);
+        this.core._ue59s_upload_mesh_lod_colors(slot, lodLevel, cPtr, mesh.vertCount, 0);
+        this.core._free(cPtr);
+      }
+    }
   }
 
   setMeshLodDistances(slot: number, d1: number, d2: number, d3: number): void {
@@ -1139,15 +1212,16 @@ export class UE59SceneHost {
     this.core.HEAPU8.set(mesh.verts, vPtr);
     let ok = 0;
     if (isU32) {
-      this.core.HEAPU32!.set(mesh.indices as Uint32Array, iPtr >> 2);
+      this.core.HEAPU32!.set(mesh.indices, iPtr >> 2);
       ok = this.core._ue59s_upload_skinned_mesh_u32!(slot, vPtr, mesh.vertCount, iPtr, mesh.indexCount);
     } else {
-      this.core.HEAPU16.set(mesh.indices as Uint16Array, iPtr >> 1);
+      this.core.HEAPU16.set(mesh.indices, iPtr >> 1);
       ok = this.core._ue59s_upload_skinned_mesh!(slot, vPtr, mesh.vertCount, iPtr, mesh.indexCount);
     }
     this.core._free(vPtr);
     this.core._free(iPtr);
     if (!ok) throw new Error(`UE59 failed to upload skinned mesh slot ${slot}.`);
+    if (mesh.colors) this.uploadMeshColors(slot, mesh.colors, false);
     return slot;
   }
 
@@ -1163,15 +1237,15 @@ export class UE59SceneHost {
     this.core._ue59s_set_instance_skin?.(id, paletteSlot);
   }
 
-  allocTex(source: HTMLCanvasElement | HTMLImageElement, flags = TEX_SRGB | TEX_MIPMAP): number {
+  allocTex(source: UE59TexSource, flags = TEX_SRGB | TEX_MIPMAP): number {
     const slot = this.nextTexSlot++;
     this.uploadTex(slot, source, flags);
     return slot;
   }
 
-  uploadTex(slot: number, source: HTMLCanvasElement | HTMLImageElement, flags = TEX_SRGB | TEX_MIPMAP): void {
-    const w = source instanceof HTMLCanvasElement ? source.width : (source.naturalWidth || source.width);
-    const h = source instanceof HTMLCanvasElement ? source.height : (source.naturalHeight || source.height);
+  uploadTex(slot: number, source: UE59TexSource, flags = TEX_SRGB | TEX_MIPMAP): void {
+    const w = source instanceof HTMLImageElement ? (source.naturalWidth || source.width) : source.width;
+    const h = source instanceof HTMLImageElement ? (source.naturalHeight || source.height) : source.height;
     if (w < 1 || h < 1) return;
     (globalThis as Record<string, unknown>)['__ue59TexSource'] = source;
     const ok = this.core._ue59s_upload_tex_js(slot, w, h, flags);

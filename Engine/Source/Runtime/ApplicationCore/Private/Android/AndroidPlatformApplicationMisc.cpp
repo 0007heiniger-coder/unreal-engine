@@ -281,6 +281,10 @@ EScreenPhysicalAccuracy FAndroidApplicationMisc::GetNativePhysicalScreenDensity(
 	FString DPIStrings = AndroidThunkCpp_GetMetaDataString(TEXT("unreal.displaymetrics.dpi"));
 	TArray<FString> DPIValues;
 	DPIStrings.ParseIntoArray(DPIValues, TEXT(","));
+	if (DPIValues.Num() < 2)
+	{
+		return EScreenPhysicalAccuracy::Unknown;
+	}
 
 	float xdpi, ydpi;
 	LexFromString(xdpi, *DPIValues[0]);
@@ -307,12 +311,17 @@ void FAndroidApplicationMisc::GetNativePhysicalScreenResolution(FIntVector2& Out
 	TArray<FString> DisplayValues;
 	DisplayString.ParseIntoArray(DisplayValues, TEXT(";"));
 
-	FString WidthString = DisplayValues[DisplayValues.IndexOfByKey(TEXT("realWidth")) + 1];
-	FString HeightString = DisplayValues[DisplayValues.IndexOfByKey(TEXT("realHeight")) + 1];
-
-	int Width = FCString::Atoi(*WidthString);
-	int Height = FCString::Atoi(*HeightString);
-
-	OutScreenResolution = FIntVector2(Width, Height);
+	const int32 WidthKeyIndex = DisplayValues.IndexOfByKey(TEXT("realWidth"));
+	const int32 HeightKeyIndex = DisplayValues.IndexOfByKey(TEXT("realHeight"));
+	if (WidthKeyIndex != INDEX_NONE && WidthKeyIndex + 1 < DisplayValues.Num() &&
+		HeightKeyIndex != INDEX_NONE && HeightKeyIndex + 1 < DisplayValues.Num())
+	{
+		const int32 Width = FCString::Atoi(*DisplayValues[WidthKeyIndex + 1]);
+		const int32 Height = FCString::Atoi(*DisplayValues[HeightKeyIndex + 1]);
+		if (Width > 0 && Height > 0)
+		{
+			OutScreenResolution = FIntVector2(Width, Height);
+		}
+	}
 #endif
 }

@@ -60,6 +60,12 @@ namespace UnrealBuildTool
 		bool GetDontBundleLibrariesInAPK(UnrealTargetConfiguration Configuration, bool bIsArchive, bool bIsFromUAT);
 		
 		/// <summary>
+		/// Propagates AutoTrim compile switches from the target receipt so AndroidManifest.xml omits unneeded
+		/// network/audio permissions in stripped Shipping library builds.
+		/// </summary>
+		void SetAutoTrimCompileFlags(bool bInCompileNetworking, bool bInCompileAudio);
+
+		/// <summary>
 		/// 
 		/// </summary>
 		/// <param name="Architectures"></param>

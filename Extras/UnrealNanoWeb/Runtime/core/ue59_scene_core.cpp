@@ -326,6 +326,7 @@ layout(location = 4) in vec4 a_m1;
 layout(location = 5) in vec4 a_m2;
 layout(location = 6) in vec4 a_m3;
 layout(location = 7) in vec4 a_instColor;
+layout(location = 10) in vec4 a_vcolor;
 uniform mat4 u_viewProj;
 #if UE59_FEAT_SHADOWS
 uniform mat4 u_lightVP;
@@ -349,7 +350,7 @@ void main() {
 	vec3 wn = N3 * a_norm;
 	v_worldNorm = (dot(wn, wn) > 1e-12) ? normalize(wn) : vec3(0.0, 1.0, 0.0);
 	v_uv = a_uv;
-	v_instColor = a_instColor;
+	v_instColor = a_instColor * a_vcolor;
 #if UE59_FEAT_SHADOWS
 	v_lightPos = u_lightVP * vec4(wp.xyz + v_worldNorm * 0.025, 1.0);
 #endif
@@ -369,6 +370,7 @@ layout(location = 6) in vec4 a_m3;
 layout(location = 7) in vec4 a_instColor;
 layout(location = 8) in uvec4 a_joints;
 layout(location = 9) in vec4 a_weights;
+layout(location = 10) in vec4 a_vcolor;
 uniform mat4 u_viewProj;
 uniform vec4 u_bones[240];
 #if UE59_FEAT_SHADOWS
@@ -405,7 +407,7 @@ void main() {
 	vec3 wn = N3 * sn;
 	v_worldNorm = (dot(wn, wn) > 1e-12) ? normalize(wn) : vec3(0.0, 1.0, 0.0);
 	v_uv = a_uv;
-	v_instColor = a_instColor;
+	v_instColor = a_instColor * a_vcolor;
 #if UE59_FEAT_SHADOWS
 	v_lightPos = u_lightVP * vec4(wp.xyz + v_worldNorm * 0.025, 1.0);
 #endif
@@ -598,7 +600,7 @@ void main() {
 		if (noTonemap && u_texSrgb == 0) outC = srgbToLinear(clamp(outC, 0.0, 1.0));
 		fragColor = vec4(max(outC, vec3(0.0)), outAlpha);
 #else
-		fragColor = vec4(noTonemap ? clamp(outC, 0.0, 1.0) : linearToSrgb(outC), outAlpha);
+		fragColor = vec4((noTonemap && u_texSrgb == 0) ? clamp(outC, 0.0, 1.0) : linearToSrgb(outC), outAlpha);
 #endif
 		return;
 	}
@@ -906,10 +908,12 @@ void main() {
 		GLuint vao;
 		GLuint vbo;
 		GLuint ibo;
+		GLuint colorVbo;
 		int vertCount;
 		int indexCount;
 		GLenum indexType;
 		int dynamicVerts;
+		int colorDynamic;
 		bool valid;
 	};
 
@@ -1501,7 +1505,7 @@ void main() {
 		if (!GReflColorTex) glGenTextures(1, &GReflColorTex);
 		if (!GReflDepthRB) glGenRenderbuffers(1, &GReflDepthRB);
 
-		GLenum intFmt = GL_RGBA8;
+		GLint intFmt = GL_RGBA8;
 		GLenum pixType = GL_UNSIGNED_BYTE;
 #if UE59_FEAT_BLOOM
 		if (GHdr16F) { intFmt = GL_RGBA16F; pixType = GL_HALF_FLOAT; }
@@ -1536,7 +1540,7 @@ void main() {
 		if (!GSceneColorTex) glGenTextures(1, &GSceneColorTex);
 		if (!GSceneDepthRB) glGenRenderbuffers(1, &GSceneDepthRB);
 
-		GLenum intFmt = GL_RGBA16F;
+		GLint intFmt = GL_RGBA16F;
 		GLenum pixType = GL_HALF_FLOAT;
 		glBindTexture(GL_TEXTURE_2D, GSceneColorTex);
 		glTexImage2D(GL_TEXTURE_2D, 0, intFmt, w, h, 0, GL_RGBA, pixType, nullptr);
@@ -1876,16 +1880,20 @@ void main() {
 		{
 			glEnable(GL_CULL_FACE);
 			glCullFace(GL_FRONT);
+			glEnable(GL_POLYGON_OFFSET_FILL);
+			glPolygonOffset(4.0f, 12.0f);
 		}
 		else if (mat.flags & (UE59_MAT_DOUBLE_SIDED | UE59_MAT_ALPHA_CUTOUT | UE59_MAT_TRANSLUCENT | UE59_MAT_ADDITIVE))
 		{
 			glDisable(GL_CULL_FACE);
 			glCullFace(GL_BACK);
+			glDisable(GL_POLYGON_OFFSET_FILL);
 		}
 		else
 		{
 			glEnable(GL_CULL_FACE);
 			glCullFace(GL_BACK);
+			glDisable(GL_POLYGON_OFFSET_FILL);
 		}
 
 		if (translucentPass)
@@ -1958,6 +1966,14 @@ void main() {
 		glVertexAttribPointer(7, 4, GL_FLOAT, GL_FALSE, 16, (void*)0);
 		glVertexAttribDivisor(7, 1);
 
+		if (lod.colorVbo)
+		{
+			glDeleteBuffers(1, &lod.colorVbo);
+			lod.colorVbo = 0;
+			lod.colorDynamic = 0;
+		}
+		glDisableVertexAttribArray(10);
+
 		const size_t idxElemSize = (indexType == GL_UNSIGNED_INT) ? sizeof(uint32_t) : sizeof(uint16_t);
 		glBindBuffer(GL_ELEMENT_ARRAY_BUFFER, lod.ibo);
 		glBufferData(GL_ELEMENT_ARRAY_BUFFER, (GLsizeiptr)((size_t)indexCount * idxElemSize), indices, GL_STATIC_DRAW);
@@ -1973,6 +1989,51 @@ void main() {
 			m.skinned = skinned;
 			m.valid = true;
 		}
+		return 1;
+	}
+
+	static int UploadMeshColorsInternal(int slot, int lodLevel, const float* rgba, int vertCount, int dynamic)
+	{
+#if UE59_FEAT_LOD
+		if (lodLevel < 0 || lodLevel >= MAX_LOD_LEVELS) return 0;
+#else
+		if (lodLevel != 0) return 0;
+#endif
+		if (!GInited || slot < 0 || slot >= GMeshCap || !GMeshes[slot].valid) return 0;
+		MeshLod& lod = GMeshes[slot].lods[lodLevel];
+		if (!lod.valid || !lod.vao) return 0;
+
+		if (!rgba || vertCount <= 0)
+		{
+			if (lod.colorVbo)
+			{
+				glDeleteBuffers(1, &lod.colorVbo);
+				lod.colorVbo = 0;
+				lod.colorDynamic = 0;
+			}
+			glBindVertexArray(lod.vao);
+			glDisableVertexAttribArray(10);
+			glBindVertexArray(0);
+			return 1;
+		}
+		if (vertCount != lod.vertCount) return 0;
+
+		const GLsizeiptr bytes = (GLsizeiptr)((size_t)vertCount * 4u * sizeof(float));
+		if (lod.colorVbo && lod.colorDynamic && dynamic)
+		{
+			glBindBuffer(GL_ARRAY_BUFFER, lod.colorVbo);
+			glBufferSubData(GL_ARRAY_BUFFER, 0, bytes, rgba);
+			return 1;
+		}
+		if (!lod.colorVbo) glGenBuffers(1, &lod.colorVbo);
+		glBindVertexArray(lod.vao);
+		glBindBuffer(GL_ARRAY_BUFFER, lod.colorVbo);
+		glBufferData(GL_ARRAY_BUFFER, bytes, rgba, dynamic ? GL_DYNAMIC_DRAW : GL_STATIC_DRAW);
+		glEnableVertexAttribArray(10);
+		glVertexAttribPointer(10, 4, GL_FLOAT, GL_FALSE, 0, (void*)0);
+		glVertexAttribDivisor(10, 0);
+		glBindVertexArray(0);
+		lod.colorDynamic = dynamic ? 1 : 0;
 		return 1;
 	}
 }
@@ -2353,6 +2414,7 @@ UE59S_API int ue59s_init(const char* canvasSelector, int width, int height, int 
 	glEnable(GL_CULL_FACE);
 	glCullFace(GL_BACK);
 	glFrontFace(GL_CCW);
+	glVertexAttrib4f(10, 1.0f, 1.0f, 1.0f, 1.0f);
 
 	GInited = true;
 	return 1;
@@ -2391,6 +2453,7 @@ UE59S_API void ue59s_dispose(void)
 				if (GMeshes[i].lods[l].vao) glDeleteVertexArrays(1, &GMeshes[i].lods[l].vao);
 				if (GMeshes[i].lods[l].vbo) glDeleteBuffers(1, &GMeshes[i].lods[l].vbo);
 				if (GMeshes[i].lods[l].ibo) glDeleteBuffers(1, &GMeshes[i].lods[l].ibo);
+				if (GMeshes[i].lods[l].colorVbo) glDeleteBuffers(1, &GMeshes[i].lods[l].colorVbo);
 			}
 		}
 	}
@@ -2468,6 +2531,11 @@ UE59S_API int ue59s_upload_mesh_u32(int slot, const UE59SceneVert* verts, int ve
 		indices, indexCount, GL_UNSIGNED_INT, dynamicVerts);
 }
 
+UE59S_API int ue59s_upload_mesh_colors(int slot, const float* rgba, int vertCount, int dynamic)
+{
+	return UploadMeshColorsInternal(slot, 0, rgba, vertCount, dynamic);
+}
+
 #if UE59_FEAT_SKINNING
 UE59S_API int ue59s_upload_skinned_mesh(int slot, const UE59SkinnedVert* verts, int vertCount,
                                         const uint16_t* indices, int indexCount)
@@ -2521,6 +2589,11 @@ UE59S_API int ue59s_upload_mesh_lod_u32(int slot, int lodLevel, const UE59SceneV
 {
 	return UploadMeshLodInternal(slot, lodLevel, verts, vertCount, (int)sizeof(UE59SceneVert), false,
 		indices, indexCount, GL_UNSIGNED_INT, 0);
+}
+
+UE59S_API int ue59s_upload_mesh_lod_colors(int slot, int lodLevel, const float* rgba, int vertCount, int dynamic)
+{
+	return UploadMeshColorsInternal(slot, lodLevel, rgba, vertCount, dynamic);
 }
 
 #if UE59_FEAT_SKINNING
@@ -2982,6 +3055,7 @@ UE59S_API void ue59s_render(float dtSeconds)
 	GStatDraws = 0;
 	GStatTris = 0;
 	GStatInstances = 0;
+	glVertexAttrib4f(10, 1.0f, 1.0f, 1.0f, 1.0f);
 
 	// ---- Pass 1: Directional Sun Hardware PCF Shadow Map ----
 #if UE59_FEAT_SHADOWS
@@ -3231,6 +3305,7 @@ UE59S_API void ue59s_render(float dtSeconds)
 		}
 		glFrontFace(GL_CCW);
 		glCullFace(GL_BACK);
+		glDisable(GL_POLYGON_OFFSET_FILL);
 	};
 
 	Vec3 camFwd = V3Norm(V3Sub(GCamTgt, GCamEye));

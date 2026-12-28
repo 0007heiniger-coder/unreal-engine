@@ -286,6 +286,7 @@ def index_all_plugins(proj_dir: Path) -> dict:
 
     plugins: Dict[str, dict] = {}
     module_to_plugin: Dict[str, str] = {}
+    module_types: Dict[str, str] = {}
 
     roots = [
         (ENGINE_ROOT / "Engine" / "Plugins", False),
@@ -304,9 +305,19 @@ def index_all_plugins(proj_dir: Path) -> dict:
             mods = []
             for m in raw.get("Modules", []) or []:
                 if isinstance(m, dict) and isinstance(m.get("Name"), str):
-                    mods.append({"Name": m["Name"], "Type": str(m.get("Type", "Runtime"))})
+                    mtype = str(m.get("Type", "Runtime"))
+                    allow_plats = [str(p) for p in (m.get("PlatformAllowList") or m.get("WhitelistPlatforms") or []) if isinstance(p, str)]
+                    deny_plats = [str(p) for p in (m.get("PlatformDenyList") or m.get("BlacklistPlatforms") or []) if isinstance(p, str)]
+                    mods.append({
+                        "Name": m["Name"],
+                        "Type": mtype,
+                        "PlatformAllowList": allow_plats,
+                        "PlatformDenyList": deny_plats,
+                    })
                     module_to_plugin[m["Name"]] = pname
+                    module_types[m["Name"]] = mtype
             has_runtime = (not mods) or any(m["Type"] not in _non_rt for m in mods)
+            supported_plats = [str(p) for p in (raw.get("SupportedTargetPlatforms") or raw.get("WhitelistPlatforms") or []) if isinstance(p, str)]
             deps = []
             for p in (raw.get("Plugins", []) or []):
                 if not (isinstance(p, dict) and p.get("Enabled", False) and isinstance(p.get("Name"), str)):
@@ -323,21 +334,51 @@ def index_all_plugins(proj_dir: Path) -> dict:
                 "isProject": is_proj,
                 "modules": mods,
                 "hasRuntime": has_runtime,
+                "supportedPlatforms": supported_plats,
                 "deps": deps,
                 "enabledByDefault": bool(raw.get("EnabledByDefault", False)),
             }
 
-    res = {"plugins": plugins, "module_to_plugin": module_to_plugin}
+    res = {"plugins": plugins, "module_to_plugin": module_to_plugin, "module_types": module_types}
     _PLUGIN_INDEX_CACHE[cache_key] = res
     return res
 
 
-def expand_transitive_plugins(seed_plugins: Set[str], disabled_plugins: Set[str], pindex: dict) -> Set[str]:
-    """Computes transitive runtime .uplugin dependency closure starting from seed_plugins (respecting disabled_plugins)."""
+def plugin_supports_platform(info: Optional[dict], platform: str) -> bool:
+    """Returns True when a plugin descriptor has runtime support on the target UBT platform."""
+    if not info:
+        return True
+    plat_l = platform.strip().lower()
+    supported = info.get("supportedPlatforms") or []
+    if supported and not any(p.strip().lower() == plat_l for p in supported):
+        return False
+    _non_rt = {"Editor", "EditorNoCommandlet", "UncookedOnly", "Program", "Developer", "DeveloperTool"}
+    rt_mods = [m for m in (info.get("modules") or []) if m.get("Type") not in _non_rt]
+    if not rt_mods:
+        return bool(info.get("hasRuntime", True))
+    for m in rt_mods:
+        allow = m.get("PlatformAllowList") or []
+        deny = m.get("PlatformDenyList") or []
+        if deny and any(p.strip().lower() == plat_l for p in deny):
+            continue
+        if allow and not any(p.strip().lower() == plat_l for p in allow):
+            continue
+        return True
+    return False
+
+
+def expand_transitive_plugins(
+    seed_plugins: Set[str],
+    disabled_plugins: Set[str],
+    pindex: dict,
+    platform: Optional[str] = None,
+) -> Set[str]:
+    """Computes transitive runtime .uplugin dependency closure starting from seed_plugins (respecting disabled_plugins and platform support)."""
     plugins = pindex["plugins"]
     out = set(
         p for p in seed_plugins
-        if p not in disabled_plugins and (p not in plugins or plugins[p].get("hasRuntime", True))
+        if p not in disabled_plugins
+        and (p not in plugins or (plugins[p].get("hasRuntime", True) and (platform is None or plugin_supports_platform(plugins[p], platform))))
     )
     queue = list(out)
     while queue:
@@ -347,7 +388,7 @@ def expand_transitive_plugins(seed_plugins: Set[str], disabled_plugins: Set[str]
             continue
         for dep in info["deps"]:
             dep_info = plugins.get(dep)
-            if dep_info and not dep_info.get("hasRuntime", True):
+            if dep_info and (not dep_info.get("hasRuntime", True) or (platform is not None and not plugin_supports_platform(dep_info, platform))):
                 continue
             if dep not in disabled_plugins and dep not in out:
                 out.add(dep)
@@ -428,12 +469,11 @@ FEATURE_RULES = {
     "EMBED_BRIDGE": {
         "kind": "core_define",
         "define": "UE59_FEAT_EMBED_BRIDGE",
-        "tier1_effect": "Compiles host messaging & telemetry bridge into core (-DUE59_FEAT_EMBED_BRIDGE=1)",
-        "tier2_effect": "Enables/disables UnrealEmbed plugin when pinned/referenced",
-        "desc": "In-app native/WebView messaging bridge (UnrealEmbed / ReactNativeWebView)",
+        "tier1_effect": "Compiles host messaging & telemetry bridge into core (-DUE59_FEAT_EMBED_BRIDGE=1) and enables drop-in UEAL .aar/.xcframework packaging",
+        "tier2_effect": "Core runtime module (Engine/Source/Runtime/UnrealEmbed — always linked in Launch; auto-enabled & tracked for -BuildAsLibrary)",
+        "desc": "In-app native/WebView/Unreal-as-a-Library messaging bridge (UnrealEmbed / UnrealEmbedHost / Expo)",
         "modules": ["UnrealEmbed"],
-        "plugins": ["UnrealEmbed"],
-        "cpp_patterns": [r'\bUUnrealEmbedSubsystem\b', r'\bUnrealEmbed\b'],
+        "cpp_patterns": [r'\bUUnrealEmbedSubsystem\b', r'\bFUnrealEmbedBridge\b', r'\bUnrealEmbed\b'],
     },
 
     # --- Opt-In Standalone Zero-Import Side-Modules (0 B unless proven/forced) ---
@@ -824,6 +864,7 @@ def analyze_uproject(
     cli_tier1_showcase: bool = False,
     cli_force_include_plugins: Optional[List[str]] = None,
     cli_force_strip_plugins: Optional[List[str]] = None,
+    cli_build_as_library: bool = False,
 ) -> dict:
     platform = normalize_ubt_platform(platform)
     uproject_path = uproject_path.resolve()
@@ -878,7 +919,7 @@ def analyze_uproject(
                 if m["Type"] in _NON_RUNTIME_MOD_TYPES:
                     editor_only_modules.add(m["Name"])
 
-    enabled_plugins = expand_transitive_plugins(project_plugin_seeds, explicit_disabled_plugins, pindex)
+    enabled_plugins = expand_transitive_plugins(project_plugin_seeds, explicit_disabled_plugins, pindex, platform=platform)
 
     uproj_deps = {
         d for mod in uproj.get("Modules", [])
@@ -977,15 +1018,38 @@ def analyze_uproject(
     staged_cultures: List[str] = []
     mobile_shading_path: Optional[int] = None
     supports_vulkan_sm5 = False
+    ini_build_as_library = False
+    ini_build_as_library_src: Optional[str] = None
     has_state_tree = "GameplayStateTree" in enabled_plugins or "StateTree" in enabled_plugins
+    module_types = pindex.get("module_types", {})
     for ini in ini_files:
         rel = str(ini.relative_to(proj_dir))
+        cur_section = ""
         for lineno, ln in enumerate(read_text_safe(ini).splitlines(), 1):
             s = ln.strip()
             if not s or s.startswith(";") or s.startswith("#"):
                 continue
+            if s.startswith("[") and s.endswith("]"):
+                cur_section = s[1:-1].strip().lower()
+                # Also allow section headers referencing runtime plugin modules (skip editor-only plugin modules!)
+                for sm in re.finditer(r'/Script/([A-Za-z0-9_]+)\b', s):
+                    ini_mod = sm.group(1)
+                    if f"/Script/{ini_mod}" in _EDITOR_ONLY_SCRIPTS:
+                        continue
+                    if module_types.get(ini_mod) in _NON_RUNTIME_MOD_TYPES:
+                        continue
+                    discovered_script_modules.add(ini_mod)
+                continue
             if s.startswith("-") or s.startswith("!"):
                 continue
+            mb = re.match(r'^bBuildAsLibrary\s*=\s*(True|False|1|0)\b', s, re.IGNORECASE)
+            if mb:
+                is_on = mb.group(1).lower() in ("true", "1")
+                if (platform == "Android" and cur_section == "/script/androidruntimesettings.androidruntimesettings") or (
+                    platform == "IOS" and cur_section == "/script/iosruntimesettings.iosruntimesettings"
+                ):
+                    ini_build_as_library = is_on
+                    ini_build_as_library_src = f"{rel}:{lineno}" if is_on else None
             mp = re.match(r'^InternationalizationPreset\s*=\s*([A-Za-z0-9_]+)', s, re.IGNORECASE)
             if mp:
                 i18n_presets.append(mp.group(1))
@@ -1000,12 +1064,28 @@ def analyze_uproject(
                 supports_vulkan_sm5 = mv.group(1).lower() in ("true", "1")
             for sm in re.finditer(r'/Script/([A-Za-z0-9_]+)\b', s):
                 ini_mod = sm.group(1)
-                if f"/Script/{ini_mod}" not in _EDITOR_ONLY_SCRIPTS:
-                    discovered_script_modules.add(ini_mod)
+                if f"/Script/{ini_mod}" in _EDITOR_ONLY_SCRIPTS:
+                    continue
+                if module_types.get(ini_mod) in _NON_RUNTIME_MOD_TYPES:
+                    continue
+                discovered_script_modules.add(ini_mod)
             for feat, rule in FEATURE_RULES.items():
                 for pat in rule.get("ini_patterns", []):
                     if re.search(pat, s, re.IGNORECASE):
                         add_ev(feat, f"{rel}:{lineno}", s[:90])
+
+    build_as_library = bool(cli_build_as_library or ini_build_as_library)
+    if build_as_library:
+        if "EMBED_BRIDGE" in cfg["ForceStrip"] and cli_build_as_library:
+            fail_config(
+                "Cannot combine --library / --build-as-library with ForceStrip=['EMBED_BRIDGE']: "
+                "Unreal-as-a-Library requires the EMBED_BRIDGE host bridge. Remove EMBED_BRIDGE from ForceStrip."
+            )
+        add_ev(
+            "EMBED_BRIDGE",
+            "CLI:--build-as-library" if cli_build_as_library else (ini_build_as_library_src or "Config/*.ini"),
+            "Unreal-as-a-Library (bBuildAsLibrary=true)",
+        )
 
     # Layer 4: Runtime Source C++ / ObjC++ Symbol, Gameplay & Dynamic-Load Usage
     _SRC_EXTS = {".h", ".hpp", ".cpp", ".cc", ".cxx", ".inl", ".inc", ".c", ".m", ".mm"}
@@ -1092,11 +1172,13 @@ def analyze_uproject(
     effective_disabled_plugins = explicit_disabled_plugins | force_stripped_plugins
 
     inferred_plugins: Set[str] = set(enabled_plugins) | set(cfg.get("ForceIncludePlugins", []))
+    plugins_map = pindex["plugins"]
     for mod in (discovered_script_modules | discovered_build_modules):
         owner = mod_to_plugin.get(mod)
         if owner and owner not in effective_disabled_plugins:
-            inferred_plugins.add(owner)
-    required_plugins = sorted(expand_transitive_plugins(inferred_plugins, effective_disabled_plugins, pindex))
+            if plugin_supports_platform(plugins_map.get(owner), platform):
+                inferred_plugins.add(owner)
+    required_plugins = sorted(expand_transitive_plugins(inferred_plugins, effective_disabled_plugins, pindex, platform=platform))
 
     # Conservative I18N_ICU rule:
     # On NON-WASM platforms, LegacyRegex.cpp compiles dead no-op regex stubs when bCompileICU=false,
@@ -1197,6 +1279,7 @@ def analyze_uproject(
         "project": proj_name,
         "uproject": str(uproject_path),
         "platform": platform,
+        "buildAsLibrary": build_as_library,
         "config": cfg,
         "mode": mode,
         "recommendedTier": recommended_tier,
@@ -1254,7 +1337,12 @@ def compute_project_fingerprint(proj_dir: Path) -> str:
     return h.hexdigest()
 
 
-def get_blocked_auto_plugins(enabled_caps: dict, platform: str, profile_dict: Optional[dict] = None) -> Set[str]:
+def get_blocked_auto_plugins(
+    enabled_caps: dict,
+    platform: str,
+    profile_dict: Optional[dict] = None,
+    build_as_library: bool = False,
+) -> Set[str]:
     """Shared blocklist for generator & post-cook verifier (never auto-add incompatible/disabled-subsystem plugins)."""
     blocked: Set[str] = set()
     if not enabled_caps.get("NETWORKING", True):
@@ -1263,6 +1351,9 @@ def get_blocked_auto_plugins(enabled_caps: dict, platform: str, profile_dict: Op
         blocked.add("GameplayInsights")
     if platform in ("Android", "IOS", "Wasm"):
         blocked.add("PythonScriptPlugin")
+    if build_as_library:
+        # AndroidFileServer_UPL.xml disables AndroidFileServer when bBuildAsLibrary is enabled.
+        blocked.add("AndroidFileServer")
     return blocked
 
 
@@ -1294,8 +1385,9 @@ def generate_ubt_auto_trim_profile(analysis: dict, platform: Optional[str] = Non
     if analysis["mode"] == "off":
         return profile
 
+    build_as_library = bool(analysis.get("buildAsLibrary", False))
     force_stripped_plugins: Set[str] = set(analysis.get("forceStrippedPlugins", []))
-    blocked_auto_plugins = get_blocked_auto_plugins(en, plat, profile)
+    blocked_auto_plugins = get_blocked_auto_plugins(en, plat, profile, build_as_library=build_as_library)
     skipped_plugins: List[str] = []
 
     def mutate_plugin_list(plist: List[str]):
@@ -1312,7 +1404,8 @@ def generate_ubt_auto_trim_profile(analysis: dict, platform: Optional[str] = Non
         ensure_plugin("ACLPlugin", en["SKINNING"])
         ensure_plugin("Niagara", en["NIAGARA_VFX"])
         ensure_plugin("ChaosCloth", en["SECONDARY_MOTION"])
-        ensure_plugin("UnrealEmbed", en["EMBED_BRIDGE"], add_if_missing=("EMBED_BRIDGE" in cfg.get("ForceInclude", [])))
+        # Note: UnrealEmbed is a core Engine Runtime module (Engine/Source/Runtime/UnrealEmbed),
+        # NOT a .uplugin — never add it to EnablePlugins or UBT will fail with "Unable to find plugin 'UnrealEmbed'".
         ensure_plugin("OnlineSubsystem", en["NETWORKING"])
         ensure_plugin("OnlineSubsystemUtils", en["NETWORKING"])
         ensure_plugin("AndroidMedia", en["MEDIA"], add_if_missing=(plat == "Android"))
@@ -1338,6 +1431,9 @@ def generate_ubt_auto_trim_profile(analysis: dict, platform: Optional[str] = Non
         for fp in force_stripped_plugins:
             if fp in plist:
                 plist.remove(fp)
+        for bp in blocked_auto_plugins:
+            if bp not in cfg.get("ForceIncludePlugins", []) and bp in plist:
+                plist.remove(bp)
 
     # Merge root EnablePlugins & per-platform EnablePlugins cleanly without clobbering platform selectors!
     root_plugins = list(profile.get("EnablePlugins", ["EnhancedInput"]))
@@ -1368,9 +1464,10 @@ def generate_ubt_auto_trim_profile(analysis: dict, platform: Optional[str] = Non
         plat_block["EnablePlugins"] = p_plugins
 
     active_list = [k for k, v in en.items() if v]
+    lib_tag = ", library=true" if build_as_library else ""
     profile["Description"] = (
         f"AUTO-GENERATED by ue59_auto_trim.py for {analysis['project']} "
-        f"(platform={plat}, mode={analysis['mode']}, tier={analysis['recommendedTier']}, base={base_name}). "
+        f"(platform={plat}, mode={analysis['mode']}, tier={analysis['recommendedTier']}, base={base_name}{lib_tag}). "
         f"Active capabilities: {', '.join(active_list) if active_list else 'MinimalStatic'}"
     )
     profile["bCompileNetworking"] = bool(en["NETWORKING"])
@@ -1417,6 +1514,11 @@ def generate_ubt_auto_trim_profile(analysis: dict, platform: Optional[str] = Non
                 ship.setdefault("bPreferThinLTO", True)
         if plat in ("Win64", "Linux"):
             profile.setdefault("ISPCTargetsX64", ["avx2", "sse4"])
+
+    # Monolithic DLL / dynamic framework library builds (e.g. iOS bBuildAsLibrary -> bShouldCompileAsDLL=true)
+    # cannot disable C++ static destructors (UBT ValidateBuildOnlyOptions rejects bNoStaticDestructors on DLL targets).
+    if build_as_library and plat in ("IOS", "Mac", "Linux", "Win64"):
+        profile["bNoStaticDestructors"] = False
 
     # If AUDIO is active, remove lean-audio decoder stripping defines so full audio works cleanly!
     if en["AUDIO"]:
@@ -1483,6 +1585,7 @@ def verify_cooked_dependencies(
     receipt_path: Path,
     platform: Optional[str] = None,
     json_output: bool = False,
+    cli_build_as_library: bool = False,
 ) -> int:
     """
     Post-cook soundness gate:
@@ -1546,7 +1649,8 @@ def verify_cooked_dependencies(
                         enabled_plugins.add(ups[0].stem)
                         break
 
-    # Parse UEBuildTarget.cs AdditionalProperties (AutoTrim.LinkedModules + AutoTrim.bCompile*)
+    # Parse UEBuildTarget.cs AdditionalProperties (AutoTrim.LinkedModules + AutoTrim.bCompile* + AutoTrim.bBuildAsLibrary)
+    receipt_build_as_library = bool(cli_build_as_library)
     for prop in receipt.get("AdditionalProperties", []) or []:
         if not isinstance(prop, dict):
             continue
@@ -1557,6 +1661,8 @@ def verify_cooked_dependencies(
                 ms = m.strip()
                 if ms:
                     linked_modules.add(ms)
+        elif pname == "AutoTrim.bBuildAsLibrary" and isinstance(pval, str):
+            receipt_build_as_library = pval.strip().lower() in ("true", "1")
         elif isinstance(pname, str) and pname.startswith("AutoTrim.bCompile") and isinstance(pval, str):
             compile_flags[pname] = pval.strip().lower() in ("true", "1")
 
@@ -1580,7 +1686,7 @@ def verify_cooked_dependencies(
     en_proxy = {
         "NETWORKING": compile_flags.get("AutoTrim.bCompileNetworking", "OnlineSubsystem" in enabled_plugins),
     }
-    blocked_auto_plugins = get_blocked_auto_plugins(en_proxy, plat, None)
+    blocked_auto_plugins = get_blocked_auto_plugins(en_proxy, plat, None, build_as_library=receipt_build_as_library)
 
     # Locate loose cooked assets OR Zen IoStore + ReferencedSet.txt
     loose_assets: List[Tuple[Path, Path]] = []
@@ -1770,6 +1876,7 @@ def verify_cooked_dependencies(
     result_obj = {
         "status": "PASS" if passed else "FAIL",
         "platform": plat,
+        "buildAsLibrary": receipt_build_as_library,
         "receipt": str(receipt_path),
         "receiptKind": "JsonExport" if is_json_export else ("TargetReceipt+LinkedModules" if has_linked_modules else "TargetReceipt(legacy)"),
         "linkedModuleCount": len(linked_modules),
@@ -1987,7 +2094,7 @@ def compile_core_wasm(cd: dict, out_dir: Path, runtime: str = "pbr"):
         exported = [
             "_ue59s_get_abi_version", "_ue59s_get_feature_mask",
             "_ue59s_set_default_fbo", "_ue59s_init", "_ue59s_resize", "_ue59s_on_context_lost", "_ue59s_dispose",
-            "_ue59s_upload_mesh", "_ue59s_upload_mesh_u32", "_ue59s_update_mesh_verts", "_ue59s_upload_tex", "_ue59s_upload_tex_js",
+            "_ue59s_upload_mesh", "_ue59s_upload_mesh_u32", "_ue59s_upload_mesh_colors", "_ue59s_update_mesh_verts", "_ue59s_upload_tex", "_ue59s_upload_tex_js",
             "_ue59s_set_material", "_ue59s_set_material_ext", "_ue59s_set_material_maps", "_ue59s_set_material_order",
             "_ue59s_set_instance", "_ue59s_set_instance_xform", "_ue59s_set_instance_color", "_ue59s_set_instance_visible",
             "_ue59s_clear_instances", "_ue59s_set_sky", "_ue59s_set_clear", "_ue59s_set_fog", "_ue59s_set_backdrop",
@@ -2006,7 +2113,7 @@ def compile_core_wasm(cd: dict, out_dir: Path, runtime: str = "pbr"):
             ]
         if cd.get("UE59_FEAT_LOD"):
             exported += [
-                "_ue59s_upload_mesh_lod", "_ue59s_upload_mesh_lod_u32",
+                "_ue59s_upload_mesh_lod", "_ue59s_upload_mesh_lod_u32", "_ue59s_upload_mesh_lod_colors",
                 "_ue59s_set_mesh_lod_distances", "_ue59s_set_lod_bias",
             ]
             if cd.get("UE59_FEAT_SKINNING"):
@@ -2469,16 +2576,35 @@ def emit_android_manifest(analysis: dict, out_dir: Path, activity_class: str = "
     (out_dir / "AndroidManifest.xml").write_text(xml, encoding="utf-8")
 
 
-def build_bare_minimum(analysis: dict, out_dir: Path, write_ubt_profile: bool = False, target: str = "wasm"):
+def build_bare_minimum(
+    analysis: dict,
+    out_dir: Path,
+    write_ubt_profile: bool = False,
+    target: str = "wasm",
+    build_as_library: bool = False,
+    library_assets: Optional[Path] = None,
+    library_framework_name: str = "UnrealEngine",
+):
     proj_dir = Path(analysis["uproject"]).parent
     check_safe_out_dir(out_dir, proj_dir)
     validate_target_toolchain(target)
+    if library_assets is not None and not library_assets.is_dir():
+        fail_config(f"--library-assets directory does not exist: {library_assets}")
+    if not re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', library_framework_name):
+        fail_config(f"Invalid --library-framework-name '{library_framework_name}' (must match ^[A-Za-z_][A-Za-z0-9_]*$)")
 
     # Build into a sibling staging directory and atomically swap ONLY after every compile succeeds!
     out_dir.parent.mkdir(parents=True, exist_ok=True)
     stage_dir = Path(tempfile.mkdtemp(prefix=f".{out_dir.name}.staging.", dir=str(out_dir.parent)))
     try:
-        report = _build_into_dir(analysis, stage_dir, target)
+        report = _build_into_dir(
+            analysis,
+            stage_dir,
+            target,
+            build_as_library=build_as_library,
+            library_assets=library_assets,
+            library_framework_name=library_framework_name,
+        )
         (stage_dir / OUT_MARKER_FILE).write_text(
             f"ue59_auto_trim bundle for {analysis['project']} ({target})\n", encoding="utf-8"
         )
@@ -2510,12 +2636,20 @@ def build_bare_minimum(analysis: dict, out_dir: Path, write_ubt_profile: bool = 
     return report
 
 
-def _build_into_dir(analysis: dict, out_dir: Path, target: str):
+def _build_into_dir(
+    analysis: dict,
+    out_dir: Path,
+    target: str,
+    build_as_library: bool = False,
+    library_assets: Optional[Path] = None,
+    library_framework_name: str = "UnrealEngine",
+):
     cd = analysis["coreDefines"]
     ubt_plat = TARGET_TO_UBT_PLATFORM[target]
     profile_stem = auto_profile_name_for_platform(ubt_plat)
     runtime = analysis["config"].get("Tier1Runtime", "pbr")
     proj_dir = Path(analysis["uproject"]).parent
+    library_artifacts: List[dict] = []
 
     if target == "wasm":
         _, clangxx, wasm_opt = find_emsdk()
@@ -2578,6 +2712,38 @@ def _build_into_dir(analysis: dict, out_dir: Path, target: str):
             p for p in out_dir.iterdir()
             if p.is_file() and p.suffix in (".so", ".dylib", ".a", ".dll") and not p.name.endswith(".br")
         )
+        if build_as_library and target == "android":
+            pack_sh = NANO_ROOT / "NativeHost" / "Android" / "build_native_apk.sh"
+            if not pack_sh.is_file():
+                raise SystemExit(f"Android Tier 1 library packager not found at {pack_sh}")
+            aar_name = f"{analysis['project']}-Nano-Android-arm64.aar"
+            aar_out = out_dir / aar_name
+            cmd = ["bash", str(pack_sh), str(out_dir), str(aar_out), str(out_dir / "AndroidManifest.xml")]
+            if library_assets is not None:
+                cmd.append(str(library_assets))
+            run_cmd(cmd)
+            if aar_out.is_file():
+                library_artifacts.append({"file": aar_out.name, "kind": "android_aar", "bytes": aar_out.stat().st_size})
+            deps_out = out_dir / f"{analysis['project']}-Nano-Android-arm64.dependencies.gradle"
+            if deps_out.is_file():
+                library_artifacts.append({"file": deps_out.name, "kind": "android_dependencies_gradle", "bytes": deps_out.stat().st_size})
+        elif build_as_library and target == "ios":
+            pack_sh = NANO_ROOT / "NativeHost" / "IOS" / "build_native_xcframework.sh"
+            if not pack_sh.is_file():
+                raise SystemExit(f"iOS Tier 1 library packager not found at {pack_sh}")
+            cmd = ["bash", str(pack_sh), str(out_dir), str(out_dir), library_framework_name]
+            if library_assets is not None:
+                cmd.append(str(library_assets))
+            pack_env = os.environ.copy()
+            pack_env["UE59_NANO_PROJECT_DIR"] = str(proj_dir)
+            run_cmd(cmd, env=pack_env)
+            xcf_out = out_dir / f"{library_framework_name}.xcframework"
+            if xcf_out.is_dir():
+                xcf_bytes = sum(f.stat().st_size for f in xcf_out.rglob("*") if f.is_file())
+                library_artifacts.append({"file": xcf_out.name, "kind": "ios_xcframework", "bytes": xcf_bytes})
+            pod_out = out_dir / f"{library_framework_name}.podspec"
+            if pod_out.is_file():
+                library_artifacts.append({"file": pod_out.name, "kind": "ios_podspec", "bytes": pod_out.stat().st_size})
 
     breakdown = []
     tot_raw = tot_br = 0
@@ -2592,6 +2758,7 @@ def _build_into_dir(analysis: dict, out_dir: Path, target: str):
         "project": analysis["project"],
         "target": target,
         "tier1Runtime": runtime,
+        "buildAsLibrary": build_as_library,
         "ubtPlatform": ubt_plat,
         "autoTreeShaken": analysis["mode"] != "off",
         "mode": analysis["mode"],
@@ -2604,6 +2771,7 @@ def _build_into_dir(analysis: dict, out_dir: Path, target: str):
         "engineRawBytes": tot_raw,
         "engineBrotli11Bytes": tot_br,
         "files": breakdown,
+        "libraryArtifacts": library_artifacts,
     }
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
 
@@ -2655,6 +2823,8 @@ def print_audit(analysis: dict, build: Optional[dict] = None):
     print(f"Project: {analysis['uproject']} (mode={analysis['mode']}, base={analysis['config'].get('TrackABaseProfile')}, scanned {analysis['scannedAssets']} binary .uasset/.umap files)")
     cfg_file = analysis["config"].get("_configFile")
     print(f"Config : {cfg_file} ({Path(cfg_file).name})" if cfg_file else "Config : (built-in defaults — run --init to create Config/AutoTrim.json)")
+    if analysis.get("buildAsLibrary"):
+        print("Library: TRUE (Unreal-as-a-Library / UEAL mode active)")
     tier_note = (
         f"TIER_1_NANO_GROWN (< 100 KB UnrealNano core — grows only required branches from bare PBR seed!)"
         if analysis["recommendedTier"] == "TIER_1_NANO_GROWN"
@@ -2695,6 +2865,11 @@ def print_audit(analysis: dict, build: Optional[dict] = None):
             print(f"  {'TOTAL ENGINE CODE':<26} {build['engineRawBytes']/1024:>7.2f} KB raw  /  {build['engineBrotli11Bytes']/1024:>6.2f} KB Br-11")
         else:
             print(f"  {'TOTAL ENGINE CODE':<26} {build['engineRawBytes']/1024:>7.2f} KB native")
+        lib_arts = build.get("libraryArtifacts") or []
+        if lib_arts:
+            print("\n--- Drop-In Unreal-as-a-Library (UEAL) Artifacts ---")
+            for la in lib_arts:
+                print(f"  {la['file']:<38} {la['bytes']/1024:>7.2f} KB  ({la['kind']})")
 
 
 def print_developer_awareness_notice(analysis: dict):
@@ -2961,7 +3136,12 @@ def cmd_explain_capability(cap_raw: str, analysis: Optional[dict] = None, json_o
     return EXIT_OK
 
 
-def cmd_status(uproject_path: Path, platform_filter: Optional[str] = None, json_output: bool = False) -> int:
+def cmd_status(
+    uproject_path: Path,
+    platform_filter: Optional[str] = None,
+    json_output: bool = False,
+    build_as_library: bool = False,
+) -> int:
     uproject_path = uproject_path.resolve()
     proj_dir = uproject_path.parent
     cfg_path = resolve_active_config_path(proj_dir)
@@ -2985,13 +3165,15 @@ def cmd_status(uproject_path: Path, platform_filter: Optional[str] = None, json_
         stem = auto_profile_name_for_platform(plat)
         prof_path = trim_dir / f"{stem}.json"
         fp_path = proj_dir / "Saved" / "AutoTrim" / f"{stem}.fingerprint"
-        analysis = analyze_uproject(uproject_path, platform=plat)
+        existing_text = prof_path.read_text(encoding="utf-8") if prof_path.is_file() else None
+        effective_lib = bool(build_as_library or (existing_text is not None and "library=true" in existing_text))
+        analysis = analyze_uproject(uproject_path, platform=plat, cli_build_as_library=effective_lib)
         expected_text = json.dumps(generate_ubt_auto_trim_profile(analysis, platform=plat), indent=2) + "\n"
         saved_fp = fp_path.read_text(encoding="utf-8").strip() if fp_path.is_file() else None
-        if not prof_path.is_file():
+        if existing_text is None:
             state = "MISSING"
             any_stale = True
-        elif prof_path.read_text(encoding="utf-8") != expected_text:
+        elif existing_text != expected_text:
             state = "STALE_CONTENT"
             any_stale = True
         elif saved_fp is not None and saved_fp != cur_fp:
@@ -2999,11 +3181,13 @@ def cmd_status(uproject_path: Path, platform_filter: Optional[str] = None, json_
             any_stale = True
         else:
             state = "FRESH"
+        lib_flag = " --build-as-library" if effective_lib else ""
         results.append({
             "platform": plat,
             "profile": str(prof_path),
+            "buildAsLibrary": effective_lib,
             "state": state,
-            "refreshCommand": f"python3 Engine/Extras/AgentTools/ue59_auto_trim.py {uproject_path} --ubt-only --platform {plat}",
+            "refreshCommand": f"python3 Engine/Extras/AgentTools/ue59_auto_trim.py {uproject_path} --ubt-only --platform {plat}{lib_flag}",
         })
 
     payload = {
@@ -3111,9 +3295,11 @@ def cmd_doctor(uproject_path: Optional[Path] = None, json_output: bool = False) 
                     if not pp.is_file():
                         continue
                     try:
-                        an = analyze_uproject(up, platform=plat)
+                        existing_txt = pp.read_text(encoding="utf-8")
+                        eff_lib = "library=true" in existing_txt
+                        an = analyze_uproject(up, platform=plat, cli_build_as_library=eff_lib)
                         exp = json.dumps(generate_ubt_auto_trim_profile(an, platform=plat), indent=2) + "\n"
-                        if pp.read_text(encoding="utf-8") != exp:
+                        if existing_txt != exp:
                             stale_list.append(f"{plat} ({stem}.json)")
                     except SystemExit as ex:
                         add_check(f"profile_{plat}", "FAIL", str(ex))
@@ -3254,6 +3440,9 @@ def main():
     ap.add_argument("--json", dest="json_output", action="store_true", help="Emit machine-readable JSON output for agents/CI")
     ap.add_argument("--allow-tier1-nano", action="store_true", help="Explicitly opt into Tier 1 standalone Nano runtime when zero UE gameplay/subsystem blockers exist")
     ap.add_argument("--tier1-showcase", action="store_true", help="Explicit Tier 1 showcase override (allows Tier 1 build even if project contains UE C++/BP modules)")
+    ap.add_argument("--library", "--build-as-library", dest="build_as_library", action="store_true", help="Enable Unreal-as-a-Library (UEAL) mode: Tier 2 emits library-safe Auto<Platform>Minimal.json; Tier 1 packages drop-in Android .aar (+ .dependencies.gradle) or iOS UnrealEngine.xcframework (+ .podspec)")
+    ap.add_argument("--library-assets", help="Optional assets directory to bundle inside Tier 1 --library .aar / .xcframework (e.g. .ue59mesh/.ue59anim/.webp)")
+    ap.add_argument("--library-framework-name", default="UnrealEngine", help="iOS framework / Swift module name for Tier 1 --library (default: UnrealEngine for expo-unreal-embed compatibility)")
     ap.add_argument("--ubt-only", action="store_true", help="Fast Tier 2 UBT mode: only refresh <Project>/Config/TrimProfiles/Auto<Platform>Minimal.json if changed")
     ap.add_argument("--analyze-only", action="store_true", help="Only print capability provenance audit without compiling")
     ap.add_argument("--write-ubt-profile", action="store_true", help="Also overwrite <Project>/Config/TrimProfiles/Auto<Platform>Minimal.json during Tier 1 --out builds")
@@ -3261,7 +3450,7 @@ def main():
     ap.add_argument("--verify-cooked", help="Post-cook soundness gate: verify cooked /Script/<Module> imports under this directory against --receipt (exits 4 on failure)")
     ap.add_argument("--receipt", help="UBT build receipt (*.target) or -Mode=JsonExport JSON used with --verify-cooked")
     ap.add_argument("--verify-matrix", action="store_true", help="CI check: compile all-off, all-on, 7x 1-off, and 7x 1-on core #ifdef combinations (16 builds) for --target")
-    ap.add_argument("--runtime", choices=(*VALID_TIER1_RUNTIMES, "all"), default="pbr", help="Tier 1 core runtime for --verify-matrix: pbr | scene | all (default: pbr)")
+    ap.add_argument("--runtime", choices=(*VALID_TIER1_RUNTIMES, "all"), default=None, help="Tier 1 core runtime: pbr | scene (or 'all' with --verify-matrix; defaults to Config Tier1Runtime or 'pbr')")
     ap.add_argument("--interactive", action="store_true", help="Opt-in interactive review prompt before Tier 1 builds (numbered choices; exits 3 on abort)")
     ap.add_argument("-y", "--yes", action="store_true", help="Non-interactive confirmation (default behavior unless --interactive is passed)")
     ap.add_argument("--non-interactive", action="store_true", help="Force non-interactive mode (overrides --interactive; used by UBT/UAT/CI)")
@@ -3274,7 +3463,8 @@ def main():
         sys.exit(cmd_doctor(Path(args.uproject) if args.uproject else None, json_output=args.json_output))
 
     if args.verify_matrix:
-        rts = VALID_TIER1_RUNTIMES if args.runtime == "all" else (args.runtime,)
+        rt_sel = args.runtime or "pbr"
+        rts = VALID_TIER1_RUNTIMES if rt_sel == "all" else (rt_sel,)
         for rt in rts:
             verify_core_ifdef_matrix(target=args.target, runtime=rt)
         return
@@ -3291,6 +3481,7 @@ def main():
             Path(args.receipt),
             platform=args.platform,
             json_output=args.json_output,
+            cli_build_as_library=bool(args.build_as_library),
         )
         sys.exit(rc)
 
@@ -3304,7 +3495,7 @@ def main():
         sys.exit(scaffold_init_config(proj_dir, json_output=args.json_output))
 
     if args.status:
-        sys.exit(cmd_status(uproject_path, platform_filter=args.platform, json_output=args.json_output))
+        sys.exit(cmd_status(uproject_path, platform_filter=args.platform, json_output=args.json_output, build_as_library=bool(args.build_as_library)))
 
     pindex = index_all_plugins(proj_dir)
     pin_caps, pin_plugins = _split_pin_items(args.pin or [], pindex)
@@ -3347,7 +3538,13 @@ def main():
         cli_allow_tier1=bool(args.allow_tier1_nano or args.tier1_showcase),
         cli_tier1_showcase=bool(args.tier1_showcase),
         cli_force_include_plugins=pin_plugins,
+        cli_build_as_library=bool(args.build_as_library),
     )
+
+    if args.runtime in VALID_TIER1_RUNTIMES:
+        analysis["config"]["Tier1Runtime"] = args.runtime
+    elif args.runtime == "all":
+        fail_config("--runtime all is only valid with --verify-matrix; choose --runtime pbr or --runtime scene.")
 
     if args.explain:
         sys.exit(cmd_explain_capability(args.explain, analysis, json_output=args.json_output))
@@ -3435,6 +3632,7 @@ def main():
         preview = {
             "dryRun": True,
             "target": args.target,
+            "buildAsLibrary": bool(args.build_as_library or analysis.get("buildAsLibrary")),
             "outDir": str(out_path),
             "outAction": action,
             "coreDefines": analysis["coreDefines"],
@@ -3444,7 +3642,7 @@ def main():
         if args.json_output:
             print(json.dumps(preview, indent=2))
         else:
-            print(f"[UE59 AutoTrim DRY-RUN] target={args.target} out={out_path} action={action}")
+            print(f"[UE59 AutoTrim DRY-RUN] target={args.target} library={preview['buildAsLibrary']} out={out_path} action={action}")
             print(f"  Core defines : {analysis['coreDefines']}")
             print(f"  Side modules : {analysis['sideModules'] or 'NONE (0 B)'}")
             print(f"  Permissions  : {analysis['androidPermissions'] or 'NONE (0 perms)'}")
@@ -3465,6 +3663,7 @@ def main():
                 cli_allow_tier1=bool(args.allow_tier1_nano or args.tier1_showcase),
                 cli_tier1_showcase=bool(args.tier1_showcase),
                 cli_force_include_plugins=pin_plugins,
+                cli_build_as_library=bool(args.build_as_library),
             )
     else:
         if not args.json_output:
@@ -3475,6 +3674,9 @@ def main():
         out_path,
         write_ubt_profile=bool(args.write_ubt_profile and not args.no_write_ubt_profile),
         target=args.target,
+        build_as_library=bool(args.build_as_library or analysis.get("buildAsLibrary")),
+        library_assets=Path(args.library_assets).resolve() if args.library_assets else None,
+        library_framework_name=args.library_framework_name,
     )
     if args.json_output:
         print(json.dumps(report, indent=2))

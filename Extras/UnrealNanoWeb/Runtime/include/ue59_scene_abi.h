@@ -125,6 +125,7 @@ UE59S_API int  ue59s_upload_mesh(int slot, const UE59SceneVert* verts, int vertC
                                  const uint16_t* indices, int indexCount, int dynamicVerts);
 UE59S_API int  ue59s_upload_mesh_u32(int slot, const UE59SceneVert* verts, int vertCount,
                                      const uint32_t* indices, int indexCount, int dynamicVerts);
+UE59S_API int  ue59s_upload_mesh_colors(int slot, const float* rgba, int vertCount, int dynamic);
 UE59S_API void ue59s_update_mesh_verts(int slot, const UE59SceneVert* verts, int vertCount);
 UE59S_API int  ue59s_upload_tex(int slot, int width, int height, const uint8_t* rgba, uint32_t flags);
 
@@ -141,6 +142,7 @@ UE59S_API int  ue59s_upload_mesh_lod(int slot, int lodLevel, const UE59SceneVert
                                      const uint16_t* indices, int indexCount);
 UE59S_API int  ue59s_upload_mesh_lod_u32(int slot, int lodLevel, const UE59SceneVert* verts, int vertCount,
                                          const uint32_t* indices, int indexCount);
+UE59S_API int  ue59s_upload_mesh_lod_colors(int slot, int lodLevel, const float* rgba, int vertCount, int dynamic);
 UE59S_API int  ue59s_upload_skinned_mesh_lod(int slot, int lodLevel, const UE59SkinnedVert* verts, int vertCount,
                                              const uint16_t* indices, int indexCount);
 UE59S_API void ue59s_set_mesh_lod_distances(int slot, float d1, float d2, float d3);

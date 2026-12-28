@@ -305,6 +305,12 @@ namespace UnrealBuildTool
 			{
 				ApplyTrimProfileMembers(PlatformConfigBlock, ProfileFile, bUnique);
 			}
+			if (bNoStaticDestructors && (bShouldCompileAsDLL || LinkType != TargetLinkType.Monolithic))
+			{
+				Logger?.LogInformation("Trim profile {File}: clearing bNoStaticDestructors for non-executable/DLL library target ({LinkType}, bShouldCompileAsDLL={Dll})",
+					ProfileFile.GetFileName(), LinkType, bShouldCompileAsDLL);
+				bNoStaticDestructors = false;
+			}
 			AppliedTrimProfiles.Add(ProfileName);
 		}
 
@@ -548,11 +554,30 @@ namespace UnrealBuildTool
 
 			FileReference ScriptFile = FileReference.Combine(Unreal.RootDirectory, "Extras", "UnrealNanoWeb", "Tools", "ue59_auto_tree_shake.py");
 			FileReference AutoProfile = FileReference.Combine(ProjectFile.Directory, "Config", "TrimProfiles", AutoProfileName + ".json");
+			bool bBuildAsLibrary = (Platform == UnrealTargetPlatform.IOS && IOSPlatform.bBuildAsLibrary)
+				|| (Platform == UnrealTargetPlatform.Android && AndroidPlatform.bBuildAsLibrary)
+				|| bShouldCompileAsDLL;
 			bool bForce = IsTruthyEnv(Environment.GetEnvironmentVariable("UE_FORCE_AUTO_TRIM"))
 				|| IsTruthyEnv(Environment.GetEnvironmentVariable("UE_FORCE_WEB_TREE_SHAKE"));
 			if (Configuration != UnrealTargetConfiguration.Shipping && !bDevModeTreeShake && !bForce)
 			{
 				bool bCanReuseAuto = FileReference.Exists(AutoProfile);
+				if (bCanReuseAuto)
+				{
+					try
+					{
+						string CachedText = System.IO.File.ReadAllText(AutoProfile.FullName);
+						bool bCachedIsLibrary = CachedText.Contains("library=true", StringComparison.Ordinal);
+						if (bCachedIsLibrary != bBuildAsLibrary)
+						{
+							bCanReuseAuto = false;
+						}
+					}
+					catch
+					{
+						bCanReuseAuto = false;
+					}
+				}
 				if (bCanReuseAuto)
 				{
 					DateTime AutoMtime = FileReference.GetLastWriteTimeUtc(AutoProfile);
@@ -653,6 +678,10 @@ namespace UnrealBuildTool
 				Proc.StartInfo.ArgumentList.Add(PlatformName);
 				Proc.StartInfo.ArgumentList.Add("--base-profile");
 				Proc.StartInfo.ArgumentList.Add(BaseProfile);
+				if (bBuildAsLibrary)
+				{
+					Proc.StartInfo.ArgumentList.Add("--build-as-library");
+				}
 				Proc.StartInfo.UseShellExecute = false;
 				Proc.StartInfo.RedirectStandardOutput = true;
 				Proc.StartInfo.RedirectStandardError = true;

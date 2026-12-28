@@ -481,6 +481,7 @@ public class BuildCookRun : BuildCommand, IProjectParamsHelpers
 		}
 
 		string PyExe = ResolveAutoTrimPythonExe(out bool bUsePy3);
+		bool bCliBuildAsLibrary = ParseParam("BuildAsLibrary") || ParseParam("build-as-library");
 		HashSet<string> SeenPlats = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
 		foreach (Platform Plat in Params.ClientTargetPlatformInstances)
 		{
@@ -488,6 +489,15 @@ public class BuildCookRun : BuildCommand, IProjectParamsHelpers
 			if (!SeenPlats.Add(PlatName))
 			{
 				continue;
+			}
+			bool bPlatBuildAsLibrary = bCliBuildAsLibrary;
+			if (!bPlatBuildAsLibrary && (Plat.PlatformType == UnrealTargetPlatform.Android || Plat.PlatformType == UnrealTargetPlatform.IOS))
+			{
+				ConfigHierarchy EngineConfig = ConfigCache.ReadHierarchy(ConfigHierarchyType.Engine, Params.RawProjectPath.Directory, Plat.PlatformType);
+				string Section = Plat.PlatformType == UnrealTargetPlatform.Android
+					? "/Script/AndroidRuntimeSettings.AndroidRuntimeSettings"
+					: "/Script/IOSRuntimeSettings.IOSRuntimeSettings";
+				EngineConfig.GetBool(Section, "bBuildAsLibrary", out bPlatBuildAsLibrary);
 			}
 			List<string> Args = new()
 			{
@@ -503,7 +513,12 @@ public class BuildCookRun : BuildCommand, IProjectParamsHelpers
 				Args.Add("--base-profile");
 				Args.Add(ExplicitBaseProfile);
 			}
-			Logger.LogInformation("[UE59 AutoTrim] Pre-build content/source fingerprint refresh for {Project} [{Platform}]...", Params.ShortProjectName, PlatName);
+			if (bPlatBuildAsLibrary)
+			{
+				Args.Add("--build-as-library");
+			}
+			Logger.LogInformation("[UE59 AutoTrim] Pre-build content/source fingerprint refresh for {Project} [{Platform}{LibTag}]...",
+				Params.ShortProjectName, PlatName, bPlatBuildAsLibrary ? " Library" : "");
 			int ExitCode = RunAutoTrimPython(PyExe, bUsePy3, Args, out string StdOut, out string StdErr);
 			if (!string.IsNullOrWhiteSpace(StdOut))
 			{

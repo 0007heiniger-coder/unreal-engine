@@ -2890,6 +2890,10 @@ namespace UnrealBuildTool
 				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bCompileHarfBuzz", Rules.bCompileHarfBuzz ? "true" : "false"));
 				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bCompileICU", Rules.bCompileICU ? "true" : "false"));
 				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bCompileMobileForwardOnlyRenderer", Rules.bCompileMobileForwardOnlyRenderer ? "true" : "false"));
+				bool bIsLibraryTarget = (Rules.Platform == UnrealTargetPlatform.IOS && Rules.IOSPlatform.bBuildAsLibrary)
+					|| (Rules.Platform == UnrealTargetPlatform.Android && Rules.AndroidPlatform.bBuildAsLibrary)
+					|| Rules.bShouldCompileAsDLL;
+				Receipt.AdditionalProperties.Add(new ReceiptProperty("AutoTrim.bBuildAsLibrary", bIsLibraryTarget ? "true" : "false"));
 			}
 
 			// add the SDK used by the tool chain
