@@ -694,7 +694,7 @@ public class GameActivity extends $${gameActivitySuperClass}$$ implements Surfac
 
 	public static Boolean isStandaloneMode()
 	{
-		return _activity.isStandalone;
+		return _activity != null && _activity.isStandalone;
 	}
 
 	public static Boolean isEmbeddedMode()
@@ -705,6 +705,54 @@ public class GameActivity extends $${gameActivitySuperClass}$$ implements Surfac
 	private boolean isHostedWithoutOwnActivity()
 	{
 		return isStandalone || isEmbedded;
+	}
+
+	private static final Handler MAIN_UI_HANDLER = new Handler(Looper.getMainLooper());
+
+	/**
+	 * Safely posts work to the UI thread in both standard GameActivity and embedded UEAL shim mode
+	 * (where Activity.runOnUiThread() cannot be overridden because it is final and this shim was
+	 * never attached by ActivityThread).
+	 */
+	public final void postToUiThread(Runnable action)
+	{
+		if (action == null)
+		{
+			return;
+		}
+		if (isHostedWithoutOwnActivity())
+		{
+			Activity host = getHostActivity();
+			if (host != null && host != this)
+			{
+				host.runOnUiThread(action);
+				return;
+			}
+			if (Looper.myLooper() == Looper.getMainLooper())
+			{
+				action.run();
+			}
+			else
+			{
+				MAIN_UI_HANDLER.post(action);
+			}
+			return;
+		}
+		this.runOnUiThread(action);
+	}
+
+	/**
+	 * Returns the real host Activity when running in embedded UEAL mode (or null if detached),
+	 * and this Activity in normal launch mode.
+	 */
+	public Activity getHostActivity()
+	{
+		if (isEmbedded)
+		{
+			java.lang.ref.WeakReference<Activity> ref = embeddedHostActivity;
+			return (ref != null) ? ref.get() : null;
+		}
+		return this;
 	}
 
 	
@@ -725,27 +773,20 @@ public class GameActivity extends $${gameActivitySuperClass}$$ implements Surfac
 		getMainExecutor().execute(action);
 	}
 	
-	private java.lang.ref.WeakReference<Activity> embeddedHostActivity = null;
+	private volatile java.lang.ref.WeakReference<Activity> embeddedHostActivity = new java.lang.ref.WeakReference<>(null);
 
 	private Activity getThisActivity()
 	{
-		if (isEmbedded && embeddedHostActivity != null)
-		{
-			Activity host = embeddedHostActivity.get();
-			if (host != null)
-			{
-				return host;
-			}
-		}
-		return this;
+		Activity host = getHostActivity();
+		return (host != null) ? host : this;
 	}
 
 	@Override
 	public Window getWindow()
 	{
-		if (isEmbedded && embeddedHostActivity != null)
+		if (isEmbedded)
 		{
-			Activity host = embeddedHostActivity.get();
+			Activity host = getHostActivity();
 			if (host != null)
 			{
 				return host.getWindow();
@@ -799,14 +840,37 @@ public class GameActivity extends $${gameActivitySuperClass}$$ implements Surfac
 
 		ga.ProcessSystemInfoThread = new Thread(new Runnable() {
 			public void run() {
-				android.os.Process.setThreadPriority(android.os.Process.myTid(), ga.MainThreadPriority);
-				ga.ParseCommandline(ga.ProjectName, ga.UseExternalFilesDir);
-				ga.processSystemInfo();
-				ga.ConfigRulesRunResult = ga.runConfigRules(ga.ConfigRulesVars, ga.ProjectName, ga.appPackageName);
-				EarlyConfigrulesSetup earlyConfigrulesSetup = new EarlyConfigrulesSetup(ga.ConfigRulesVars);
-				Thread earlyConfigrulesThread = new Thread(earlyConfigrulesSetup);
-				earlyConfigrulesThread.setName("EarlyCRSocket");
-				earlyConfigrulesThread.start();
+				try
+				{
+					android.os.Process.setThreadPriority(android.os.Process.myTid(), ga.MainThreadPriority);
+					ga.ParseCommandline(ga.ProjectName, ga.UseExternalFilesDir);
+					ga.processSystemInfo();
+					ga.ConfigRulesRunResult = ga.runConfigRules(ga.ConfigRulesVars, ga.ProjectName, ga.appPackageName);
+					EarlyConfigrulesSetup earlyConfigrulesSetup = new EarlyConfigrulesSetup(ga.ConfigRulesVars);
+					Thread earlyConfigrulesThread = new Thread(earlyConfigrulesSetup);
+					earlyConfigrulesThread.setName("EarlyCRSocket");
+					earlyConfigrulesThread.start();
+				}
+				catch (Throwable t)
+				{
+					Log.error("initForEmbedded: ProcessSystemInfoThread failed: " + t);
+					if (ga.ConfigRulesVars == null)
+					{
+						ga.ConfigRulesVars = new HashMap<String, String>();
+					}
+					if (!ga.ConfigRulesVars.containsKey("useAffinity"))
+					{
+						ga.ConfigRulesVars.put("useAffinity", "false");
+					}
+					if (!ga.ConfigRulesVars.containsKey("littleCoreMask"))
+					{
+						ga.ConfigRulesVars.put("littleCoreMask", "0x0");
+					}
+					if (!ga.ConfigRulesVars.containsKey("bigCoreMask"))
+					{
+						ga.ConfigRulesVars.put("bigCoreMask", "0xffff");
+					}
+				}
 			}
 		});
 
@@ -854,17 +918,55 @@ public class GameActivity extends $${gameActivitySuperClass}$$ implements Surfac
 
 	public void clearHostActivity(Activity hostActivity)
 	{
-		if (embeddedHostActivity != null && (hostActivity == null || embeddedHostActivity.get() == hostActivity))
+		java.lang.ref.WeakReference<Activity> ref = embeddedHostActivity;
+		if (ref != null && (hostActivity == null || ref.get() == hostActivity))
 		{
-			embeddedHostActivity = null;
+			embeddedHostActivity = new java.lang.ref.WeakReference<>(null);
 		}
 	}
 
+	@Override
+	public Object getSystemService(String name)
+	{
+		if (isHostedWithoutOwnActivity())
+		{
+			Activity host = getHostActivity();
+			if (host != null && host != this)
+			{
+				Object svc = host.getSystemService(name);
+				if (svc != null)
+				{
+					return svc;
+				}
+			}
+			Context base = getBaseContext();
+			if (base != null)
+			{
+				return base.getSystemService(name);
+			}
+			if (activityContext != null)
+			{
+				return activityContext.getSystemService(name);
+			}
+		}
+		return super.getSystemService(name);
+	}
+
+	@Override
 	public final WindowManager getWindowManager()
 	{
 		if (isHostedWithoutOwnActivity())
 		{
-			return (WindowManager) getThisActivity().getSystemService(Context.WINDOW_SERVICE);
+			Activity host = getHostActivity();
+			if (host != null && host != this)
+			{
+				WindowManager hostWm = host.getWindowManager();
+				if (hostWm != null)
+				{
+					return hostWm;
+				}
+			}
+			return (WindowManager) getSystemService(Context.WINDOW_SERVICE);
 		}
 		else 
 		{
@@ -935,12 +1037,9 @@ public class GameActivity extends $${gameActivitySuperClass}$$ implements Surfac
 
 	public int getDeviceDefaultOrientation() 
 	{
-		// WindowManager windowManager =  (WindowManager) getSystemService(WINDOW_SERVICE);
-		WindowManager windowManager = getWindowManager();
-
 		Configuration config = getResources().getConfiguration();
 
-		int rotation = windowManager.getDefaultDisplay().getRotation();
+		int rotation = AndroidThunkJava_GetDeviceRotation();
 		if ( ((rotation == android.view.Surface.ROTATION_0 || rotation == android.view.Surface.ROTATION_180) &&
 				config.orientation == Configuration.ORIENTATION_LANDSCAPE)
 			|| ((rotation == android.view.Surface.ROTATION_90 || rotation == android.view.Surface.ROTATION_270) &&    
@@ -2664,10 +2763,10 @@ Trace.endSection();
 				SystemInfo_Log("Warning: hardware does not match ro.soc.model, assuming hardware is correct");
 			}
 		}
-		if (hardware.isEmpty())
+		if (hardware == null || hardware.isEmpty())
 		{
 			// provide GPU as a final fallback in case CpuInfo does not contain Hardware
-			hardware = OpenGLDevice;
+			hardware = (OpenGLDevice != null) ? OpenGLDevice : "";
 		}
 
 		// register variables for the program to access
@@ -2676,7 +2775,10 @@ Trace.endSection();
 
 		ActivityManager activityManager = (ActivityManager)getSystemService(Context.ACTIVITY_SERVICE);
 		ActivityManager.MemoryInfo memoryInfo = new ActivityManager.MemoryInfo();
-		activityManager.getMemoryInfo(memoryInfo);
+		if (activityManager != null)
+		{
+			activityManager.getMemoryInfo(memoryInfo);
+		}
 
 		int totalMemory = (int)(memoryInfo.totalMem / 1024 / 1024);
 		SystemInfo_Log("Memory: " + totalMemory + " MB");
@@ -2684,7 +2786,7 @@ Trace.endSection();
 
 		//variables.put("Profile", "Android");
 		variables.put("versionCode", Integer.toString(VersionCode));
-		variables.put("versionName", VersionName);
+		variables.put("versionName", VersionName != null ? VersionName : "Unknown");
 		variables.put("targetSdkVersion", Integer.toString(targetSdkVersion));
 		variables.put("unsupportedDevice", "false");
 		variables.put("OverrideProfile", "true");
@@ -2730,15 +2832,19 @@ Trace.endSection();
 		variables.put("navigationBarHeight", Integer.toString(navigationBarHeight));
 
 		// store the screen resolution (adjusted for immersive mode)
-		android.view.Display display = getWindowManager().getDefaultDisplay();
+		WindowManager windowManager = getWindowManager();
+		android.view.Display display = (windowManager != null) ? windowManager.getDefaultDisplay() : null;
 		android.graphics.Point displaySize = new android.graphics.Point();
-		if (ShouldHideUI)
+		if (display != null)
 		{
-			display.getRealSize(displaySize);
-		}
-		else
-		{
-			display.getSize(displaySize);
+			if (ShouldHideUI)
+			{
+				display.getRealSize(displaySize);
+			}
+			else
+			{
+				display.getSize(displaySize);
+			}
 		}
 		variables.put("screenWidth", Integer.toString(displaySize.x));
 		variables.put("screenHeight", Integer.toString(displaySize.y));
@@ -2782,8 +2888,10 @@ Trace.beginSection("CRVarCRC");
 		CRC32 crc32 = new CRC32();
 		for (Map.Entry<String, String> entry : variables.entrySet())
 		{
-			crc32.update(entry.getKey().getBytes());
-			crc32.update(entry.getValue().getBytes());
+			String key = entry.getKey();
+			String val = entry.getValue();
+			crc32.update((key != null ? key : "").getBytes(StandardCharsets.UTF_8));
+			crc32.update((val != null ? val : "").getBytes(StandardCharsets.UTF_8));
 		}
 		ConfigRulesVarsCRC = crc32.getValue();
 Trace.endSection();
@@ -3763,9 +3871,11 @@ Trace.endSection();  // WriteCache
 	{
 		SystemInfo_DumpLog();
 
-		boolean bUseAffinity = variables.get("useAffinity").equals("true");
-		int littleCoreMask = Integer.decode(variables.get("littleCoreMask"));
-		int bigCoreMask = Integer.decode(variables.get("bigCoreMask"));
+		boolean bUseAffinity = "true".equals(variables.get("useAffinity"));
+		String littleMaskStr = variables.get("littleCoreMask");
+		String bigMaskStr = variables.get("bigCoreMask");
+		int littleCoreMask = (littleMaskStr != null && !littleMaskStr.isEmpty()) ? Integer.decode(littleMaskStr) : 0x0;
+		int bigCoreMask = (bigMaskStr != null && !bigMaskStr.isEmpty()) ? Integer.decode(bigMaskStr) : 0xffff;
 		Log.debug("UseAffinity: " + (bUseAffinity ? "true" : "false"));
 		Log.debug("BigCoreMask: 0x" + Integer.toHexString(bigCoreMask));
 		Log.debug("LittleCoreMask: 0x" + Integer.toHexString(littleCoreMask));
@@ -3868,8 +3978,10 @@ Trace.endSection();  // WriteCache
 			try {
 				for (Map.Entry<String, String> entry : VarsIn.entrySet())
 				{
-					byte[] KeyBytes = entry.getKey().getBytes(StandardCharsets.UTF_8);
-					byte[] ValueBytes = entry.getValue().getBytes(StandardCharsets.UTF_8);
+					String key = (entry.getKey() != null) ? entry.getKey() : "";
+					String val = (entry.getValue() != null) ? entry.getValue() : "";
+					byte[] KeyBytes = key.getBytes(StandardCharsets.UTF_8);
+					byte[] ValueBytes = val.getBytes(StandardCharsets.UTF_8);
 					if(KeyBytes.length< 256 && ValueBytes.length < 256)
 					{
 						ConfigrulesByteStream.write(KeyBytes.length);
@@ -3879,7 +3991,7 @@ Trace.endSection();  // WriteCache
 					}
 					else
 					{
-						Log.warn("Skipped long configrule string in kv pair: " + entry.getKey() + ":" + entry.getValue());
+						Log.warn("Skipped long configrule string in kv pair: " + key + ":" + val);
 					}
 				}
 			}
@@ -3967,7 +4079,7 @@ Trace.endSection();
 
 	public void initGestureManager()
 	{
-		runOnUiThread(new Runnable()
+		postToUiThread(new Runnable()
 		{
 			@Override
 			public void run()
@@ -4112,7 +4224,7 @@ Trace.endSection();
 		{
 			PackageInfo packageInfo = getPackageManager().getPackageInfo(getPackageName(), 0);
 			VersionCode = packageInfo.versionCode;
-			VersionName = packageInfo.versionName;
+			VersionName = (packageInfo.versionName != null) ? packageInfo.versionName : "Unknown";
 			targetSdkVersion = packageInfo.applicationInfo.targetSdkVersion;
 		}
 		catch (Exception e)
@@ -4354,7 +4466,7 @@ Trace.endSection();
 				e.printStackTrace();
 			}
 
-			if (!isStandalone && UseDisplayCutout)
+			if (!isHostedWithoutOwnActivity() && UseDisplayCutout)
 			{
 				// will not be true if not Android Pie or later
 	            WindowManager.LayoutParams params = getWindow().getAttributes();
@@ -5306,7 +5418,7 @@ Trace.endSection();
 	{
 	}
 	
-	private Handler mRestoreImmersiveModeHandler = new Handler();
+	private Handler mRestoreImmersiveModeHandler = new Handler(Looper.getMainLooper());
 	private Runnable restoreImmersiveModeRunnable = new Runnable()
 	{
 		public void run() 
@@ -5388,7 +5500,7 @@ Trace.endSection();
 		nativeSetWindowInfo(getResources().getConfiguration().orientation == Configuration.ORIENTATION_PORTRAIT, DepthBufferPreference, PropagateAlpha);
 
 		// only do this on KitKat and above
-		if (!isStandalone && ShouldHideUI)
+		if (!isHostedWithoutOwnActivity() && ShouldHideUI)
 		{ 
 			restoreTransparentBars();
 			View decorView = getWindow().getDecorView(); 
@@ -5413,7 +5525,7 @@ Trace.endSection();
 		}
 
 		// only true if Android Pie or later
-		if (!isStandalone && UseDisplayCutout)
+		if (!isHostedWithoutOwnActivity() && UseDisplayCutout)
 		{
 			// only on Android Pie and later
 			WindowManager.LayoutParams params = getWindow().getAttributes();
@@ -5430,7 +5542,7 @@ Trace.endSection();
 			nativeResumeMainInit();
 			InitCompletedOK = true;
 		}
-		else if (!isStandalone)
+		else if (!isHostedWithoutOwnActivity())
 		{
 			nativeOnInitialDownloadStarted();
 
@@ -5487,7 +5599,7 @@ Trace.endSection();
 	@Override
 	public void onResume()
 	{
-		if (!isStandalone)
+		if (!isHostedWithoutOwnActivity())
 		{
 			super.onResume();
 		}
@@ -5506,7 +5618,7 @@ Trace.endSection();
 		}
 
 		// only do this on KitKat and above
-		if (!isStandalone && ShouldHideUI)
+		if (!isHostedWithoutOwnActivity() && ShouldHideUI)
 		{ 
 			restoreTransparentBars();
 			View decorView = getWindow().getDecorView(); 
@@ -5531,7 +5643,7 @@ Trace.endSection();
 		}
 
 		// only true if Android Pie or later
-		if (!isStandalone && UseDisplayCutout)
+		if (!isHostedWithoutOwnActivity() && UseDisplayCutout)
 		{
 			WindowManager.LayoutParams params = getWindow().getAttributes();
 			if (params.layoutInDisplayCutoutMode != WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_SHORT_EDGES)
@@ -5547,11 +5659,11 @@ Trace.endSection();
 		// restore screep capture state
 		SetDisableScreenCaptureInternal(AndroidThunkJava_IsScreenCaptureDisabled());
 
-		if (!isStandalone && (bForceGameEndWithError || bForceGameEndWithWarning))
+		if (!isHostedWithoutOwnActivity() && (bForceGameEndWithError || bForceGameEndWithWarning))
 		{
 			final boolean bWarning = bForceGameEndWithWarning;
 
-			_activity.runOnUiThread(new Runnable()
+			_activity.postToUiThread(new Runnable()
 			{
 				@Override
 				public void run()
@@ -5669,7 +5781,7 @@ Trace.endSection();
 		{
 			//	If an AlertDialog is showing when the application is paused, it can cause our main window to be terminated
 			//	Hide the dialog here. It will be shown again via AndroidThunkJava_ShowHiddenAlertDialog called from native code
-			_activity.runOnUiThread(new Runnable()
+			_activity.postToUiThread(new Runnable()
 			{
 				public void run()
 				{
@@ -5690,7 +5802,7 @@ Trace.endSection();
 			});
 		}
 //$${gameActivityOnPauseAdditions}$$
-		if (!isStandalone)
+		if (!isHostedWithoutOwnActivity())
 		{
 			super.onPause();
 		}
@@ -5700,7 +5812,7 @@ Trace.endSection();
 	@Override
 	public void onRestart()
 	{
-		if (!isStandalone)
+		if (!isHostedWithoutOwnActivity())
 		{
 			super.onRestart();
 		}
@@ -5949,7 +6061,7 @@ Trace.endSection();
 			Log.debug("==============> [JAVA] AndroidThunkJava_ShowHiddenAlertDialog() - Showing " + CurrentDialogType);
 		
 			//	If an AlertDialog was showing onPause and we hid it, show it again
-			_activity.runOnUiThread(new Runnable()
+			_activity.postToUiThread(new Runnable()
 			{
 				public void run()
 				{
@@ -5985,7 +6097,7 @@ Trace.endSection();
 		bKeepScreenOn = Enable;
 		if (Enable)
 		{
-			_activity.runOnUiThread(new Runnable()
+			_activity.postToUiThread(new Runnable()
 			{
 				@Override
 				public void run()
@@ -5997,7 +6109,7 @@ Trace.endSection();
 		}
 		else
 		{
-			_activity.runOnUiThread(new Runnable()
+			_activity.postToUiThread(new Runnable()
 			{
 				@Override
 				public void run()
@@ -6023,7 +6135,7 @@ Trace.endSection();
 
 		if (bDisable)
 		{
-			_activity.runOnUiThread(new Runnable()
+			_activity.postToUiThread(new Runnable()
 			{
 				@Override
 				public void run()
@@ -6035,7 +6147,7 @@ Trace.endSection();
 		}
 		else
 		{
-			_activity.runOnUiThread(new Runnable()
+			_activity.postToUiThread(new Runnable()
 			{
 				@Override
 				public void run()
@@ -6084,7 +6196,7 @@ Trace.endSection();
 	{
 		if (deviceVibrator != null)
 		{
-			_activity.runOnUiThread(new VibrateRunnable(Intensity, (long)Duration, deviceVibrator));
+			_activity.postToUiThread(new VibrateRunnable(Intensity, (long)Duration, deviceVibrator));
 		}
 	}
 
@@ -6105,7 +6217,7 @@ Trace.endSection();
 		consoleInputBox.setHistoryEnd();
 
 		consoleAlert.setMessage("[Available texture formats: " + Formats + "]");
-		_activity.runOnUiThread(new Runnable()
+		_activity.postToUiThread(new Runnable()
 		{
 			public void run()
 			{
@@ -6132,7 +6244,7 @@ Trace.endSection();
 			return;
 		}
 
-		_activity.runOnUiThread(new Runnable()
+		_activity.postToUiThread(new Runnable()
 		{
 			public void run()
 			{
@@ -6164,7 +6276,7 @@ Trace.endSection();
 		final String uiLabel = inLabel;
 		final String uiContents = inContents;
 
-		_activity.runOnUiThread(new Runnable()
+		_activity.postToUiThread(new Runnable()
 		{
 			public void run()
 			{
@@ -6731,7 +6843,7 @@ Trace.endSection();
 			return;
 		}
 		final int orientation = value;
-		_activity.runOnUiThread(new Runnable()
+		_activity.postToUiThread(new Runnable()
 		{
 			@Override
 			public void run()
@@ -6817,7 +6929,7 @@ Trace.endSection();
 	// call back into native code from the Java UI thread, initializing any available VR HMD modules
 	public void AndroidThunkJava_InitHMDs()
 	{
-		_activity.runOnUiThread(new Runnable()
+		_activity.postToUiThread(new Runnable()
 		{
 			@Override
 			public void run()
@@ -6887,7 +6999,7 @@ Trace.endSection();
 		{
 			bTriggeredQuery = true;
 
-			_activity.runOnUiThread(new Runnable()
+			_activity.postToUiThread(new Runnable()
 			{
 				@Override
 				public void run()
@@ -7108,7 +7220,7 @@ Trace.endSection();
 		final String messageFinal = message;
 		final boolean bHorizontalFinal = bHorizontal;
 		final int maxValueFinal = maxValue;
-		_activity.runOnUiThread(new Runnable()
+		_activity.postToUiThread(new Runnable()
 		{
 			@Override
 			public void run()
@@ -7141,7 +7253,7 @@ Trace.endSection();
 			return;
 		}
 		final int valueFinal = value;
-		_activity.runOnUiThread(new Runnable()
+		_activity.postToUiThread(new Runnable()
 		{
 			@Override
 			public void run()
@@ -7663,7 +7775,7 @@ Trace.endSection();
 	{
 		if (vibrator != null)
 		{
-			_activity.runOnUiThread(new VibrateRunnable(intensity, duration, vibrator));
+			_activity.postToUiThread(new VibrateRunnable(intensity, duration, vibrator));
 			return true;
 		}
 		return false;
@@ -7718,7 +7830,7 @@ Trace.endSection();
 			DesiredHolderHeight > 0 &&
 			MySurfaceView != null)
 		{
-			_activity.runOnUiThread(new Runnable()
+			_activity.postToUiThread(new Runnable()
 			{
 				@Override
 				public void run()
@@ -7749,7 +7861,7 @@ Trace.endSection();
 
 		if(bUseSurfaceView && MySurfaceView != null)
 		{
-			_activity.runOnUiThread(new Runnable()
+			_activity.postToUiThread(new Runnable()
 			{
 				@Override
 				public void run()
@@ -7793,7 +7905,11 @@ Trace.endSection();
 		if(ANDROID_BUILD_VERSION >= 24)
 		{
 			WindowManager windowManager = getWindowManager();
-			Display display = windowManager.getDefaultDisplay();
+			Display display = (windowManager != null) ? windowManager.getDefaultDisplay() : null;
+			if (display == null)
+			{
+				return new int[] { 60 };
+			}
 			Display.Mode currentmode = display.getMode();
 			Display.Mode[] modes = display.getSupportedModes();
 			ArrayList<Integer> refreshlist = new ArrayList<Integer>();
@@ -7830,7 +7946,7 @@ Trace.endSection();
 		if (ANDROID_BUILD_VERSION >= 30)
 		{
 			final int FinalRefreshRate = RefreshRate;
-			_activity.runOnUiThread(new Runnable()
+			_activity.postToUiThread(new Runnable()
 			{
 				@Override
 				public void run()
@@ -7853,7 +7969,11 @@ Trace.endSection();
 		else if(ANDROID_BUILD_VERSION >= 24)
 		{
 			WindowManager windowManager = getWindowManager();
-			Display display = windowManager.getDefaultDisplay();
+			Display display = (windowManager != null) ? windowManager.getDefaultDisplay() : null;
+			if (display == null)
+			{
+				return false;
+			}
 			Display.Mode currentmode = display.getMode();
 			int currentmodeid = currentmode.getModeId();
 			Display.Mode[] modes = display.getSupportedModes();
@@ -7869,7 +7989,7 @@ Trace.endSection();
 					{
 						if (!isHostedWithoutOwnActivity())
 						{
-							_activity.runOnUiThread(new Runnable()
+							_activity.postToUiThread(new Runnable()
 							{
 								public void run()
 								{
@@ -7899,7 +8019,11 @@ Trace.endSection();
 		if(ANDROID_BUILD_VERSION >= 24)
 		{
 			WindowManager windowManager = getWindowManager();
-			Display display = windowManager.getDefaultDisplay();
+			Display display = (windowManager != null) ? windowManager.getDefaultDisplay() : null;
+			if (display == null)
+			{
+				return 60;
+			}
 			Display.Mode currentmode = display.getMode();
 			return java.lang.Math.round(currentmode.getRefreshRate());
 		}
@@ -8462,7 +8586,7 @@ Trace.endSection();
 			}
 			if (!isHostedWithoutOwnActivity())
 			{
-				_activity.runOnUiThread(new Runnable()
+				_activity.postToUiThread(new Runnable()
 				{
 					public void run()
 					{
@@ -9103,7 +9227,7 @@ Trace.endSection();
 		};
 		Log.debug("app restart : " + RestartExtra);
 //$${gameActivityOnRestartApplicationAdditions}$$
-		runOnUiThread(restartRunnableUIThread);
+		postToUiThread(restartRunnableUIThread);
 
 		// wait for exit.
 		while(true)
@@ -9143,13 +9267,15 @@ Trace.endSection();
 
 	public int AndroidThunkJava_GetDeviceRotation() 
 	{
-		return getWindowManager().getDefaultDisplay().getRotation();
+		WindowManager wm = getWindowManager();
+		android.view.Display display = (wm != null) ? wm.getDefaultDisplay() : null;
+		return (display != null) ? display.getRotation() : android.view.Surface.ROTATION_0;
 	}
 
 	public int AndroidThunkJava_GetDeviceOrientation()
 	{
 		int currentScreenOrientation = DEVICE_ORIENTATION_UNKNOWN;
-		int rotation = getWindowManager().getDefaultDisplay().getRotation();
+		int rotation = AndroidThunkJava_GetDeviceRotation();
 		if ( getDeviceDefaultOrientation() == Configuration.ORIENTATION_LANDSCAPE )
 		{
 			switch (rotation)

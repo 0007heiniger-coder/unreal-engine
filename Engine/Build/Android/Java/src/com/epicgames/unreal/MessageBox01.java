@@ -3,11 +3,13 @@
 
 package com.epicgames.unreal;
 
+import android.app.Activity;
 import android.app.Dialog;
 import android.app.AlertDialog;
 import android.content.DialogInterface;
 import java.util.ArrayList;
 import java.util.HashMap;
+import java.util.concurrent.CountDownLatch;
 import android.view.View;
 import android.view.Gravity;
 
@@ -49,13 +51,22 @@ class MessageBox01
 	{
 		ButtonPressed = -1;
 		createAlert();
-		if (null != Alert)
+		final AlertDialog dialog = Alert;
+		if (null != dialog && GameActivity.isValidGameActivity())
 		{
-			GameActivity.Get().runOnUiThread(new Runnable()
+			GameActivity.Get().postToUiThread(new Runnable()
 				{
 					public void run()
 					{
-						Alert.show();
+						try
+						{
+							dialog.show();
+						}
+						catch (Throwable t)
+						{
+							GameActivity.Log.error("MessageBox01: failed to show AlertDialog for Caption=" + Caption + ", text=" + Text + ": " + t);
+							dismissAlert();
+						}
 					}
 				});
 			while (ButtonPressed == -1 && Alert != null)
@@ -66,6 +77,8 @@ class MessageBox01
 				}
 				catch (java.lang.InterruptedException e)
 				{
+					Thread.currentThread().interrupt();
+					break;
 				}
 			}
 		}
@@ -75,6 +88,12 @@ class MessageBox01
 	protected void createAlert()
 	{
 		dismissAlert();
+
+		if (GameActivity.isStandaloneMode() || GameActivity.isEmbeddedMode())
+		{
+			GameActivity.Log.warn("AlertBox messages are suppressed in Standalone/Embedded mode! Caption=" + Caption + ", text=" + Text);
+			return;
+		}
 
 		if (GameApplication.getAppContext() == null)
 		{
@@ -86,15 +105,16 @@ class MessageBox01
 			GameActivity.Log.error("GameActivity Application Context is not VALID yet! Cannot create Alert for Caption=" + Caption + ", text=" + Text);
 			return;
 		}
-		
-		if (GameActivity.isStandaloneMode())
+
+		final Activity hostActivity = GameActivity.Get().getHostActivity();
+		if (hostActivity == null || hostActivity.isFinishing() || hostActivity.isDestroyed())
 		{
-			GameActivity.Log.warn("AlertBox messages are not allowed in Standalone Mode (ASIS)! Caption=" + Caption + ", text=" + Text);
+			GameActivity.Log.error("GameActivity host Activity is not ready for AlertDialog! Caption=" + Caption + ", text=" + Text);
 			return;
 		}
 		
 		ButtonIdToIndex.clear();
-		Builder = new AlertDialog.Builder(GameActivity.Get());
+		Builder = new AlertDialog.Builder(hostActivity);
 		Builder.setTitle(Caption);
 		Builder.setMessage(Text);
 		if (ButtonText.size() >= 1)
@@ -106,24 +126,40 @@ class MessageBox01
 			Builder.setNeutralButton(ButtonText.get(1), null);
 		}
 		Alert = null;
-		GameActivity.Get().runOnUiThread(new Runnable()
+		final AlertDialog.Builder pendingBuilder = Builder;
+		final CountDownLatch createLatch = new CountDownLatch(1);
+		GameActivity.Get().postToUiThread(new Runnable()
 			{
 				public void run()
 				{
-					Alert = Builder.create();
+					try
+					{
+						Alert = pendingBuilder.create();
+					}
+					catch (Throwable t)
+					{
+						GameActivity.Log.error("MessageBox01: failed to create AlertDialog for Caption=" + Caption + ", text=" + Text + ": " + t);
+						Alert = null;
+					}
+					finally
+					{
+						createLatch.countDown();
+					}
 				}
 			});
-		while (null == Alert)
+		try
 		{
-			try
-			{
-				java.lang.Thread.sleep(100);
-			}
-			catch (java.lang.InterruptedException e)
-			{
-			}
+			createLatch.await();
+		}
+		catch (java.lang.InterruptedException e)
+		{
+			Thread.currentThread().interrupt();
 		}
 		Builder = null;
+		if (null == Alert)
+		{
+			return;
+		}
 		Alert.setCancelable(false);
 		Alert.setCanceledOnTouchOutside(false);
 		Alert.setOnShowListener(new DialogInterface.OnShowListener() {
@@ -147,7 +183,7 @@ class MessageBox01
 					android.view.ViewGroup parent = (android.view.ViewGroup)button.getParent();
 					for (int i = 2; i < ButtonText.size(); ++i)
 					{
-						button = new android.widget.Button(GameActivity.Get());
+						button = new android.widget.Button(hostActivity);
 						button.setText(ButtonText.get(i));
 						parent.addView(button);
 						registerButton(button, i);
@@ -159,6 +195,10 @@ class MessageBox01
 	
 	protected void registerButton(android.widget.Button button, int button_index)
 	{
+		if (button == null)
+		{
+			return;
+		}
 		int new_id = button.getId();
 		if (new_id == View.NO_ID)
 		{
@@ -180,16 +220,24 @@ class MessageBox01
 	
 	public void onClick(android.view.View button)
 	{
-		ButtonPressed = ButtonIdToIndex.get(button.getId());
+		Integer idx = ButtonIdToIndex.get(button.getId());
+		ButtonPressed = (idx != null) ? idx : 0;
 		dismissAlert();
 	}
 	
 	protected void dismissAlert()
 	{
-		if (null != Alert)
+		AlertDialog dialog = Alert;
+		Alert = null;
+		if (null != dialog)
 		{
-			Alert.dismiss();
-			Alert = null;
+			try
+			{
+				dialog.dismiss();
+			}
+			catch (Throwable ignored)
+			{
+			}
 		}
 	}
 	
@@ -197,8 +245,8 @@ class MessageBox01
 	protected String Text = "";
 	protected ArrayList<String> ButtonText
 		= new ArrayList<String>();
-	protected int ButtonPressed = -1;
-	protected AlertDialog Alert = null;
+	protected volatile int ButtonPressed = -1;
+	protected volatile AlertDialog Alert = null;
 	protected HashMap<Integer,Integer> ButtonIdToIndex = new HashMap<Integer,Integer>();
 	protected AlertDialog.Builder Builder = null;
 }
